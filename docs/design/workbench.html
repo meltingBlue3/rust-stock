@@ -1,0 +1,4295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Rust Stock 看盘工作台</title>
+<style>
+  :root {
+    --font-sans: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
+
+    --stage-bg: #dbe3ed;
+    --header-bg: #12243a;
+    --header-surface: #1e3550;
+    --header-border: #304b69;
+    --header-text: #f3f7fc;
+    --header-muted: #a6bdd6;
+
+    --canvas-bg: #eef2f7;
+    --panel-bg: #ffffff;
+    --panel-subtle: #f7f9fc;
+    --panel-hover: #f2f6fb;
+    --panel-active: #eaf2fc;
+
+    --border: #d8e1eb;
+    --border-soft: #e8eef4;
+    --text: #152536;
+    --text-secondary: #4c6075;
+    --text-muted: #728599;
+
+    --accent: #1756a5;
+    --accent-hover: #124587;
+    --accent-soft: #edf4fc;
+
+    /* A-share Red Up / Green Down */
+    --up: #c82534;
+    --up-candle: #dc2e3c;
+    --up-soft: #fdf1f2;
+    --up-border: #f5c2c7;
+
+    --down: #077b52;
+    --down-candle: #0c9463;
+    --down-soft: #edf9f4;
+    --down-border: #b5e7d3;
+
+    --flat: #54667a;
+    --flat-soft: #f1f4f8;
+
+    --warn-text: #9a5204;
+    --warn-bg: #fff8eb;
+    --warn-border: #f2cf8d;
+    --warn-dot: #d97706;
+
+    --ok-text: #0f6b47;
+    --ok-bg: #ecf9f3;
+    --ok-border: #b3e5cf;
+
+    --watchlist-width: 268px;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    color: var(--text);
+    background: var(--stage-bg);
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+
+  button, input {
+    font: inherit;
+    color: inherit;
+  }
+
+  button {
+    cursor: pointer;
+    border: none;
+    background: none;
+    padding: 0;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
+
+  button:focus-visible, input:focus-visible {
+    outline: 2px solid #3b82f6;
+    outline-offset: 1px;
+  }
+
+  .num {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .up { color: var(--up); }
+  .down { color: var(--down); }
+  .flat { color: var(--flat); }
+
+  /* ================= PROTOTYPE STAGE SHELL ================= */
+  .stage {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    background:
+      radial-gradient(circle at 1px 1px, rgba(18, 36, 58, 0.08) 1px, transparent 0);
+    background-size: 20px 20px;
+    background-color: var(--stage-bg);
+  }
+
+  /* Slim external prototype review bar (clearly outside the app window) */
+  .proto-bar {
+    height: 36px;
+    flex: 0 0 36px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 16px;
+    background: #0d1826;
+    color: #cbd8e8;
+    font-size: 12px;
+    border-bottom: 1px solid #1e3148;
+    z-index: 50;
+  }
+
+  .proto-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .proto-title {
+    font-weight: 600;
+    color: #f1f6fc;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
+  .proto-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #38bdf8;
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18);
+  }
+
+  .proto-dim {
+    color: #8aa2bd;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+
+  .proto-sep {
+    width: 1px;
+    height: 14px;
+    background: #273d57;
+  }
+
+  .proto-seg {
+    display: inline-flex;
+    align-items: center;
+    background: #17273b;
+    border: 1px solid #283f5b;
+    border-radius: 5px;
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .proto-seg button {
+    padding: 2px 8px;
+    border-radius: 3px;
+    font-size: 11.5px;
+    color: #a8bdd4;
+    white-space: nowrap;
+    transition: background 0.12s, color 0.12s;
+  }
+
+  .proto-seg button:hover {
+    color: #ffffff;
+  }
+
+  .proto-seg button.active {
+    background: #2b5a94;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .proto-btn {
+    padding: 3px 9px;
+    border-radius: 5px;
+    border: 1px solid #2c4462;
+    background: #17273b;
+    color: #d6e4f3;
+    font-size: 11.5px;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background 0.12s, border-color 0.12s;
+  }
+
+  .proto-btn:hover {
+    background: #223854;
+    border-color: #3d5d84;
+  }
+
+  .proto-btn.guide-active {
+    background: #1f4b7e;
+    border-color: #4b82c4;
+    color: #fff;
+  }
+
+  .proto-btn.proto-failover {
+    background: #2f2414;
+    border-color: #855c1d;
+    color: #fcd38d;
+  }
+  .proto-btn.proto-failover:hover:not(:disabled) {
+    background: #3f2f17;
+    border-color: #b57b24;
+    color: #ffe4b5;
+  }
+  .proto-btn.proto-failover.is-fallback {
+    background: #16304c;
+    border-color: #3d6ca1;
+    color: #93c5fd;
+  }
+  .proto-btn.proto-failover.is-fallback:hover:not(:disabled) {
+    background: #1e4268;
+    border-color: #5b93d6;
+    color: #dbeafe;
+  }
+
+  .proto-badge-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 28px;
+    padding: 0 5px;
+    height: 17px;
+    border-radius: 9px;
+    background: #223c5b;
+    color: #7dd3fc;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .proto-badge-count.all-done {
+    background: #0d5c3e;
+    color: #a7f3d0;
+  }
+
+  /* Viewport canvas wrapper */
+  .stage-viewport {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    overflow: auto;
+    position: relative;
+  }
+
+  .stage.mode-fluid .stage-viewport {
+    padding: 0;
+  }
+
+  /* Desktop Application Window */
+  .app-window {
+    width: 1440px;
+    height: 900px;
+    max-width: 100%;
+    max-height: 100%;
+    background: var(--canvas-bg);
+    border-radius: 8px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    box-shadow:
+      0 18px 48px rgba(15, 29, 46, 0.22),
+      0 2px 8px rgba(15, 29, 46, 0.12),
+      0 0 0 1px rgba(15, 29, 46, 0.16);
+    position: relative;
+  }
+
+  .stage.mode-compact .app-window {
+    width: 1280px;
+    height: 720px;
+  }
+
+  .stage.mode-fluid .app-window {
+    width: 100%;
+    height: 100%;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  /* ================= APP TOP HEADER (48px) ================= */
+  .app-header {
+    height: 48px;
+    flex: 0 0 48px;
+    background: var(--header-bg);
+    color: var(--header-text);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 0 14px;
+    border-bottom: 1px solid #0b1726;
+    user-select: none;
+    z-index: 30;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex: 0 0 auto;
+  }
+
+  .brand-mark {
+    width: 24px;
+    height: 24px;
+    border-radius: 5px;
+    background: #245b9d;
+    display: inline-flex;
+    align-items: flex-end;
+    justify-content: center;
+    gap: 2.5px;
+    padding: 5px 4px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  }
+
+  .brand-mark i {
+    display: block;
+    width: 3px;
+    border-radius: 1px;
+    background: #eef5ff;
+  }
+  .brand-mark i:nth-child(1) { height: 6px; }
+  .brand-mark i:nth-child(2) { height: 10px; }
+  .brand-mark i:nth-child(3) { height: 13px; }
+
+  .brand-name {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: #ffffff;
+  }
+
+  .brand-scope {
+    font-size: 11.5px;
+    color: #9cb5d0;
+    padding-left: 8px;
+    border-left: 1px solid #2b4462;
+  }
+
+  /* Search box */
+  .search-wrap {
+    position: relative;
+    width: min(440px, 42vw);
+    flex: 0 1 440px;
+  }
+
+  .search-box {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 32px;
+    padding: 0 8px 0 10px;
+    background: var(--header-surface);
+    border: 1px solid var(--header-border);
+    border-radius: 6px;
+    transition: border-color 0.12s, background 0.12s, box-shadow 0.12s;
+  }
+
+  .search-box:focus-within {
+    background: #243f5e;
+    border-color: #5b93d6;
+    box-shadow: 0 0 0 2px rgba(91, 147, 214, 0.25);
+  }
+
+  .search-icon {
+    width: 14px;
+    height: 14px;
+    color: #8ca8c8;
+    flex: 0 0 auto;
+  }
+
+  .search-box input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: #f6faff;
+    font-size: 13px;
+    outline: none;
+  }
+
+  .search-box input::placeholder {
+    color: #8ea8c6;
+  }
+
+  .search-clear {
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    color: #9bb5d1;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    line-height: 1;
+  }
+  .search-clear.visible {
+    display: inline-flex;
+  }
+  .search-clear:hover {
+    background: rgba(255, 255, 255, 0.12);
+    color: #fff;
+  }
+
+  .search-kbd {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: #8ea8c6;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 3px;
+    padding: 1px 5px;
+    line-height: 1.3;
+    flex: 0 0 auto;
+  }
+
+  /* Search dropdown */
+  .search-dropdown {
+    position: absolute;
+    top: calc(100% + 5px);
+    left: 0;
+    right: 0;
+    background: #ffffff;
+    border: 1px solid #c5d2e0;
+    border-radius: 7px;
+    box-shadow: 0 12px 30px rgba(15, 29, 46, 0.22);
+    color: var(--text);
+    display: none;
+    overflow: hidden;
+    z-index: 100;
+  }
+
+  .search-dropdown.open {
+    display: block;
+  }
+
+  .search-dd-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 12px;
+    background: var(--panel-subtle);
+    border-bottom: 1px solid var(--border-soft);
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .search-dd-list {
+    max-height: 316px;
+    overflow-y: auto;
+    padding: 4px 0;
+  }
+
+  .search-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 74px 72px 84px;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 12px;
+    cursor: pointer;
+    transition: background 0.08s;
+  }
+
+  .search-item:hover,
+  .search-item.active {
+    background: var(--panel-active);
+  }
+
+  .search-item-id {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .mkt-tag {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 3px;
+    font-size: 11px;
+    font-weight: 600;
+    flex: 0 0 auto;
+  }
+  .mkt-tag.sz {
+    background: #eaf1fb;
+    color: #1a549e;
+  }
+  .mkt-tag.sh {
+    background: #f3edf9;
+    color: #6b349a;
+  }
+
+  .search-item-name {
+    font-weight: 600;
+    font-size: 13px;
+    color: var(--text);
+    white-space: nowrap;
+  }
+
+  .search-item-code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .search-item-price {
+    text-align: right;
+    font-weight: 600;
+    font-size: 13px;
+  }
+
+  .search-item-pct {
+    text-align: right;
+    font-weight: 600;
+    font-size: 12.5px;
+  }
+
+  .search-add-btn {
+    justify-self: end;
+    padding: 3px 8px;
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 500;
+    border: 1px solid #b9cde4;
+    background: #ffffff;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+
+  .search-add-btn:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+
+  .search-add-btn.added {
+    border-color: var(--border);
+    background: var(--panel-subtle);
+    color: var(--text-muted);
+  }
+
+  .search-add-btn.added:hover {
+    border-color: #d9a5ac;
+    background: var(--up-soft);
+    color: var(--up);
+  }
+
+  .search-empty {
+    padding: 18px 14px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 12.5px;
+  }
+
+  .header-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 0 0 auto;
+  }
+
+  .sample-badge-dark {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 4px;
+    font-size: 11.5px;
+    font-weight: 500;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    color: #d5e3f2;
+    white-space: nowrap;
+  }
+
+  .sample-badge-dark .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #fbbf24;
+  }
+
+  .sample-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 11.5px;
+    font-weight: 500;
+    background: #f1f5f9;
+    border: 1px solid #cbd5e1;
+    color: #475569;
+    white-space: nowrap;
+  }
+
+  .header-clock {
+    font-size: 12px;
+    color: var(--header-muted);
+    white-space: nowrap;
+  }
+
+  /* ================= MAIN WORKSPACE BODY ================= */
+  .workbench {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    background: var(--canvas-bg);
+    position: relative;
+  }
+
+  /* Left Watchlist Panel */
+  .watchlist-pane {
+    width: var(--watchlist-width);
+    flex: 0 0 var(--watchlist-width);
+    background: var(--panel-bg);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-right: 1px solid var(--border);
+  }
+
+  .watchlist-header {
+    height: 40px;
+    flex: 0 0 40px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--border-soft);
+  }
+
+  .watchlist-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .watchlist-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .watchlist-count {
+    font-size: 12px;
+    color: var(--text-muted);
+    background: var(--panel-subtle);
+    border: 1px solid var(--border-soft);
+    border-radius: 10px;
+    padding: 0 7px;
+    line-height: 18px;
+  }
+
+  .watchlist-head-cols {
+    height: 28px;
+    flex: 0 0 28px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 64px 66px;
+    align-items: center;
+    gap: 6px;
+    padding: 0 12px;
+    background: var(--panel-subtle);
+    border-bottom: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--text-muted);
+    user-select: none;
+  }
+
+  .watchlist-head-cols span:nth-child(2),
+  .watchlist-head-cols span:nth-child(3) {
+    text-align: right;
+  }
+
+  .watchlist-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .watch-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 64px 66px;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-soft);
+    border-left: 3px solid transparent;
+    cursor: pointer;
+    position: relative;
+    transition: background 0.08s;
+  }
+
+  .watch-row:hover {
+    background: var(--panel-hover);
+  }
+
+  .watch-row.active {
+    background: var(--panel-active);
+    border-left-color: var(--accent);
+  }
+
+  .watch-id {
+    min-width: 0;
+  }
+
+  .watch-name-line {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .watch-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .watch-code {
+    margin-top: 2px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .watch-mkt {
+    font-family: var(--font-sans);
+    font-size: 10.5px;
+    padding: 0 3px;
+    border-radius: 2px;
+    line-height: 14px;
+  }
+  .watch-mkt.sz { background: #edf3fb; color: #1f579d; }
+  .watch-mkt.sh { background: #f3edf9; color: #6b349a; }
+
+  .watch-price {
+    text-align: right;
+    font-size: 13px;
+    font-weight: 650;
+  }
+
+  .watch-pct {
+    text-align: right;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 5px;
+    border-radius: 4px;
+    justify-self: end;
+    min-width: 60px;
+  }
+
+  .watch-pct.up {
+    background: var(--up-soft);
+    color: var(--up);
+  }
+  .watch-pct.down {
+    background: var(--down-soft);
+    color: var(--down);
+  }
+  .watch-pct.flat {
+    background: var(--flat-soft);
+    color: var(--flat);
+  }
+
+  .watch-remove {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 22px;
+    height: 22px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.94);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    line-height: 1;
+    box-shadow: 0 2px 6px rgba(15, 29, 46, 0.12);
+  }
+
+  .watch-row:hover .watch-remove {
+    display: inline-flex;
+  }
+
+  .watch-remove:hover {
+    background: var(--up-soft);
+    border-color: var(--up-border);
+    color: var(--up);
+  }
+
+  /* Empty watchlist state */
+  .watchlist-empty {
+    padding: 28px 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .watchlist-empty-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 7px;
+    background: var(--panel-subtle);
+    border: 1px solid var(--border);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+  }
+
+  .watchlist-empty h3 {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .watchlist-empty p {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--text-secondary);
+  }
+
+  .quick-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 4px;
+  }
+
+  .quick-chip {
+    padding: 4px 8px;
+    border-radius: 5px;
+    border: 1px solid #c6d6e8;
+    background: #f5f9fe;
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 500;
+    transition: background 0.1s, border-color 0.1s;
+  }
+
+  .quick-chip:hover {
+    background: #e5f0fc;
+    border-color: #9bbce0;
+  }
+
+  .watchlist-footer {
+    flex: 0 0 auto;
+    padding: 8px 12px;
+    border-top: 1px solid var(--border-soft);
+    background: var(--panel-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .watchlist-footer-btn {
+    color: var(--accent);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid #c8d8ea;
+    background: #ffffff;
+  }
+  .watchlist-footer-btn:hover {
+    background: var(--accent-soft);
+  }
+
+  /* Draggable Splitter */
+  .pane-resizer {
+    width: 5px;
+    margin-left: -3px;
+    margin-right: -2px;
+    cursor: col-resize;
+    position: relative;
+    z-index: 15;
+    flex: 0 0 5px;
+  }
+
+  .pane-resizer::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 2px;
+    width: 1px;
+    background: transparent;
+    transition: background 0.12s, width 0.12s;
+  }
+
+  .pane-resizer:hover::after,
+  .pane-resizer.dragging::after {
+    background: #3b82f6;
+    width: 2px;
+    left: 1.5px;
+  }
+
+  .resizer-tip {
+    position: absolute;
+    top: 50%;
+    left: 10px;
+    transform: translateY(-50%);
+    background: #12243a;
+    color: #fff;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.12s;
+  }
+
+  .pane-resizer.dragging .resizer-tip {
+    opacity: 1;
+  }
+
+  /* ================= MAIN DETAIL AREA ================= */
+  .detail-area {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--panel-bg);
+    position: relative;
+  }
+
+  /* Layout mode: quote on TOP (default) vs RIGHT */
+  .detail-content {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .detail-area.quote-right .detail-content {
+    flex-direction: row;
+  }
+
+  /* Empty workspace state before opening a stock */
+  .workspace-empty {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--panel-subtle);
+    padding: 32px;
+  }
+
+  .empty-card {
+    max-width: 540px;
+    width: 100%;
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 26px 28px;
+    box-shadow: 0 4px 16px rgba(15, 29, 46, 0.04);
+  }
+
+  .empty-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 10px;
+  }
+
+  .empty-card h2 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .empty-card p {
+    margin: 0 0 18px;
+    font-size: 13px;
+    line-height: 1.65;
+    color: var(--text-secondary);
+  }
+
+  .empty-steps {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 20px;
+  }
+
+  .empty-step {
+    padding: 10px 12px;
+    border-radius: 7px;
+    background: var(--panel-subtle);
+    border: 1px solid var(--border-soft);
+  }
+
+  .empty-step-num {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--accent);
+    margin-bottom: 4px;
+  }
+
+  .empty-step-text {
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .empty-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border-soft);
+  }
+
+  /* Buttons */
+  .btn-primary, .btn-secondary {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 5px;
+    font-size: 12.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: background 0.1s, border-color 0.1s, color 0.1s;
+  }
+
+  .btn-primary {
+    background: var(--accent);
+    color: #ffffff;
+    border: 1px solid var(--accent);
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+
+  .btn-secondary {
+    background: #ffffff;
+    color: var(--text);
+    border: 1px solid var(--border);
+  }
+  .btn-secondary:hover:not(:disabled) {
+    background: var(--panel-hover);
+    border-color: #b9c8d8;
+  }
+
+  .btn-secondary.followed {
+    color: var(--accent);
+    border-color: #b8cfe8;
+    background: var(--accent-soft);
+  }
+  .btn-secondary.followed:hover:not(:disabled) {
+    color: var(--up);
+    border-color: var(--up-border);
+    background: var(--up-soft);
+  }
+
+  /* ================= QUOTE REGION (TOP MODE) ================= */
+  .quote-panel {
+    flex: 0 0 auto;
+    background: #ffffff;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .quote-main-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 10px 16px 8px;
+    flex-wrap: wrap;
+  }
+
+  .quote-identity-price {
+    display: flex;
+    align-items: baseline;
+    gap: 18px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .stock-id-block {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .stock-name {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1.2;
+    color: var(--text);
+  }
+
+  .stock-code {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .stock-market-pill {
+    font-size: 11.5px;
+    padding: 1px 6px;
+    border-radius: 3px;
+    background: var(--panel-subtle);
+    border: 1px solid var(--border-soft);
+    color: var(--text-secondary);
+  }
+
+  .price-hero {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }
+
+  .price-value {
+    font-size: 28px;
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: -0.02em;
+    transition: background-color 0.25s;
+    border-radius: 4px;
+    padding: 0 2px;
+  }
+
+  .price-value.flash {
+    background-color: rgba(23, 86, 165, 0.12);
+  }
+
+  .price-change-group {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 7px;
+    font-size: 14px;
+    font-weight: 650;
+  }
+
+  .quote-right-controls {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  /* Clear Quote Provenance Block */
+  .quote-provenance {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 10px;
+    border-radius: 5px;
+    background: var(--panel-subtle);
+    border: 1px solid var(--border-soft);
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .prov-source-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .prov-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #1756a5;
+  }
+
+  .prov-divider {
+    width: 1px;
+    height: 11px;
+    background: var(--border);
+  }
+
+  .quote-actions {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  /* Quote metrics strip (Row 2 in top mode) */
+  .quote-metrics-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 16px;
+    background: var(--panel-subtle);
+    border-top: 1px solid var(--border-soft);
+    font-size: 12px;
+  }
+
+  .metrics-list {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    flex-wrap: wrap;
+  }
+
+  .metric-item {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
+  }
+
+  .metric-label {
+    color: var(--text-muted);
+  }
+
+  .metric-val {
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .orderbook-toggle {
+    font-size: 12px;
+    color: var(--accent);
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid #cad9ea;
+    background: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .orderbook-toggle:hover {
+    background: var(--accent-soft);
+  }
+
+  /* Floating Order Book popover in TOP quote mode */
+  .orderbook-popover {
+    position: absolute;
+    top: 98px;
+    right: 16px;
+    width: 320px;
+    background: #ffffff;
+    border: 1px solid #c3d1e0;
+    border-radius: 7px;
+    box-shadow: 0 12px 28px rgba(15, 29, 46, 0.16);
+    z-index: 40;
+    display: none;
+    overflow: hidden;
+  }
+  .orderbook-popover.open {
+    display: block;
+  }
+
+  .ob-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 11px;
+    background: var(--panel-subtle);
+    border-bottom: 1px solid var(--border-soft);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .ob-grid {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+
+  .ob-grid th, .ob-grid td {
+    padding: 4px 8px;
+    border-bottom: 1px solid #f0f4f8;
+    text-align: right;
+  }
+
+  .ob-grid th {
+    font-weight: 500;
+    color: var(--text-muted);
+    background: #fafcfe;
+  }
+
+  .ob-grid td:first-child,
+  .ob-grid th:first-child {
+    text-align: left;
+    color: var(--text-secondary);
+  }
+
+  .ob-split-row td {
+    padding: 3px 8px;
+    background: #f5f8fb;
+    border-top: 1px solid var(--border-soft);
+    border-bottom: 1px solid var(--border-soft);
+    font-size: 11px;
+    color: var(--text-muted);
+    text-align: center !important;
+  }
+
+  .ob-bar-cell {
+    position: relative;
+  }
+
+  .ob-bar-bg {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    right: 4px;
+    border-radius: 2px;
+    opacity: 0.14;
+    pointer-events: none;
+  }
+  .ob-bar-bg.ask { background: var(--down); }
+  .ob-bar-bg.bid { background: var(--up); }
+
+  /* ================= QUOTE REGION (RIGHT SIDEBAR MODE) ================= */
+  .detail-area.quote-right .quote-panel {
+    order: 2;
+    width: 286px;
+    flex: 0 0 286px;
+    border-bottom: none;
+    border-left: 1px solid var(--border);
+    overflow-y: auto;
+  }
+
+  .detail-area.quote-right .quote-main-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border-soft);
+  }
+
+  .detail-area.quote-right .quote-identity-price {
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .detail-area.quote-right .quote-right-controls {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .detail-area.quote-right .quote-provenance {
+    flex-wrap: wrap;
+    gap: 5px 8px;
+    padding: 6px 9px;
+  }
+
+  .detail-area.quote-right .quote-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .detail-area.quote-right .quote-actions button {
+    justify-content: center;
+  }
+
+  .detail-area.quote-right .quote-metrics-row {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 10px 14px;
+    background: #ffffff;
+    border-top: none;
+    border-bottom: 1px solid var(--border-soft);
+  }
+
+  .detail-area.quote-right .metrics-list {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px 12px;
+  }
+
+  .detail-area.quote-right .metric-item {
+    justify-content: space-between;
+  }
+
+  .detail-area.quote-right .orderbook-toggle {
+    display: none;
+  }
+
+  .quote-right-orderbook {
+    display: none;
+  }
+
+  .detail-area.quote-right .quote-right-orderbook {
+    display: block;
+    padding: 10px 14px 14px;
+  }
+
+  .detail-area.quote-right .quote-right-orderbook-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin-bottom: 6px;
+  }
+
+  /* ================= CHART PANEL (MAX CONTINUOUS SPACE) ================= */
+  .chart-panel {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: #ffffff;
+    position: relative;
+  }
+
+  /* Chart Toolbar (38px) */
+  .chart-toolbar {
+    min-height: 38px;
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 5px 14px;
+    background: #ffffff;
+    border-bottom: 1px solid var(--border-soft);
+    flex-wrap: wrap;
+  }
+
+  .chart-tb-left,
+  .chart-tb-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .chart-period-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 4px;
+    background: var(--accent-soft);
+    border: 1px solid #c4daf2;
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .chart-adj-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 4px;
+    background: var(--panel-subtle);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  /* Primary Provenance Cluster beside K-line Title */
+  .chart-src-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid #c3d8f0;
+    background: var(--accent-soft);
+    color: var(--accent);
+    white-space: nowrap;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+
+  .chart-src-pill:hover:not(:disabled) {
+    background: #dfecfb;
+    border-color: #96bce6;
+  }
+
+  .chart-src-pill .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex: 0 0 auto;
+  }
+
+  .chart-src-pill.fallback {
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+    color: var(--warn-text);
+  }
+
+  .chart-src-pill.fallback:hover:not(:disabled) {
+    background: #fdecc8;
+    border-color: #e6b863;
+  }
+
+  .chart-src-pill.fallback .dot {
+    background: var(--warn-dot);
+  }
+
+  .chart-asof-text {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .tb-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--border);
+    margin: 0 2px;
+  }
+
+  /* Pagination Control Cluster */
+  .page-btn {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 4px;
+    border: 1px solid #bfd2e8;
+    background: #f5f9fe;
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: background 0.12s, border-color 0.12s;
+  }
+
+  .page-btn:hover:not(:disabled) {
+    background: #e5f0fc;
+    border-color: #8fb4df;
+  }
+
+  .page-btn.exhausted {
+    border-color: var(--border);
+    background: var(--panel-subtle);
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+
+  .page-status-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    border: 1px solid transparent;
+    white-space: nowrap;
+    transition: all 0.15s;
+  }
+
+  .page-status-chip.idle {
+    display: none;
+  }
+
+  .page-status-chip.loading {
+    background: var(--accent-soft);
+    border-color: #c3daf3;
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  .page-status-chip.success {
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    color: var(--ok-text);
+    font-weight: 500;
+  }
+
+  .page-status-chip.exhausted {
+    background: var(--panel-subtle);
+    border-color: var(--border);
+    color: var(--text-secondary);
+  }
+
+  /* K-Line Source Switcher Cluster */
+  .source-control {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .source-label {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .source-seg {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 5px;
+    background: var(--panel-subtle);
+    border: 1px solid var(--border);
+    gap: 2px;
+  }
+
+  .source-seg button {
+    height: 22px;
+    padding: 0 9px;
+    border-radius: 3.5px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background 0.12s, color 0.12s;
+  }
+
+  .source-seg button:hover:not(.active):not(:disabled) {
+    background: #e9eff6;
+    color: var(--text);
+  }
+
+  .source-seg button.active.primary-src {
+    background: #1756a5;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .source-seg button.active.fallback-src {
+    background: #b45309;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .src-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: 0.9;
+  }
+
+  .failover-btn {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 4px;
+    border: 1px solid var(--warn-border);
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    font-size: 11.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    transition: background 0.12s;
+  }
+  .failover-btn:hover:not(:disabled) {
+    background: #fdecc8;
+  }
+
+  .zoom-controls {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+
+  .zoom-controls button {
+    width: 24px;
+    height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    color: var(--text-secondary);
+    background: #ffffff;
+  }
+  .zoom-controls button + button {
+    border-left: 1px solid var(--border-soft);
+  }
+  .zoom-controls button:hover {
+    background: var(--panel-hover);
+    color: var(--text);
+  }
+  .zoom-controls button.zoom-reset {
+    width: auto;
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+
+  /* Source Transition / Failover Banner inside Chart Panel */
+  .chart-notice {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 14px;
+    font-size: 12px;
+    border-bottom: 1px solid var(--warn-border);
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    flex: 0 0 auto;
+  }
+
+  .chart-notice.visible {
+    display: flex;
+  }
+
+  .chart-notice.switching {
+    background: var(--accent-soft);
+    border-bottom-color: #c3daf3;
+    color: var(--accent);
+  }
+
+  .chart-notice-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .chart-notice-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
+  }
+
+  .notice-link-btn {
+    padding: 2px 8px;
+    border-radius: 4px;
+    border: 1px solid currentColor;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: rgba(255, 255, 255, 0.72);
+  }
+  .notice-link-btn:hover {
+    background: #ffffff;
+  }
+
+  .notice-close {
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    opacity: 0.75;
+  }
+  .notice-close:hover {
+    opacity: 1;
+    background: rgba(0, 0, 0, 0.06);
+  }
+
+  /* Canvas Stage Container */
+  .chart-stage {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    overflow: hidden;
+    background: #ffffff;
+    cursor: crosshair;
+    user-select: none;
+  }
+
+  .chart-stage.panning {
+    cursor: grabbing;
+  }
+
+  #klineCanvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  /* Pinned Top-Left OHLCV Bar inside Canvas */
+  .ohlcv-hud {
+    position: absolute;
+    top: 8px;
+    left: 12px;
+    right: 78px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    pointer-events: none;
+    font-size: 12px;
+    line-height: 1.4;
+    z-index: 5;
+  }
+
+  .ohlcv-badge {
+    padding: 1px 6px;
+    border-radius: 3px;
+    background: rgba(241, 245, 249, 0.92);
+    border: 1px solid var(--border-soft);
+    color: var(--text-secondary);
+    font-weight: 600;
+    font-size: 11.5px;
+  }
+
+  .ohlcv-badge.hovering {
+    background: #12243a;
+    border-color: #12243a;
+    color: #ffffff;
+  }
+
+  .ohlcv-field {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 4px;
+    background: rgba(255, 255, 255, 0.84);
+    padding: 0 2px;
+    border-radius: 2px;
+  }
+
+  .ohlcv-field .k {
+    color: var(--text-muted);
+  }
+
+  .ohlcv-field .v {
+    font-weight: 650;
+  }
+
+  /* Left-edge interactive overlay for history pagination feedback */
+  .left-edge-ribbon {
+    position: absolute;
+    top: 40px;
+    left: 12px;
+    display: none;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 10px;
+    border-radius: 5px;
+    font-size: 12px;
+    font-weight: 500;
+    box-shadow: 0 4px 12px rgba(15, 29, 46, 0.1);
+    pointer-events: none;
+    z-index: 8;
+  }
+
+  .left-edge-ribbon.visible {
+    display: inline-flex;
+  }
+
+  .left-edge-ribbon.loading {
+    background: rgba(237, 244, 252, 0.96);
+    border: 1px solid #a9c7ea;
+    color: var(--accent);
+  }
+
+  .left-edge-ribbon.pull {
+    background: rgba(255, 255, 255, 0.96);
+    border: 1px solid #9bbce0;
+    color: var(--accent);
+  }
+
+  .left-edge-ribbon.success {
+    background: rgba(236, 249, 243, 0.96);
+    border: 1px solid var(--ok-border);
+    color: var(--ok-text);
+  }
+
+  .left-edge-ribbon.exhausted {
+    background: rgba(247, 249, 252, 0.96);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+  }
+
+  /* Secondary Chart Footer (28px): History range protected; op hint yields first */
+  .chart-footer {
+    height: 28px;
+    flex: 0 0 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 0 14px;
+    background: var(--panel-subtle);
+    border-top: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    overflow: hidden;
+  }
+
+  .chart-footer-meta {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .chart-footer-right {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    flex: 1 1 auto;
+    min-width: 0;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .chart-footer-hint {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .chart-panel.compact-footer .chart-footer-hint {
+    display: none;
+  }
+
+  /* Spinner */
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+  .spinner {
+    width: 12px;
+    height: 12px;
+    border: 1.8px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    display: inline-block;
+    animation: spin 0.65s linear infinite;
+    flex: 0 0 auto;
+  }
+
+  /* Walkthrough popover in external proto-bar */
+  .guide-drawer {
+    position: fixed;
+    top: 42px;
+    right: 16px;
+    width: 368px;
+    background: #ffffff;
+    border: 1px solid #c3d1e0;
+    border-radius: 8px;
+    box-shadow: 0 14px 36px rgba(13, 24, 38, 0.24);
+    z-index: 200;
+    display: none;
+    overflow: hidden;
+  }
+
+  .guide-drawer.open {
+    display: block;
+  }
+
+  .guide-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    background: #12243a;
+    color: #f3f7fc;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+
+  .guide-list {
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .guide-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border-soft);
+    background: var(--panel-subtle);
+  }
+
+  .guide-item.done {
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+  }
+
+  .guide-check {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: 1.5px solid #b5c4d4;
+    background: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 700;
+    color: transparent;
+    flex: 0 0 auto;
+    margin-top: 1px;
+  }
+
+  .guide-item.done .guide-check {
+    background: var(--down);
+    border-color: var(--down);
+    color: #ffffff;
+  }
+
+  .guide-body {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .guide-body strong {
+    display: block;
+    font-size: 12.5px;
+    color: var(--text);
+    margin-bottom: 2px;
+  }
+
+  .guide-body span {
+    display: block;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .guide-foot {
+    padding: 8px 12px;
+    border-top: 1px solid var(--border-soft);
+    background: #fafcfe;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  /* Toast */
+  .app-toast {
+    position: absolute;
+    bottom: 40px;
+    left: 50%;
+    transform: translateX(-50%) translateY(8px);
+    background: #12243a;
+    color: #f4f8ff;
+    padding: 7px 14px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    box-shadow: 0 8px 22px rgba(15, 29, 46, 0.24);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.16s, transform 0.16s;
+    z-index: 90;
+    white-space: nowrap;
+  }
+
+  .app-toast.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+
+  /* Responsive graceful fallback on smaller windows */
+  @media (max-width: 1460px), (max-height: 950px) {
+    .stage.mode-fixed .stage-viewport {
+      padding: 6px;
+    }
+  }
+
+  @media (max-width: 1020px) {
+    .proto-dim, .brand-scope, .header-clock {
+      display: none;
+    }
+    .detail-area.quote-right .quote-panel {
+      width: 248px;
+      flex-basis: 248px;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="stage mode-fixed" id="stage">
+  <!-- External Prototype Review Bar (clearly separate from the Tauri app window) -->
+  <div class="proto-bar">
+    <div class="proto-group">
+      <span class="proto-title"><span class="proto-dot"></span>Rust Stock UI 原型</span>
+      <span class="proto-dim" id="viewportReadout">1440 × 900</span>
+      <span class="proto-sep"></span>
+      <div class="proto-seg" role="group" aria-label="报价区位置">
+        <button type="button" id="layoutTopBtn" class="active" title="默认方案：报价置顶，K 线比右侧方案多留 286px 宽度">报价在上方</button>
+        <button type="button" id="layoutRightBtn" title="对比方案：报价放右侧并常驻五档盘口">报价在右侧</button>
+      </div>
+      <div class="proto-seg" role="group" aria-label="视口模式">
+        <button type="button" id="modeFixedBtn" class="active" title="锁定 1440×900 桌面窗口比例预览">1440×900</button>
+        <button type="button" id="modeCompactBtn" title="切换 1280×720 紧凑桌面窗口校验底部与标题栏排版">1280×720</button>
+        <button type="button" id="modeFluidBtn" title="自适应铺满当前浏览器视口">铺满视口</button>
+      </div>
+    </div>
+    <div class="proto-group">
+      <button type="button" class="proto-btn proto-failover" id="protoFailoverBtn" disabled title="打开任意个股后，可模拟通达信 MAC 主源超时并降级至东方财富">
+        模拟主源超时切东财
+      </button>
+      <button type="button" class="proto-btn" id="resetEmptyBtn" title="清空自选并回到首次启动状态">重置空自选</button>
+      <button type="button" class="proto-btn" id="guideToggleBtn">
+        <span>演示清单</span>
+        <span class="proto-badge-count" id="guideProgress">0/4</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- Walkthrough Popover -->
+  <div class="guide-drawer" id="guideDrawer" role="dialog" aria-label="原型演示清单">
+    <div class="guide-head">
+      <span>4 项核心流程演练</span>
+      <button type="button" id="guideCloseBtn" style="color:#a6bdd6;font-size:15px;">×</button>
+    </div>
+    <div class="guide-list">
+      <div class="guide-item" id="stepItem1">
+        <span class="guide-check">✓</span>
+        <div class="guide-body">
+          <strong>1. 空自选起步：搜索并添加歌尔股份</strong>
+          <span>在顶部搜索「歌尔股份」或「002241.SZ」，点击加入自选并打开详情。</span>
+        </div>
+      </div>
+      <div class="guide-item" id="stepItem2">
+        <span class="guide-check">✓</span>
+        <div class="guide-body">
+          <strong>2. 多自选切换与联动</strong>
+          <span>添加 2 只以上自选股，在左侧点击切换，核对报价、K 线和成交量同步更新。</span>
+        </div>
+      </div>
+      <div class="guide-item" id="stepItem3">
+        <span class="guide-check">✓</span>
+        <div class="guide-body">
+          <strong>3. 历史翻页与悬停读数</strong>
+          <span>拖动 K 线至左边界或点击「加载更早」，依次体验加载中、成功追加、暂无更早数据，并悬停查看 OHLCV。</span>
+        </div>
+      </div>
+      <div class="guide-item" id="stepItem4">
+        <span class="guide-check">✓</span>
+        <div class="guide-body">
+          <strong>4. K 线切源：通达信 MAC → 东方财富</strong>
+          <span>在原型演示栏点击「模拟主源超时切东财」（或点击 K 线标题旁的来源标签），确认来源、复权、截至日期更新且腾讯报价独立。</span>
+        </div>
+      </div>
+    </div>
+    <div class="guide-foot">
+      <span>提示：可拖动自选右侧竖线测试栏宽</span>
+      <span class="mono" id="watchlistWidthHint">自选栏 268px</span>
+    </div>
+  </div>
+
+  <!-- Desktop Window Viewport -->
+  <div class="stage-viewport">
+    <div class="app-window" id="appWindow">
+      <!-- App Top Bar -->
+      <header class="app-header">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="brand-name">Rust Stock</span>
+          <span class="brand-scope">沪深 A 股看盘工作台</span>
+        </div>
+
+        <div class="search-wrap" id="searchWrap">
+          <div class="search-box">
+            <svg class="search-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+              <circle cx="7" cy="7" r="4.8"></circle>
+              <path d="M10.7 10.7L14 14" stroke-linecap="round"></path>
+            </svg>
+            <input
+              id="searchInput"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="搜索股票名称、代码或拼音，如 歌尔股份 / 002241.SZ / gegf"
+              aria-label="搜索沪深 A 股"
+            />
+            <button type="button" class="search-clear" id="searchClearBtn" aria-label="清空搜索">×</button>
+            <span class="search-kbd">/</span>
+          </div>
+
+          <div class="search-dropdown" id="searchDropdown" role="listbox" aria-label="搜索结果">
+            <div class="search-dd-head">
+              <span id="searchDdLabel">沪深 A 股标的（支持名称 / 代码 / 拼音首字母）</span>
+              <span class="sample-pill">示例数据</span>
+            </div>
+            <div class="search-dd-list" id="searchResults"></div>
+          </div>
+        </div>
+
+        <div class="header-meta">
+          <span class="sample-badge-dark" title="当前原型展示全部为本地模拟行情与模拟历史 K 线">
+            <span class="dot"></span>示例数据
+          </span>
+          <span class="header-clock mono" id="headerClock">2026-11-26 收盘</span>
+        </div>
+      </header>
+
+      <!-- Main 2-Column Workbench -->
+      <main class="workbench">
+        <!-- Left Watchlist Panel -->
+        <aside class="watchlist-pane" aria-label="自选列表">
+          <div class="watchlist-header">
+            <div class="watchlist-title-wrap">
+              <span class="watchlist-title">自选股</span>
+              <span class="watchlist-count num" id="watchlistCount">0 只</span>
+            </div>
+            <span class="sample-pill">示例数据</span>
+          </div>
+
+          <div class="watchlist-head-cols" id="watchlistColHead" style="display:none;">
+            <span>名称 / 代码</span>
+            <span>最新价</span>
+            <span>涨跌幅</span>
+          </div>
+
+          <div class="watchlist-body" id="watchlistBody"></div>
+
+          <div class="watchlist-footer" id="watchlistFooter">
+            <span id="watchlistFooterInfo">本地自选 · 腾讯口径</span>
+            <button type="button" class="watchlist-footer-btn" id="quickAddMoreBtn" style="display:none;">+ 加入3只对比股</button>
+          </div>
+        </aside>
+
+        <!-- Resizable Splitter -->
+        <div class="pane-resizer" id="paneResizer" title="拖动调整自选栏宽度">
+          <span class="resizer-tip" id="resizerTip">268px</span>
+        </div>
+
+        <!-- Main Detail Area (Quote + K-Line) -->
+        <section class="detail-area" id="detailArea" aria-label="行情与 K 线主区">
+          <!-- Initial Empty State -->
+          <div class="workspace-empty" id="workspaceEmpty">
+            <div class="empty-card">
+              <div class="empty-card-top">
+                <h2>沪深 A 股看盘工作台</h2>
+                <span class="sample-pill">示例数据</span>
+              </div>
+              <p>
+                当前自选列表为空，尚未打开个股。请在顶部搜索框输入股票名称、代码或拼音（例如
+                <strong class="mono">歌尔股份</strong>、<strong class="mono">002241.SZ</strong> 或 <strong class="mono">gegf</strong>），添加到自选并查看报价与日 K 线。
+              </p>
+              <div class="empty-steps">
+                <div class="empty-step">
+                  <div class="empty-step-num">报价与 K 线分源</div>
+                  <div class="empty-step-text">报价区独立标注「腾讯行情」与报价时间；图表区单独标注 K 线来源、周期、复权和截至时间。</div>
+                </div>
+                <div class="empty-step">
+                  <div class="empty-step-num">翻页与切源可见</div>
+                  <div class="empty-step-text">左拖或点「加载更早」看左边界反馈；K 线标题旁常显来源、复权与截至日期，可在原型栏模拟超时切源。</div>
+                </div>
+              </div>
+              <div class="empty-actions">
+                <button type="button" class="btn-primary" id="emptyTryGoertekBtn">搜索并预览「歌尔股份 002241.SZ」</button>
+                <button type="button" class="btn-secondary" id="emptyFocusSearchBtn">聚焦顶部搜索框</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Active Stock Content -->
+          <div class="detail-content" id="detailContent" style="display:none;">
+            <!-- Quote Region -->
+            <div class="quote-panel" id="quotePanel" aria-label="个股报价区">
+              <div class="quote-main-row">
+                <div class="quote-identity-price">
+                  <div class="stock-id-block">
+                    <h1 class="stock-name" id="qName">—</h1>
+                    <span class="stock-code" id="qCode">—</span>
+                    <span class="stock-market-pill" id="qMarket">—</span>
+                  </div>
+                  <div class="price-hero">
+                    <span class="price-value num" id="qPrice">—</span>
+                    <span class="price-change-group num" id="qChangeGroup">
+                      <span id="qChange">—</span>
+                      <span id="qChangePct">—</span>
+                    </span>
+                  </div>
+                </div>
+
+                <div class="quote-right-controls">
+                  <div class="quote-provenance" aria-label="报价来源与时间">
+                    <span class="prov-source-tag">
+                      <span class="prov-dot"></span>
+                      <span>腾讯行情</span>
+                    </span>
+                    <span class="prov-divider"></span>
+                    <span class="mono" id="qTime">—</span>
+                    <span class="prov-divider"></span>
+                    <span class="sample-pill">示例数据</span>
+                  </div>
+
+                  <div class="quote-actions">
+                    <button type="button" class="btn-secondary" id="refreshQuoteBtn">刷新报价</button>
+                    <button type="button" class="btn-primary" id="toggleFollowBtn">+ 加入自选</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="quote-metrics-row">
+                <div class="metrics-list" id="qMetrics"></div>
+                <button type="button" class="orderbook-toggle" id="orderbookToggleBtn">
+                  <span>五档盘口</span>
+                  <span id="obArrow">▾</span>
+                </button>
+              </div>
+
+              <!-- Always-visible order book in RIGHT quote mode -->
+              <div class="quote-right-orderbook" id="rightOrderbook">
+                <div class="quote-right-orderbook-title">
+                  <span>五档盘口（腾讯）</span>
+                  <span class="mono" style="font-weight:400;color:var(--text-muted);">价格 / 手数</span>
+                </div>
+                <table class="ob-grid" id="rightOrderbookTable"></table>
+              </div>
+            </div>
+
+            <!-- Floating Order Book Popover (TOP quote mode) -->
+            <div class="orderbook-popover" id="orderbookPopover" role="region" aria-label="五档盘口">
+              <div class="ob-header">
+                <span>五档盘口 · 腾讯行情（示例数据）</span>
+                <button type="button" id="closeObPopover" style="font-size:15px;color:var(--text-muted);">×</button>
+              </div>
+              <table class="ob-grid" id="popoverOrderbookTable"></table>
+            </div>
+
+            <!-- Chart Region (Max Continuous Space) -->
+            <div class="chart-panel" id="chartPanel" aria-label="日 K 线与成交量">
+              <!-- Chart Toolbar: Primary Provenance beside K-line Title -->
+              <div class="chart-toolbar">
+                <div class="chart-tb-left">
+                  <span class="chart-period-pill">日 K</span>
+                  <button type="button" class="chart-src-pill" id="chartSourcePill" title="点击切换 K 线数据源（通达信 MAC / 东方财富）">
+                    <span class="dot"></span>
+                    <span id="chartSourceText">来源：通达信 MAC</span>
+                  </button>
+                  <span class="chart-adj-pill" id="chartAdjPill">前复权</span>
+                  <span class="chart-asof-text mono" id="chartAsOfText">截至 2026-11-26</span>
+                </div>
+
+                <div class="chart-tb-right">
+                  <span class="page-status-chip idle" id="pageStatusChip"></span>
+                  <button type="button" class="page-btn" id="loadEarlierBtn">
+                    <span id="loadEarlierIcon">←</span>
+                    <span id="loadEarlierLabel">加载更早</span>
+                  </button>
+
+                  <span class="tb-sep"></span>
+
+                  <div class="zoom-controls" aria-label="图表缩放">
+                    <button type="button" id="zoomInBtn" title="放大 K 线">+</button>
+                    <button type="button" id="zoomOutBtn" title="缩小 K 线">−</button>
+                    <button type="button" id="zoomResetBtn" class="zoom-reset" title="回到最近区间">重置</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Chart Source Transition Notice (only shows during/after source switch) -->
+              <div class="chart-notice" id="chartNotice" role="status" aria-live="polite">
+                <div class="chart-notice-left">
+                  <span id="chartNoticeIcon"></span>
+                  <span id="chartNoticeText"></span>
+                </div>
+                <div class="chart-notice-actions">
+                  <button type="button" class="notice-link-btn" id="switchBackTdxBtn" style="display:none;">切回通达信 MAC</button>
+                  <button type="button" class="notice-close" id="dismissNoticeBtn" aria-label="关闭提示">×</button>
+                </div>
+              </div>
+
+              <!-- Continuous K-Line + Volume Canvas Stage -->
+              <div class="chart-stage" id="chartStage">
+                <canvas id="klineCanvas"></canvas>
+
+                <!-- Pinned Top-Left OHLCV Readout -->
+                <div class="ohlcv-hud" id="ohlcvHud" aria-live="polite"></div>
+
+                <!-- Left-Edge Paging Ribbon -->
+                <div class="left-edge-ribbon" id="leftEdgeRibbon"></div>
+              </div>
+
+              <!-- Secondary Chart Footer: History Range (protected) + Op Hint (secondary) -->
+              <div class="chart-footer" id="chartFooter" aria-label="历史区间与操作提示">
+                <div class="chart-footer-meta">
+                  <span class="mono" id="footerRangeText">历史区间：—</span>
+                  <span class="sample-pill">示例数据</span>
+                </div>
+                <div class="chart-footer-right">
+                  <span class="chart-footer-hint">拖动平移 · 滚轮缩放 · 拖至左边界加载更早</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Subtle In-App Toast -->
+      <div class="app-toast" id="appToast" role="status" aria-live="polite"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  // =========================================================================
+  // 1. DETERMINISTIC MOCK CATALOG & TRADING CALENDAR (250 DAILY BARS / STOCK)
+  // =========================================================================
+  const STOCK_CATALOG = [
+    {
+      symbol: "002241", market: "SZ", code: "002241.SZ", tencentCode: "sz002241",
+      name: "歌尔股份", pinyin: "gegf", marketLabel: "深市 A 股",
+      price: 21.61, prevClose: 21.82, open: 21.80, high: 21.95, low: 21.48,
+      volumeRatio: 1.18, turnoverRate: 1.42, latestVolLots: 428540,
+      quoteTime: "2026-11-26 16:14:18",
+      seed: 2241, baseDrift: 0.0005, volScale: 0.024, startBias: 19.4,
+      exDivOffset: 0.03
+    },
+    {
+      symbol: "600519", market: "SH", code: "600519.SH", tencentCode: "sh600519",
+      name: "贵州茅台", pinyin: "gzmt", marketLabel: "沪市 A 股",
+      price: 1548.60, prevClose: 1523.80, open: 1528.00, high: 1556.00, low: 1525.10,
+      volumeRatio: 1.34, turnoverRate: 0.36, latestVolLots: 45210,
+      quoteTime: "2026-11-26 16:14:16",
+      seed: 600519, baseDrift: 0.0004, volScale: 0.015, startBias: 1465.0,
+      exDivOffset: 0.18
+    },
+    {
+      symbol: "300750", market: "SZ", code: "300750.SZ", tencentCode: "sz300750",
+      name: "宁德时代", pinyin: "ndsd", marketLabel: "深市创业板",
+      price: 264.85, prevClose: 256.40, open: 258.20, high: 267.90, low: 257.10,
+      volumeRatio: 1.82, turnoverRate: 1.28, latestVolLots: 512680,
+      quoteTime: "2026-11-26 16:14:18",
+      seed: 300750, baseDrift: 0.0010, volScale: 0.026, startBias: 214.0,
+      exDivOffset: 0.07
+    },
+    {
+      symbol: "600036", market: "SH", code: "600036.SH", tencentCode: "sh600036",
+      name: "招商银行", pinyin: "zsyh", marketLabel: "沪市 A 股",
+      price: 38.42, prevClose: 37.96, open: 38.05, high: 38.68, low: 37.92,
+      volumeRatio: 0.94, turnoverRate: 0.48, latestVolLots: 984210,
+      quoteTime: "2026-11-26 16:14:15",
+      seed: 600036, baseDrift: 0.0004, volScale: 0.014, startBias: 35.1,
+      exDivOffset: 0.04
+    },
+    {
+      symbol: "002594", market: "SZ", code: "002594.SZ", tencentCode: "sz002594",
+      name: "比亚迪", pinyin: "byd", marketLabel: "深市 A 股",
+      price: 289.30, prevClose: 294.40, open: 293.80, high: 295.20, low: 287.60,
+      volumeRatio: 1.26, turnoverRate: 0.96, latestVolLots: 112430,
+      quoteTime: "2026-11-26 16:14:18",
+      seed: 2594, baseDrift: 0.0007, volScale: 0.022, startBias: 258.0,
+      exDivOffset: 0.08
+    },
+    {
+      symbol: "600030", market: "SH", code: "600030.SH", tencentCode: "sh600030",
+      name: "中信证券", pinyin: "zxzq", marketLabel: "沪市 A 股",
+      price: 29.15, prevClose: 28.03, open: 28.20, high: 29.48, low: 28.11,
+      volumeRatio: 2.15, turnoverRate: 2.38, latestVolLots: 2886420,
+      quoteTime: "2026-11-26 16:14:17",
+      seed: 600030, baseDrift: 0.0009, volScale: 0.025, startBias: 23.6,
+      exDivOffset: 0.02
+    },
+    {
+      symbol: "601899", market: "SH", code: "601899.SH", tencentCode: "sh601899",
+      name: "紫金矿业", pinyin: "zjky", marketLabel: "沪市 A 股",
+      price: 16.84, prevClose: 16.84, open: 16.88, high: 17.02, low: 16.71,
+      volumeRatio: 0.85, turnoverRate: 0.74, latestVolLots: 1518200,
+      quoteTime: "2026-11-26 16:14:14",
+      seed: 601899, baseDrift: 0.0003, volScale: 0.020, startBias: 15.2,
+      exDivOffset: 0.02
+    },
+    {
+      symbol: "000001", market: "SZ", code: "000001.SZ", tencentCode: "sz000001",
+      name: "平安银行", pinyin: "payh", marketLabel: "深市 A 股",
+      price: 11.56, prevClose: 11.70, open: 11.69, high: 11.74, low: 11.50,
+      volumeRatio: 0.91, turnoverRate: 0.62, latestVolLots: 1198500,
+      quoteTime: "2026-11-26 16:14:18",
+      seed: 1001, baseDrift: 0.0002, volScale: 0.014, startBias: 10.9,
+      exDivOffset: 0.02
+    }
+  ];
+
+  // 2025-2026 major A-share holiday set
+  const HOLIDAYS = new Set([
+    "2026-01-01", "2026-01-02",
+    "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-23",
+    "2026-04-06",
+    "2026-05-01", "2026-05-04", "2026-05-05",
+    "2026-06-19",
+    "2026-09-25",
+    "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07"
+  ]);
+
+  function pad2(n) { return n < 10 ? "0" + n : String(n); }
+
+  function buildTradingDates(endDateStr, count) {
+    const [y, m, d] = endDateStr.split("-").map(Number);
+    const cur = new Date(Date.UTC(y, m - 1, d));
+    const dates = [];
+    while (dates.length < count) {
+      const dow = cur.getUTCDay();
+      const iso = `${cur.getUTCFullYear()}-${pad2(cur.getUTCMonth() + 1)}-${pad2(cur.getUTCDate())}`;
+      if (dow !== 0 && dow !== 6 && !HOLIDAYS.has(iso)) {
+        dates.push(iso);
+      }
+      cur.setUTCDate(cur.getUTCDate() - 1);
+    }
+    return dates.reverse();
+  }
+
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function round2(v) { return Math.round(v * 100) / 100; }
+
+  const TRADING_DATES = buildTradingDates("2026-11-26", 250);
+  // Page boundaries (from newest backward):
+  // Page 1 (initial): 90 bars [160..249]
+  // Page 2 (1st load): +90 bars [70..159]
+  // Page 3 (2nd load): +70 bars [0..69]
+  const PAGE_SLICES = [
+    [160, 250],
+    [70, 160],
+    [0, 70]
+  ];
+
+  function generateStockSeries(stock) {
+    const rng = mulberry32(stock.seed * 7919 + 17);
+    const n = TRADING_DATES.length;
+    const rawCloses = new Array(n);
+    rawCloses[0] = stock.startBias;
+
+    for (let i = 1; i < n - 1; i++) {
+      // Smooth multi-wave trend + realistic daily noise
+      const wave = Math.sin(i / 19 + stock.seed) * 0.0022 + Math.cos(i / 37) * 0.0014;
+      const shock = (rng() - 0.495) * stock.volScale * 1.9;
+      const ret = Math.max(-0.088, Math.min(0.088, stock.baseDrift + wave + shock));
+      rawCloses[i] = Math.max(2, rawCloses[i - 1] * (1 + ret));
+    }
+
+    // Bridge rawCloses so rawCloses[n - 2] lands exactly on stock.prevClose
+    const targetPrev = stock.prevClose;
+    const rawEnd = rawCloses[n - 2];
+    const ratio = targetPrev / rawEnd;
+
+    const tdxBars = [];
+    const emBars = [];
+
+    for (let i = 0; i < n; i++) {
+      const date = TRADING_DATES[i];
+      let open, high, low, close, prevClose, volume;
+
+      if (i === n - 1) {
+        prevClose = stock.prevClose;
+        open = stock.open;
+        high = stock.high;
+        low = stock.low;
+        close = stock.price;
+        volume = stock.latestVolLots;
+      } else {
+        // Gentle blend toward ratio so history curve stays authentic and smoothly reaches prevClose
+        const blend = Math.pow(i / (n - 2), 0.75);
+        const scale = 1 + (ratio - 1) * blend;
+        close = round2(rawCloses[i] * scale);
+        prevClose = i === 0 ? round2(close * (1 + (rng() - 0.5) * 0.015)) : tdxBars[i - 1].close;
+        const gap = (rng() - 0.5) * stock.volScale * 0.65;
+        open = round2(Math.max(0.5, prevClose * (1 + gap)));
+        const bodyHigh = Math.max(open, close);
+        const bodyLow = Math.min(open, close);
+        const wickUp = rng() * stock.volScale * 0.65 * close;
+        const wickDn = rng() * stock.volScale * 0.65 * close;
+        high = round2(bodyHigh + wickUp);
+        low = round2(Math.max(0.5, bodyLow - wickDn));
+        const bodyMove = Math.abs(close - prevClose) / Math.max(0.1, prevClose);
+        const volMult = 0.52 + rng() * 0.95 + bodyMove * 12;
+        volume = Math.max(1200, Math.round(stock.latestVolLots * volMult));
+      }
+
+      const change = round2(close - prevClose);
+      const changePct = prevClose > 0 ? Math.round(((close - prevClose) / prevClose) * 10000) / 100 : 0;
+
+      const tdxBar = { date, open, high, low, close, prevClose, change, changePct, volume };
+      tdxBars.push(tdxBar);
+
+      // Eastmoney fqt=1: realistic slight front-adjustment delta on bars before 2026-06-15 ex-div date
+      const preExDiv = date < "2026-06-15";
+      const delta = preExDiv ? stock.exDivOffset : (i < n - 1 && i % 5 === 0 ? 0.01 : 0);
+      const emClose = round2(close - delta);
+      const emOpen = round2(open - delta);
+      const emHigh = round2(high - delta);
+      const emLow = round2(low - delta);
+      const emPrev = i === 0 ? round2(prevClose - delta) : emBars[i - 1].close;
+      const emChg = round2(emClose - emPrev);
+      const emPct = emPrev > 0 ? Math.round(((emClose - emPrev) / emPrev) * 10000) / 100 : 0;
+      const emVol = i === n - 1 ? volume : Math.max(1000, Math.round(volume * (0.996 + (i % 7) * 0.0012)));
+
+      emBars.push({
+        date, open: emOpen, high: emHigh, low: emLow, close: emClose,
+        prevClose: emPrev, change: emChg, changePct: emPct, volume: emVol
+      });
+    }
+
+    return { tdx: tdxBars, eastmoney: emBars };
+  }
+
+  function generateOrderBook(stock) {
+    const tick = stock.price >= 100 ? 0.05 : 0.01;
+    const rng = mulberry32(stock.seed * 313 + 9);
+    const asks = [];
+    const bids = [];
+    for (let i = 0; i < 5; i++) {
+      asks.push({
+        level: i + 1,
+        price: round2(stock.price + tick * (i + 1)),
+        lots: Math.round(45 + rng() * 780)
+      });
+      bids.push({
+        level: i + 1,
+        price: round2(Math.max(0.01, stock.price - tick * i)),
+        lots: Math.round(45 + rng() * 860)
+      });
+    }
+    return { asks, bids };
+  }
+
+  const STOCK_DATA = new Map();
+  STOCK_CATALOG.forEach((stock) => {
+    const change = round2(stock.price - stock.prevClose);
+    const changePct = Math.round(((stock.price - stock.prevClose) / stock.prevClose) * 100000) / 1000;
+    const turnoverAmountYuan = stock.latestVolLots * 100 * ((stock.high + stock.low + stock.price) / 3);
+    STOCK_DATA.set(stock.code, {
+      ...stock,
+      change,
+      changePct,
+      turnoverAmountYi: Math.round((turnoverAmountYuan / 1e8) * 100) / 100,
+      orderBook: generateOrderBook(stock),
+      series: generateStockSeries(stock)
+    });
+  });
+
+  // =========================================================================
+  // 2. APPLICATION STATE (Starts from Empty Watchlist per Flow 1)
+  // =========================================================================
+  const state = {
+    watchlist: [],             // Array of stock codes, starts EMPTY
+    activeCode: null,          // Currently opened stock code
+    quoteLayout: "top",        // "top" | "right"
+    viewportMode: "fixed",     // "fixed" (1440x900) | "fluid"
+    searchActiveIdx: 0,
+    orderbookOpen: false,
+
+    // Per-stock chart & pagination state
+    // Map<code, {
+    //   pagesLoaded: 1..3,
+    //   exhausted: boolean,
+    //   loadingPage: boolean,
+    //   pageFeedback: { type: 'idle'|'loading'|'success'|'exhausted', text: string },
+    //   source: 'tdx' | 'eastmoney',
+    //   switchingSource: boolean,
+    //   switchedViaFailover: boolean,
+    //   notice: { type: 'switching'|'fallback'|'manual'|null, text: string },
+    //   newBoundaryDate: string | null,
+    //   viewCount: number,       // visible bars in viewport
+    //   viewRightIndex: number,  // float index of rightmost visible bar in loaded array
+    // }>
+    chartState: new Map(),
+
+    // Walkthrough progress
+    steps: { s1: false, s2: false, s3: false, s4: false },
+    step3Seen: { loading: false, appended: false, exhausted: false, hovered: false }
+  };
+
+  function getStockChartState(code) {
+    if (!state.chartState.has(code)) {
+      state.chartState.set(code, {
+        pagesLoaded: 1,
+        exhausted: false,
+        loadingPage: false,
+        pageFeedback: { type: "idle", text: "已载 90 根" },
+        source: "tdx",
+        switchingSource: false,
+        switchedViaFailover: false,
+        notice: null,
+        newBoundaryDate: null,
+        viewCount: 64,
+        viewRightIndex: 89.5 // initial 90 bars -> index 0..89, leaves 25 bars off-screen left for instant drag
+      });
+    }
+    return state.chartState.get(code);
+  }
+
+  function getLoadedBars(code) {
+    const stock = STOCK_DATA.get(code);
+    const cs = getStockChartState(code);
+    const full = cs.source === "tdx" ? stock.series.tdx : stock.series.eastmoney;
+    const startIdx = PAGE_SLICES[cs.pagesLoaded - 1][0];
+    return full.slice(startIdx);
+  }
+
+  // =========================================================================
+  // 3. FORMATTERS
+  // =========================================================================
+  function fmtPrice(v) {
+    return v == null ? "—" : v.toFixed(2);
+  }
+
+  function fmtSignedPrice(v) {
+    if (v == null) return "—";
+    if (Math.abs(v) < 1e-9) return "0.00";
+    return (v > 0 ? "+" : "") + v.toFixed(2);
+  }
+
+  function fmtSignedPct(v, digits = 2) {
+    if (v == null) return "—";
+    if (Math.abs(v) < 1e-9) return (0).toFixed(digits) + "%";
+    return (v > 0 ? "+" : "") + v.toFixed(digits) + "%";
+  }
+
+  function dirClass(v) {
+    if (v > 1e-9) return "up";
+    if (v < -1e-9) return "down";
+    return "flat";
+  }
+
+  function fmtVolumeLots(lots) {
+    if (lots >= 10000) return (lots / 10000).toFixed(2) + "万手";
+    return lots.toLocaleString("zh-CN") + "手";
+  }
+
+  // =========================================================================
+  // 4. DOM REFERENCES
+  // =========================================================================
+  const el = {
+    stage: document.getElementById("stage"),
+    appWindow: document.getElementById("appWindow"),
+    viewportReadout: document.getElementById("viewportReadout"),
+    layoutTopBtn: document.getElementById("layoutTopBtn"),
+    layoutRightBtn: document.getElementById("layoutRightBtn"),
+    modeFixedBtn: document.getElementById("modeFixedBtn"),
+    modeCompactBtn: document.getElementById("modeCompactBtn"),
+    modeFluidBtn: document.getElementById("modeFluidBtn"),
+    protoFailoverBtn: document.getElementById("protoFailoverBtn"),
+    resetEmptyBtn: document.getElementById("resetEmptyBtn"),
+    guideToggleBtn: document.getElementById("guideToggleBtn"),
+    guideDrawer: document.getElementById("guideDrawer"),
+    guideCloseBtn: document.getElementById("guideCloseBtn"),
+    guideProgress: document.getElementById("guideProgress"),
+    watchlistWidthHint: document.getElementById("watchlistWidthHint"),
+
+    searchWrap: document.getElementById("searchWrap"),
+    searchInput: document.getElementById("searchInput"),
+    searchClearBtn: document.getElementById("searchClearBtn"),
+    searchDropdown: document.getElementById("searchDropdown"),
+    searchDdLabel: document.getElementById("searchDdLabel"),
+    searchResults: document.getElementById("searchResults"),
+
+    watchlistCount: document.getElementById("watchlistCount"),
+    watchlistColHead: document.getElementById("watchlistColHead"),
+    watchlistBody: document.getElementById("watchlistBody"),
+    watchlistFooterInfo: document.getElementById("watchlistFooterInfo"),
+    quickAddMoreBtn: document.getElementById("quickAddMoreBtn"),
+    paneResizer: document.getElementById("paneResizer"),
+    resizerTip: document.getElementById("resizerTip"),
+
+    detailArea: document.getElementById("detailArea"),
+    workspaceEmpty: document.getElementById("workspaceEmpty"),
+    detailContent: document.getElementById("detailContent"),
+    emptyTryGoertekBtn: document.getElementById("emptyTryGoertekBtn"),
+    emptyFocusSearchBtn: document.getElementById("emptyFocusSearchBtn"),
+
+    qName: document.getElementById("qName"),
+    qCode: document.getElementById("qCode"),
+    qMarket: document.getElementById("qMarket"),
+    qPrice: document.getElementById("qPrice"),
+    qChangeGroup: document.getElementById("qChangeGroup"),
+    qChange: document.getElementById("qChange"),
+    qChangePct: document.getElementById("qChangePct"),
+    qTime: document.getElementById("qTime"),
+    qMetrics: document.getElementById("qMetrics"),
+    refreshQuoteBtn: document.getElementById("refreshQuoteBtn"),
+    toggleFollowBtn: document.getElementById("toggleFollowBtn"),
+    orderbookToggleBtn: document.getElementById("orderbookToggleBtn"),
+    obArrow: document.getElementById("obArrow"),
+    orderbookPopover: document.getElementById("orderbookPopover"),
+    closeObPopover: document.getElementById("closeObPopover"),
+    popoverOrderbookTable: document.getElementById("popoverOrderbookTable"),
+    rightOrderbookTable: document.getElementById("rightOrderbookTable"),
+
+    chartPanel: document.getElementById("chartPanel"),
+    chartSourcePill: document.getElementById("chartSourcePill"),
+    chartSourceText: document.getElementById("chartSourceText"),
+    chartAdjPill: document.getElementById("chartAdjPill"),
+    chartAsOfText: document.getElementById("chartAsOfText"),
+    loadEarlierBtn: document.getElementById("loadEarlierBtn"),
+    loadEarlierIcon: document.getElementById("loadEarlierIcon"),
+    loadEarlierLabel: document.getElementById("loadEarlierLabel"),
+    pageStatusChip: document.getElementById("pageStatusChip"),
+    zoomInBtn: document.getElementById("zoomInBtn"),
+    zoomOutBtn: document.getElementById("zoomOutBtn"),
+    zoomResetBtn: document.getElementById("zoomResetBtn"),
+
+    chartNotice: document.getElementById("chartNotice"),
+    chartNoticeIcon: document.getElementById("chartNoticeIcon"),
+    chartNoticeText: document.getElementById("chartNoticeText"),
+    switchBackTdxBtn: document.getElementById("switchBackTdxBtn"),
+    dismissNoticeBtn: document.getElementById("dismissNoticeBtn"),
+
+    chartStage: document.getElementById("chartStage"),
+    canvas: document.getElementById("klineCanvas"),
+    ohlcvHud: document.getElementById("ohlcvHud"),
+    leftEdgeRibbon: document.getElementById("leftEdgeRibbon"),
+
+    footerRangeText: document.getElementById("footerRangeText"),
+
+    appToast: document.getElementById("appToast")
+  };
+
+  let toastTimer = null;
+  function showToast(msg) {
+    el.appToast.textContent = msg;
+    el.appToast.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.appToast.classList.remove("show"), 2200);
+  }
+
+  function updateGuideProgress() {
+    const doneCount = Object.values(state.steps).filter(Boolean).length;
+    el.guideProgress.textContent = `${doneCount}/4`;
+    el.guideProgress.classList.toggle("all-done", doneCount === 4);
+    document.getElementById("stepItem1").classList.toggle("done", state.steps.s1);
+    document.getElementById("stepItem2").classList.toggle("done", state.steps.s2);
+    document.getElementById("stepItem3").classList.toggle("done", state.steps.s3);
+    document.getElementById("stepItem4").classList.toggle("done", state.steps.s4);
+  }
+
+  function checkStep3Done() {
+    if (state.step3Seen.loading && state.step3Seen.appended && state.step3Seen.exhausted && state.step3Seen.hovered) {
+      state.steps.s3 = true;
+      updateGuideProgress();
+    }
+  }
+
+  // =========================================================================
+  // 5. SEARCH LOGIC
+  // =========================================================================
+  function queryCatalog(raw) {
+    const q = raw.trim().toLowerCase();
+    if (!q) return STOCK_CATALOG;
+    return STOCK_CATALOG.filter((s) =>
+      s.name.toLowerCase().includes(q) ||
+      s.symbol.includes(q) ||
+      s.code.toLowerCase().includes(q) ||
+      s.tencentCode.toLowerCase().includes(q) ||
+      s.pinyin.toLowerCase().includes(q)
+    );
+  }
+
+  let currentSearchMatches = STOCK_CATALOG;
+
+  function renderSearchDropdown() {
+    const q = el.searchInput.value;
+    el.searchClearBtn.classList.toggle("visible", q.length > 0);
+    currentSearchMatches = queryCatalog(q);
+    if (state.searchActiveIdx >= currentSearchMatches.length) {
+      state.searchActiveIdx = 0;
+    }
+
+    el.searchDdLabel.textContent = q.trim()
+      ? `匹配结果（${currentSearchMatches.length} 只）`
+      : "沪深 A 股标的（输入名称 / 002241.SZ / sz002241 / gegf）";
+
+    if (currentSearchMatches.length === 0) {
+      el.searchResults.innerHTML = `<div class="search-empty">未找到「${escapeHtml(q)}」对应的沪深 A 股示例标的，试试「歌尔股份」或「002241.SZ」。</div>`;
+      return;
+    }
+
+    el.searchResults.innerHTML = currentSearchMatches.map((item, idx) => {
+      const s = STOCK_DATA.get(item.code);
+      const isFollowed = state.watchlist.includes(s.code);
+      const cls = dirClass(s.change);
+      const mktCls = s.market === "SZ" ? "sz" : "sh";
+      const mktText = s.market === "SZ" ? "深" : "沪";
+      return `
+        <div class="search-item ${idx === state.searchActiveIdx ? "active" : ""}" data-code="${s.code}" data-idx="${idx}" role="option">
+          <div class="search-item-id">
+            <span class="mkt-tag ${mktCls}">${mktText}</span>
+            <span class="search-item-name">${s.name}</span>
+            <span class="search-item-code">${s.code}</span>
+          </div>
+          <span class="search-item-price num ${cls}">${fmtPrice(s.price)}</span>
+          <span class="search-item-pct num ${cls}">${fmtSignedPct(s.changePct, 2)}</span>
+          <button type="button" class="search-add-btn ${isFollowed ? "added" : ""}" data-action="toggle-watch" data-code="${s.code}">
+            ${isFollowed ? "已加自选" : "+ 加自选"}
+          </button>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function openSearchDropdown() {
+    renderSearchDropdown();
+    el.searchDropdown.classList.add("open");
+  }
+
+  function closeSearchDropdown() {
+    el.searchDropdown.classList.remove("open");
+  }
+
+  function escapeHtml(str) {
+    return str.replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[ch]);
+  }
+
+  // =========================================================================
+  // 6. WATCHLIST & STOCK OPENING
+  // =========================================================================
+  function addToWatchlist(code, openAfter = true) {
+    const s = STOCK_DATA.get(code);
+    if (!s) return;
+    const wasIn = state.watchlist.includes(code);
+    if (!wasIn) {
+      state.watchlist.unshift(code);
+      showToast(`已将 ${s.name}（${s.code}）加入自选`);
+    }
+    if (code === "002241.SZ") {
+      state.steps.s1 = true;
+      updateGuideProgress();
+    }
+    if (openAfter) {
+      openStock(code, false);
+    } else {
+      renderWatchlist();
+      renderQuotePanel();
+    }
+  }
+
+  function removeFromWatchlist(code) {
+    const idx = state.watchlist.indexOf(code);
+    if (idx === -1) return;
+    const s = STOCK_DATA.get(code);
+    state.watchlist.splice(idx, 1);
+    showToast(`已将 ${s.name}（${s.code}）移出自选`);
+    renderWatchlist();
+    if (state.activeCode === code) {
+      renderQuotePanel();
+    }
+    if (el.searchDropdown.classList.contains("open")) {
+      renderSearchDropdown();
+    }
+  }
+
+  function openStock(code, fromWatchlistClick = false) {
+    if (!STOCK_DATA.has(code)) return;
+    const prev = state.activeCode;
+    state.activeCode = code;
+    state.orderbookOpen = false;
+    el.orderbookPopover.classList.remove("open");
+    el.obArrow.textContent = "▾";
+
+    if (fromWatchlistClick && prev && prev !== code && state.watchlist.length >= 2) {
+      state.steps.s2 = true;
+      updateGuideProgress();
+    }
+
+    el.workspaceEmpty.style.display = "none";
+    el.detailContent.style.display = "flex";
+
+    renderWatchlist();
+    renderQuotePanel();
+    renderChartChrome();
+    resizeAndDrawChart();
+  }
+
+  function renderWatchlist() {
+    const count = state.watchlist.length;
+    el.watchlistCount.textContent = `${count} 只`;
+    el.watchlistColHead.style.display = count > 0 ? "grid" : "none";
+    el.quickAddMoreBtn.style.display = count > 0 && count < 4 ? "inline-block" : "none";
+
+    if (count === 0) {
+      el.watchlistFooterInfo.textContent = "首次启动为空 · 本地自选";
+      el.watchlistBody.innerHTML = `
+        <div class="watchlist-empty">
+          <div class="watchlist-empty-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M8 3.2v9.6M3.2 8h9.6" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <h3>自选列表为空</h3>
+          <p>在顶部搜索框输入「歌尔股份」或「002241.SZ」，添加后即可在此快速切换看盘。</p>
+          <div class="quick-chips">
+            <button type="button" class="quick-chip" data-prefill="歌尔股份">搜：歌尔股份</button>
+            <button type="button" class="quick-chip" data-prefill="002241.SZ">搜：002241.SZ</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    el.watchlistFooterInfo.textContent = `已选 ${count} 只 · 腾讯报价口径`;
+    el.watchlistBody.innerHTML = state.watchlist.map((code) => {
+      const s = STOCK_DATA.get(code);
+      const cls = dirClass(s.change);
+      const active = code === state.activeCode ? "active" : "";
+      const mktCls = s.market === "SZ" ? "sz" : "sh";
+      const mktText = s.market === "SZ" ? "深" : "沪";
+      return `
+        <div class="watch-row ${active}" data-code="${s.code}" tabindex="0" role="button" aria-label="${s.name} ${s.code} 最新价 ${fmtPrice(s.price)} 涨跌幅 ${fmtSignedPct(s.changePct, 2)}">
+          <div class="watch-id">
+            <div class="watch-name-line">
+              <span class="watch-name">${s.name}</span>
+            </div>
+            <div class="watch-code">
+              <span class="watch-mkt ${mktCls}">${mktText}</span>
+              <span>${s.code}</span>
+            </div>
+          </div>
+          <div class="watch-price num ${cls}">${fmtPrice(s.price)}</div>
+          <div class="watch-pct num ${cls}">${fmtSignedPct(s.changePct, 2)}</div>
+          <button type="button" class="watch-remove" data-remove="${s.code}" title="移出自选" aria-label="移出 ${s.name}">×</button>
+        </div>
+      `;
+    }).join("");
+  }
+
+  // =========================================================================
+  // 7. QUOTE PANEL & FIVE-LEVEL ORDER BOOK
+  // =========================================================================
+  function renderOrderBookTable(tableEl, stock) {
+    const asks = [...stock.orderBook.asks].reverse(); // 卖五 -> 卖一
+    const bids = stock.orderBook.bids;                // 买一 -> 买五
+    const maxLots = Math.max(
+      ...asks.map((a) => a.lots),
+      ...bids.map((b) => b.lots),
+      1
+    );
+    const cn = ["一", "二", "三", "四", "五"];
+    const priceCls = (p) => dirClass(p - stock.prevClose);
+
+    const askRows = asks.map((a) => {
+      const w = Math.round((a.lots / maxLots) * 78);
+      return `
+        <tr>
+          <td>卖${cn[a.level - 1]}</td>
+          <td class="num ${priceCls(a.price)}" style="font-weight:600;">${fmtPrice(a.price)}</td>
+          <td class="num ob-bar-cell">
+            <span class="ob-bar-bg ask" style="width:${w}%;"></span>
+            <span style="position:relative;">${a.lots.toLocaleString("zh-CN")}</span>
+          </td>
+        </tr>
+      `;
+    }).join("");
+
+    const bidRows = bids.map((b) => {
+      const w = Math.round((b.lots / maxLots) * 78);
+      return `
+        <tr>
+          <td>买${cn[b.level - 1]}</td>
+          <td class="num ${priceCls(b.price)}" style="font-weight:600;">${fmtPrice(b.price)}</td>
+          <td class="num ob-bar-cell">
+            <span class="ob-bar-bg bid" style="width:${w}%;"></span>
+            <span style="position:relative;">${b.lots.toLocaleString("zh-CN")}</span>
+          </td>
+        </tr>
+      `;
+    }).join("");
+
+    tableEl.innerHTML = `
+      <thead>
+        <tr><th>档位</th><th>价格</th><th>手数</th></tr>
+      </thead>
+      <tbody>
+        ${askRows}
+        <tr class="ob-split-row"><td colspan="3">现价 <strong class="num ${dirClass(stock.change)}">${fmtPrice(stock.price)}</strong> · 昨收 <span class="num">${fmtPrice(stock.prevClose)}</span></td></tr>
+        ${bidRows}
+      </tbody>
+    `;
+  }
+
+  function renderQuotePanel() {
+    if (!state.activeCode) return;
+    const s = STOCK_DATA.get(state.activeCode);
+    const cls = dirClass(s.change);
+    const followed = state.watchlist.includes(s.code);
+
+    el.qName.textContent = s.name;
+    el.qCode.textContent = s.code;
+    el.qMarket.textContent = s.marketLabel;
+
+    el.qPrice.textContent = fmtPrice(s.price);
+    el.qPrice.className = `price-value num ${cls}`;
+    el.qChange.textContent = fmtSignedPrice(s.change);
+    el.qChangePct.textContent = fmtSignedPct(s.changePct, 2);
+    el.qChangeGroup.className = `price-change-group num ${cls}`;
+
+    el.qTime.textContent = `${s.quoteTime} (北京)`;
+
+    el.toggleFollowBtn.textContent = followed ? "已加自选 ✓" : "+ 加入自选";
+    el.toggleFollowBtn.className = followed ? "btn-secondary followed" : "btn-primary";
+    el.toggleFollowBtn.title = followed ? "点击移出自选" : "点击加入左侧自选列表";
+
+    const openCls = dirClass(s.open - s.prevClose);
+    const highCls = dirClass(s.high - s.prevClose);
+    const lowCls = dirClass(s.low - s.prevClose);
+
+    const metrics = [
+      { label: "今开", val: fmtPrice(s.open), cls: openCls },
+      { label: "昨收", val: fmtPrice(s.prevClose), cls: "" },
+      { label: "最高", val: fmtPrice(s.high), cls: highCls },
+      { label: "最低", val: fmtPrice(s.low), cls: lowCls },
+      { label: "量比", val: s.volumeRatio.toFixed(2), cls: "" },
+      { label: "成交量", val: fmtVolumeLots(s.latestVolLots), cls: "" },
+      { label: "成交额", val: s.turnoverAmountYi.toFixed(2) + "亿", cls: "" },
+      { label: "换手率", val: s.turnoverRate.toFixed(2) + "%", cls: "" }
+    ];
+
+    el.qMetrics.innerHTML = metrics.map((m) => `
+      <span class="metric-item">
+        <span class="metric-label">${m.label}</span>
+        <span class="metric-val num ${m.cls}">${m.val}</span>
+      </span>
+    `).join("");
+
+    renderOrderBookTable(el.popoverOrderbookTable, s);
+    renderOrderBookTable(el.rightOrderbookTable, s);
+  }
+
+  function refreshActiveQuote() {
+    if (!state.activeCode) return;
+    const s = STOCK_DATA.get(state.activeCode);
+    el.refreshQuoteBtn.disabled = true;
+    el.refreshQuoteBtn.innerHTML = `<span class="spinner"></span>刷新中…`;
+
+    setTimeout(() => {
+      // Simulate tiny realistic quote refresh timestamp increment (keeps sample consistent)
+      const [datePart, timePart] = s.quoteTime.split(" ");
+      const [hh, mm, ss] = timePart.split(":").map(Number);
+      const nextSec = (ss + 3) % 60;
+      const nextMin = mm + (ss + 3 >= 60 ? 1 : 0);
+      s.quoteTime = `${datePart} ${pad2(hh)}:${pad2(nextMin % 60)}:${pad2(nextSec)}`;
+
+      el.refreshQuoteBtn.disabled = false;
+      el.refreshQuoteBtn.textContent = "刷新报价";
+      renderQuotePanel();
+      el.qPrice.classList.add("flash");
+      setTimeout(() => el.qPrice.classList.remove("flash"), 360);
+      showToast(`已刷新 ${s.name} 腾讯报价（示例数据）`);
+    }, 420);
+  }
+
+  // =========================================================================
+  // 8. CHART CHROME, HISTORY PAGINATION & SOURCE SWITCHING
+  // =========================================================================
+  let ribbonTimer = null;
+  function showLeftRibbon(type, html, autoHideMs = 0) {
+    clearTimeout(ribbonTimer);
+    if (!type) {
+      el.leftEdgeRibbon.className = "left-edge-ribbon";
+      el.leftEdgeRibbon.innerHTML = "";
+      return;
+    }
+    el.leftEdgeRibbon.className = `left-edge-ribbon visible ${type}`;
+    el.leftEdgeRibbon.innerHTML = html;
+    if (autoHideMs > 0) {
+      ribbonTimer = setTimeout(() => {
+        el.leftEdgeRibbon.classList.remove("visible");
+      }, autoHideMs);
+    }
+  }
+
+  function syncProtoFailoverBtn() {
+    if (!state.activeCode) {
+      el.protoFailoverBtn.disabled = true;
+      el.protoFailoverBtn.className = "proto-btn proto-failover";
+      el.protoFailoverBtn.textContent = "模拟主源超时切东财";
+      el.protoFailoverBtn.title = "打开任意个股后，可模拟通达信 MAC 主源超时并降级至东方财富";
+      return;
+    }
+    const cs = getStockChartState(state.activeCode);
+    const isTdx = cs.source === "tdx";
+    el.protoFailoverBtn.disabled = cs.switchingSource || cs.loadingPage;
+    el.protoFailoverBtn.className = isTdx ? "proto-btn proto-failover" : "proto-btn proto-failover is-fallback";
+    el.protoFailoverBtn.textContent = isTdx ? "模拟主源超时切东财" : "切回通达信 MAC";
+    el.protoFailoverBtn.title = isTdx
+      ? "模拟通达信 MAC 请求超时并自动降级至东方财富"
+      : "恢复主源通达信 MAC 前复权日 K";
+  }
+
+  function renderChartChrome() {
+    syncProtoFailoverBtn();
+    if (!state.activeCode) return;
+    const cs = getStockChartState(state.activeCode);
+    const bars = getLoadedBars(state.activeCode);
+    const firstDate = bars[0].date;
+    const lastDate = bars[bars.length - 1].date;
+    const isTdx = cs.source === "tdx";
+
+    // Primary K-line Header Provenance (Source, Adjustment, As-Of Date)
+    el.chartSourcePill.disabled = cs.switchingSource || cs.loadingPage;
+    el.chartSourcePill.className = isTdx ? "chart-src-pill" : "chart-src-pill fallback";
+    el.chartSourceText.textContent = isTdx
+      ? "来源：通达信 MAC"
+      : (cs.switchedViaFailover ? "来源：东方财富（降级）" : "来源：东方财富");
+    el.chartAdjPill.textContent = isTdx ? "前复权" : "前复权 (fqt=1)";
+    el.chartAsOfText.textContent = `截至 ${lastDate}`;
+
+    // Load earlier button
+    if (cs.loadingPage) {
+      el.loadEarlierBtn.disabled = true;
+      el.loadEarlierBtn.className = "page-btn";
+      el.loadEarlierIcon.innerHTML = `<span class="spinner"></span>`;
+      el.loadEarlierLabel.textContent = "加载中…";
+    } else if (cs.exhausted) {
+      el.loadEarlierBtn.disabled = true;
+      el.loadEarlierBtn.className = "page-btn exhausted";
+      el.loadEarlierIcon.textContent = "⇤";
+      el.loadEarlierLabel.textContent = "暂无更早数据";
+    } else {
+      el.loadEarlierBtn.disabled = cs.switchingSource;
+      el.loadEarlierBtn.className = "page-btn";
+      el.loadEarlierIcon.textContent = "←";
+      el.loadEarlierLabel.textContent = "加载更早";
+    }
+
+    // Inline page status chip (shown only for active loading / append / exhausted states)
+    el.pageStatusChip.className = `page-status-chip ${cs.pageFeedback.type}`;
+    if (cs.pageFeedback.type === "loading") {
+      el.pageStatusChip.innerHTML = `<span class="spinner"></span><span>${cs.pageFeedback.text}</span>`;
+    } else {
+      el.pageStatusChip.textContent = cs.pageFeedback.text;
+    }
+
+    // Chart notice banner
+    if (cs.notice && cs.notice.type) {
+      el.chartNotice.className = `chart-notice visible ${cs.notice.type === "switching" ? "switching" : ""}`;
+      el.chartNoticeIcon.innerHTML = cs.notice.type === "switching"
+        ? `<span class="spinner"></span>`
+        : `<span style="font-weight:700;">⇄</span>`;
+      el.chartNoticeText.textContent = cs.notice.text;
+      el.switchBackTdxBtn.style.display = (!isTdx && cs.notice.type !== "switching") ? "inline-block" : "none";
+      el.dismissNoticeBtn.style.display = cs.notice.type === "switching" ? "none" : "inline-flex";
+    } else {
+      el.chartNotice.className = "chart-notice";
+    }
+
+    // Secondary Footer: History Range (always preserved without truncation)
+    el.footerRangeText.textContent = `历史区间：${firstDate} ~ ${lastDate}（共 ${bars.length} 根）`;
+  }
+
+  function triggerLoadEarlier(origin = "button") {
+    if (!state.activeCode) return;
+    const code = state.activeCode;
+    const cs = getStockChartState(code);
+    if (cs.loadingPage || cs.switchingSource) return;
+
+    const barsBefore = getLoadedBars(code);
+    const oldestBefore = barsBefore[0].date;
+    const srcName = cs.source === "tdx" ? "通达信 MAC" : "东方财富";
+
+    cs.loadingPage = true;
+    state.step3Seen.loading = true;
+
+    // Case A: All 3 pages already loaded -> check & resolve to "暂无更早数据"
+    if (cs.pagesLoaded >= PAGE_SLICES.length) {
+      cs.pageFeedback = { type: "loading", text: `正在向 ${srcName} 检查 ${oldestBefore} 之前数据…` };
+      renderChartChrome();
+      showLeftRibbon("loading", `<span class="spinner"></span><span>正在检查 ${oldestBefore} 之前是否还有更早日 K…</span>`);
+
+      setTimeout(() => {
+        cs.loadingPage = false;
+        cs.exhausted = true;
+        cs.pageFeedback = { type: "exhausted", text: `暂无更早数据（最早 ${oldestBefore} · 共 ${barsBefore.length} 根）` };
+        state.step3Seen.exhausted = true;
+        checkStep3Done();
+
+        if (state.activeCode === code) {
+          renderChartChrome();
+          showLeftRibbon("exhausted", `<span>⇤ 已到达最早历史记录（${oldestBefore}），暂无更早数据</span>`, 3600);
+          drawChart();
+        }
+      }, 520);
+      return;
+    }
+
+    // Case B: Load next earlier page
+    cs.pageFeedback = { type: "loading", text: `正在向 ${srcName} 请求 ${oldestBefore} 之前日 K…` };
+    renderChartChrome();
+    showLeftRibbon("loading", `<span class="spinner"></span><span>正在从 ${srcName} 加载 ${oldestBefore} 之前历史日 K…</span>`);
+
+    setTimeout(() => {
+      const prevCount = barsBefore.length;
+      cs.pagesLoaded += 1;
+      const barsAfter = getLoadedBars(code);
+      const added = barsAfter.length - prevCount;
+      const newOldest = barsAfter[0].date;
+
+      // Preserve user's visual bar anchor and nudge slightly left to reveal newly prepended bars!
+      cs.viewRightIndex += added;
+      if (origin === "button" || cs.viewRightIndex - cs.viewCount > added - 4) {
+        // Pan nicely so the boundary and freshly prepended candles are immediately visible
+        const targetLeft = Math.max(0, added - Math.min(22, Math.floor(cs.viewCount * 0.38)));
+        cs.viewRightIndex = Math.min(barsAfter.length - 0.5, targetLeft + cs.viewCount);
+      }
+
+      cs.loadingPage = false;
+      cs.newBoundaryDate = oldestBefore;
+      cs.pageFeedback = {
+        type: "success",
+        text: `✓ 成功追加 ${added} 根（至 ${newOldest}，共 ${barsAfter.length} 根）`
+      };
+      state.step3Seen.appended = true;
+      checkStep3Done();
+
+      if (state.activeCode === code) {
+        renderChartChrome();
+        const moreHint = cs.pagesLoaded >= PAGE_SLICES.length ? "（再次左拖或点击将提示暂无更早数据）" : "";
+        showLeftRibbon("success", `<span>✓ 已追加 ${added} 根更早日 K 至 ${newOldest}${moreHint}</span>`, 3800);
+        drawChart();
+      }
+    }, 680);
+  }
+
+  function switchKlineSource(targetSource, viaFailover = false) {
+    if (!state.activeCode) return;
+    const code = state.activeCode;
+    const cs = getStockChartState(code);
+    if (cs.switchingSource || cs.loadingPage) return;
+    if (cs.source === targetSource && !viaFailover) return;
+
+    cs.switchingSource = true;
+    const targetName = targetSource === "eastmoney" ? "东方财富" : "通达信 MAC";
+    cs.notice = {
+      type: "switching",
+      text: viaFailover
+        ? "通达信 MAC 请求超时（模拟 5s 超时），正在按降级链自动切换至东方财富…"
+        : `正在将 K 线数据源切换为「${targetName}」（腾讯实时报价不受影响）…`
+    };
+    renderChartChrome();
+
+    setTimeout(() => {
+      cs.source = targetSource;
+      cs.switchingSource = false;
+      cs.switchedViaFailover = viaFailover && targetSource === "eastmoney";
+
+      const bars = getLoadedBars(code);
+      const lastDate = bars[bars.length - 1].date;
+
+      if (targetSource === "eastmoney") {
+        state.steps.s4 = true;
+        updateGuideProgress();
+        cs.notice = {
+          type: viaFailover ? "fallback" : "manual",
+          text: viaFailover
+            ? `已自动从「通达信 MAC」降级至「东方财富」· 日 K · 前复权（fqt=1）· 数据截至 ${lastDate}（示例数据）`
+            : `已将 K 线从「通达信 MAC」切换至「东方财富」· 日 K · 前复权（fqt=1）· 数据截至 ${lastDate}（示例数据）`
+        };
+      } else {
+        cs.notice = null;
+        showToast("已切回主源「通达信 MAC」（前复权日 K）");
+      }
+
+      if (state.activeCode === code) {
+        renderChartChrome();
+        drawChart();
+      }
+    }, viaFailover ? 760 : 520);
+  }
+
+  // =========================================================================
+  // 9. HIGH-DPI HTML5 CANVAS K-LINE + VOLUME CHART ENGINE
+  // =========================================================================
+  const chartInteraction = {
+    hoverIndex: -1,
+    hoverX: -1,
+    hoverY: -1,
+    isDragging: false,
+    dragStartX: 0,
+    dragStartRightIndex: 0,
+    pullPastLeftPx: 0,
+    plotRect: { left: 10, right: 66, top: 34, bottom: 26, width: 100, height: 100, priceH: 70, volTop: 80, volH: 20 }
+  };
+
+  function getVisibleSlice(bars, cs) {
+    const n = bars.length;
+    const count = Math.max(18, Math.min(n, Math.round(cs.viewCount)));
+    cs.viewCount = count;
+    const minRight = Math.min(n - 0.5, count - 0.5);
+    const maxRight = n - 0.5;
+    if (cs.viewRightIndex > maxRight) cs.viewRightIndex = maxRight;
+    if (cs.viewRightIndex < minRight) cs.viewRightIndex = minRight;
+
+    const rightFloat = cs.viewRightIndex;
+    const leftFloat = rightFloat - count;
+    const startIdx = Math.max(0, Math.floor(leftFloat));
+    const endIdx = Math.min(n - 1, Math.ceil(rightFloat));
+    return { startIdx, endIdx, leftFloat, rightFloat, count };
+  }
+
+  function renderOhlcvHud(bar, isHovering) {
+    if (!bar) {
+      el.ohlcvHud.innerHTML = "";
+      return;
+    }
+    const cls = dirClass(bar.change);
+    const openCls = dirClass(bar.open - bar.prevClose);
+    const highCls = dirClass(bar.high - bar.prevClose);
+    const lowCls = dirClass(bar.low - bar.prevClose);
+
+    el.ohlcvHud.innerHTML = `
+      <span class="ohlcv-badge ${isHovering ? "hovering" : ""} mono">${isHovering ? bar.date : "最新 " + bar.date}</span>
+      <span class="ohlcv-field"><span class="k">开</span><span class="v num ${openCls}">${fmtPrice(bar.open)}</span></span>
+      <span class="ohlcv-field"><span class="k">高</span><span class="v num ${highCls}">${fmtPrice(bar.high)}</span></span>
+      <span class="ohlcv-field"><span class="k">低</span><span class="v num ${lowCls}">${fmtPrice(bar.low)}</span></span>
+      <span class="ohlcv-field"><span class="k">收</span><span class="v num ${cls}">${fmtPrice(bar.close)}</span></span>
+      <span class="ohlcv-field"><span class="k">涨跌</span><span class="v num ${cls}">${fmtSignedPct(bar.changePct, 2)}</span></span>
+      <span class="ohlcv-field"><span class="k">成交量</span><span class="v num">${fmtVolumeLots(bar.volume)}</span></span>
+    `;
+  }
+
+  function resizeAndDrawChart() {
+    if (!state.activeCode) return;
+    const rect = el.chartStage.getBoundingClientRect();
+    if (rect.width < 20 || rect.height < 20) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    el.canvas.width = Math.floor(rect.width * dpr);
+    el.canvas.height = Math.floor(rect.height * dpr);
+    drawChart();
+  }
+
+  function drawChart() {
+    if (!state.activeCode) return;
+    const rect = el.chartStage.getBoundingClientRect();
+    if (rect.width < 20 || rect.height < 20) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const W = rect.width;
+    const H = rect.height;
+    const ctx = el.canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const bars = getLoadedBars(state.activeCode);
+    const cs = getStockChartState(state.activeCode);
+    const { startIdx, endIdx, leftFloat, count } = getVisibleSlice(bars, cs);
+
+    // Geometry: crisp margins, ~74% K-line, ~26% Volume
+    const padLeft = 10;
+    const padRight = 72;
+    const padTop = 34;
+    const padBottom = 26;
+    const gapBetween = 18;
+
+    const plotW = Math.max(80, W - padLeft - padRight);
+    const totalPlotH = Math.max(120, H - padTop - padBottom - gapBetween);
+    const priceH = Math.floor(totalPlotH * 0.74);
+    const volTop = padTop + priceH + gapBetween;
+    const volH = Math.max(46, totalPlotH - priceH);
+
+    chartInteraction.plotRect = {
+      left: padLeft, right: padLeft + plotW, top: padTop, bottom: H - padBottom,
+      width: plotW, height: totalPlotH, priceH, volTop, volH
+    };
+
+    // Clear canvas
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, W, H);
+
+    // Compute price & volume bounds in visible window
+    let minP = Infinity;
+    let maxP = -Infinity;
+    let maxV = 0;
+    for (let i = startIdx; i <= endIdx; i++) {
+      const b = bars[i];
+      if (b.low < minP) minP = b.low;
+      if (b.high > maxP) maxP = b.high;
+      if (b.volume > maxV) maxV = b.volume;
+    }
+    if (!isFinite(minP) || !isFinite(maxP)) return;
+    const pSpan = Math.max(0.04, maxP - minP);
+    const pPad = pSpan * 0.08;
+    const yMin = minP - pPad;
+    const yMax = maxP + pPad;
+    const yRange = yMax - yMin;
+
+    const stepX = plotW / count;
+    const idxToX = (i) => padLeft + (i - leftFloat) * stepX;
+    const priceToY = (p) => padTop + ((yMax - p) / yRange) * priceH;
+    const volToY = (v) => volTop + volH - (maxV > 0 ? (v / (maxV * 1.12)) * volH : 0);
+
+    // 1. Subtle horizontal gridlines + Right Y-Axis price labels
+    const yTicks = 5;
+    ctx.font = '11.5px "Cascadia Mono", Consolas, monospace';
+    ctx.textBaseline = "middle";
+    for (let t = 0; t <= yTicks; t++) {
+      const p = yMax - (yRange * t) / yTicks;
+      const y = Math.round(padTop + (priceH * t) / yTicks) + 0.5;
+      ctx.strokeStyle = "#eef2f7";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padLeft, y);
+      ctx.lineTo(padLeft + plotW, y);
+      ctx.stroke();
+
+      ctx.fillStyle = "#6e8094";
+      ctx.textAlign = "left";
+      ctx.fillText(p.toFixed(2), padLeft + plotW + 7, y);
+    }
+
+    // 2. Pane divider between K-line and Volume + Volume sub-header label
+    const divY = Math.round(padTop + priceH + gapBetween / 2) + 0.5;
+    ctx.strokeStyle = "#dfe7f0";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, divY);
+    ctx.lineTo(W, divY);
+    ctx.stroke();
+
+    ctx.fillStyle = "#7a8da1";
+    ctx.font = '11px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText("成交量（手）", padLeft + 2, divY + 3);
+
+    // Volume top gridline & max tick label
+    const vMidY = Math.round(volTop + volH * 0.5) + 0.5;
+    ctx.strokeStyle = "#f1f4f8";
+    ctx.beginPath();
+    ctx.moveTo(padLeft, vMidY);
+    ctx.lineTo(padLeft + plotW, vMidY);
+    ctx.stroke();
+
+    ctx.fillStyle = "#7a8da1";
+    ctx.font = '11px "Cascadia Mono", Consolas, monospace';
+    ctx.textBaseline = "middle";
+    ctx.fillText(maxV >= 10000 ? (maxV / 10000).toFixed(1) + "万" : String(maxV), padLeft + plotW + 7, volTop + 8);
+    ctx.fillText(maxV >= 20000 ? (maxV / 20000).toFixed(1) + "万" : String(Math.round(maxV / 2)), padLeft + plotW + 7, vMidY);
+
+    // Right axis vertical divider + Bottom X-axis divider
+    const rightAxisX = Math.round(padLeft + plotW) + 0.5;
+    const bottomAxisY = Math.round(H - padBottom) + 0.5;
+    ctx.strokeStyle = "#dce3ec";
+    ctx.beginPath();
+    ctx.moveTo(rightAxisX, 0);
+    ctx.lineTo(rightAxisX, bottomAxisY);
+    ctx.moveTo(0, bottomAxisY);
+    ctx.lineTo(W, bottomAxisY);
+    ctx.stroke();
+
+    // 3. Vertical date gridlines & X-axis labels
+    const desiredXTicks = Math.max(4, Math.floor(plotW / 130));
+    const tickInterval = Math.max(1, Math.round(count / desiredXTicks));
+    ctx.font = '11px "Cascadia Mono", Consolas, monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+
+    for (let i = startIdx; i <= endIdx; i++) {
+      if (i % tickInterval !== 0 && i !== endIdx) continue;
+      const x = Math.round(idxToX(i)) + 0.5;
+      if (x < padLeft + 26 || x > padLeft + plotW - 26) continue;
+
+      ctx.strokeStyle = "#f1f4f8";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x, padTop);
+      ctx.lineTo(x, padTop + priceH);
+      ctx.moveTo(x, volTop);
+      ctx.lineTo(x, bottomAxisY);
+      ctx.stroke();
+
+      ctx.fillStyle = "#6e8094";
+      ctx.fillText(bars[i].date, x, bottomAxisY + 6);
+    }
+
+    // 4. Optional new-history pagination boundary marker (shows where earlier page was prepended)
+    if (cs.newBoundaryDate) {
+      const bIdx = bars.findIndex((b) => b.date === cs.newBoundaryDate);
+      if (bIdx > 0 && bIdx >= startIdx && bIdx <= endIdx) {
+        const bx = Math.round(idxToX(bIdx) - stepX * 0.5) + 0.5;
+        if (bx >= padLeft && bx <= padLeft + plotW) {
+          ctx.save();
+          ctx.fillStyle = "rgba(12, 148, 99, 0.045)";
+          ctx.fillRect(padLeft, padTop, Math.max(0, bx - padLeft), priceH);
+          ctx.strokeStyle = "rgba(12, 148, 99, 0.55)";
+          ctx.setLineDash([4, 3]);
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(bx, padTop);
+          ctx.lineTo(bx, bottomAxisY);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.fillStyle = "#0f6b47";
+          ctx.font = '11px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+          ctx.textAlign = "right";
+          ctx.textBaseline = "top";
+          if (bx - padLeft > 86) {
+            ctx.fillText("← 新追加历史", bx - 6, padTop + 4);
+          }
+          ctx.restore();
+        }
+      }
+    }
+
+    // 5. Left-edge history indicator inside canvas when oldest loaded bar is in view
+    if (startIdx === 0 && !cs.loadingPage) {
+      const oldestX = idxToX(0);
+      if (oldestX >= padLeft && oldestX < padLeft + 140) {
+        ctx.save();
+        ctx.strokeStyle = cs.exhausted ? "#cbd5e1" : "#93c5fd";
+        ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 1;
+        const edgeX = Math.max(padLeft + 1, Math.round(oldestX - stepX * 0.5)) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(edgeX, padTop);
+        ctx.lineTo(edgeX, padTop + priceH);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 6. Candlesticks & Volume Bars (Clipped strictly inside plotW)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padLeft, 0, plotW, bottomAxisY);
+    ctx.clip();
+
+    const bodyW = Math.max(2, Math.min(18, Math.floor(stepX * 0.66)));
+    const halfW = bodyW / 2;
+
+    for (let i = startIdx; i <= endIdx; i++) {
+      const b = bars[i];
+      const cx = idxToX(i);
+      const isUp = b.close >= b.open;
+      const color = isUp ? "#dc2e3c" : "#0c9463";
+      const volColor = isUp ? "rgba(220, 46, 60, 0.52)" : "rgba(12, 148, 99, 0.52)";
+
+      const yHigh = priceToY(b.high);
+      const yLow = priceToY(b.low);
+      const yOpen = priceToY(b.open);
+      const yClose = priceToY(b.close);
+
+      // Wick
+      const wickX = Math.round(cx) + 0.5;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(wickX, yHigh);
+      ctx.lineTo(wickX, yLow);
+      ctx.stroke();
+
+      // Candle body
+      const topY = Math.min(yOpen, yClose);
+      const rawH = Math.abs(yClose - yOpen);
+      const bh = Math.max(1.5, rawH);
+      ctx.fillStyle = color;
+      ctx.fillRect(Math.round(cx - halfW), Math.round(topY), bodyW, Math.round(bh));
+
+      // Volume bar
+      const vy = volToY(b.volume);
+      const vh = Math.max(1, volTop + volH - vy);
+      ctx.fillStyle = i === chartInteraction.hoverIndex ? color : volColor;
+      ctx.fillRect(Math.round(cx - halfW), Math.round(vy), bodyW, Math.round(vh));
+    }
+
+    ctx.restore();
+
+    // 7. Latest close horizontal reference line + right-axis price pill
+    const latestBar = bars[bars.length - 1];
+    const latestY = priceToY(latestBar.close);
+    if (latestY >= padTop && latestY <= padTop + priceH) {
+      const refColor = latestBar.change >= 0 ? "#dc2e3c" : "#0c9463";
+      ctx.save();
+      ctx.strokeStyle = refColor;
+      ctx.globalAlpha = 0.45;
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padLeft, Math.round(latestY) + 0.5);
+      ctx.lineTo(padLeft + plotW, Math.round(latestY) + 0.5);
+      ctx.stroke();
+      ctx.restore();
+
+      // Price badge on Y-axis
+      ctx.fillStyle = refColor;
+      ctx.fillRect(padLeft + plotW + 1, Math.round(latestY - 9), padRight - 3, 18);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = '600 11px "Cascadia Mono", Consolas, monospace';
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(latestBar.close.toFixed(2), padLeft + plotW + 6, latestY);
+    }
+
+    // 8. Hover Crosshair + Axis Badges
+    const hi = chartInteraction.hoverIndex;
+    if (hi >= startIdx && hi <= endIdx) {
+      const hb = bars[hi];
+      const hx = Math.round(idxToX(hi)) + 0.5;
+      const hy = chartInteraction.hoverY;
+
+      ctx.save();
+      ctx.strokeStyle = "#64748b";
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1;
+      // Vertical crosshair
+      ctx.beginPath();
+      ctx.moveTo(hx, padTop);
+      ctx.lineTo(hx, bottomAxisY);
+      ctx.stroke();
+
+      // Horizontal crosshair (if inside price or vol region)
+      if (hy >= padTop && hy <= padTop + priceH) {
+        const snapY = Math.round(hy) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(padLeft, snapY);
+        ctx.lineTo(padLeft + plotW, snapY);
+        ctx.stroke();
+
+        const hoverPrice = yMax - ((hy - padTop) / priceH) * yRange;
+        ctx.setLineDash([]);
+        ctx.fillStyle = "#12243a";
+        ctx.fillRect(padLeft + plotW + 1, Math.round(hy - 9), padRight - 3, 18);
+        ctx.fillStyle = "#ffffff";
+        ctx.font = '600 11px "Cascadia Mono", Consolas, monospace';
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(hoverPrice.toFixed(2), padLeft + plotW + 6, hy);
+      }
+
+      // Highlight ring on hovered bar close
+      const closeY = priceToY(hb.close);
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = hb.close >= hb.open ? "#dc2e3c" : "#0c9463";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(hx, closeY, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // X-axis date badge
+      const dateW = 78;
+      const dateX = Math.max(padLeft, Math.min(padLeft + plotW - dateW, hx - dateW / 2));
+      ctx.fillStyle = "#12243a";
+      ctx.fillRect(Math.round(dateX), bottomAxisY + 2, dateW, 20);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = '600 11px "Cascadia Mono", Consolas, monospace';
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(hb.date, dateX + dateW / 2, bottomAxisY + 12);
+      ctx.restore();
+
+      renderOhlcvHud(hb, true);
+    } else {
+      renderOhlcvHud(latestBar, false);
+    }
+  }
+
+  // =========================================================================
+  // 10. EVENT BINDINGS
+  // =========================================================================
+
+  // --- Search input & dropdown ---
+  el.searchInput.addEventListener("focus", () => openSearchDropdown());
+  el.searchInput.addEventListener("input", () => {
+    state.searchActiveIdx = 0;
+    openSearchDropdown();
+  });
+
+  el.searchClearBtn.addEventListener("click", () => {
+    el.searchInput.value = "";
+    state.searchActiveIdx = 0;
+    renderSearchDropdown();
+    el.searchInput.focus();
+  });
+
+  el.searchInput.addEventListener("keydown", (e) => {
+    if (!el.searchDropdown.classList.contains("open")) {
+      if (e.key === "ArrowDown" || e.key === "Enter") openSearchDropdown();
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      state.searchActiveIdx = (state.searchActiveIdx + 1) % Math.max(1, currentSearchMatches.length);
+      renderSearchDropdown();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      state.searchActiveIdx = (state.searchActiveIdx - 1 + Math.max(1, currentSearchMatches.length)) % Math.max(1, currentSearchMatches.length);
+      renderSearchDropdown();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const target = currentSearchMatches[state.searchActiveIdx];
+      if (target) {
+        addToWatchlist(target.code, true);
+        el.searchInput.value = "";
+        closeSearchDropdown();
+      }
+    } else if (e.key === "Escape") {
+      closeSearchDropdown();
+      el.searchInput.blur();
+    }
+  });
+
+  el.searchResults.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-action='toggle-watch']");
+    if (btn) {
+      e.stopPropagation();
+      const code = btn.dataset.code;
+      if (state.watchlist.includes(code)) {
+        removeFromWatchlist(code);
+      } else {
+        addToWatchlist(code, true);
+        el.searchInput.value = "";
+        closeSearchDropdown();
+      }
+      return;
+    }
+    const row = e.target.closest(".search-item");
+    if (row) {
+      const code = row.dataset.code;
+      openStock(code, false);
+      el.searchInput.value = "";
+      closeSearchDropdown();
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    if (!el.searchWrap.contains(e.target)) closeSearchDropdown();
+    if (state.orderbookOpen && !el.orderbookPopover.contains(e.target) && !el.orderbookToggleBtn.contains(e.target)) {
+      state.orderbookOpen = false;
+      el.orderbookPopover.classList.remove("open");
+      el.obArrow.textContent = "▾";
+    }
+    if (el.guideDrawer.classList.contains("open") && !el.guideDrawer.contains(e.target) && !el.guideToggleBtn.contains(e.target)) {
+      el.guideDrawer.classList.remove("open");
+      el.guideToggleBtn.classList.remove("guide-active");
+    }
+  });
+
+  // Global "/" or Ctrl+K search shortcut
+  document.addEventListener("keydown", (e) => {
+    if ((e.key === "/" && document.activeElement !== el.searchInput) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k")) {
+      e.preventDefault();
+      el.searchInput.focus();
+      el.searchInput.select();
+      openSearchDropdown();
+    }
+  });
+
+  // --- Watchlist clicks ---
+  el.watchlistBody.addEventListener("click", (e) => {
+    const chip = e.target.closest(".quick-chip");
+    if (chip) {
+      el.searchInput.value = chip.dataset.prefill;
+      el.searchInput.focus();
+      openSearchDropdown();
+      return;
+    }
+    const rm = e.target.closest("[data-remove]");
+    if (rm) {
+      e.stopPropagation();
+      removeFromWatchlist(rm.dataset.remove);
+      return;
+    }
+    const row = e.target.closest(".watch-row");
+    if (row) {
+      openStock(row.dataset.code, true);
+    }
+  });
+
+  el.watchlistBody.addEventListener("keydown", (e) => {
+    const row = e.target.closest(".watch-row");
+    if (row && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      openStock(row.dataset.code, true);
+    }
+  });
+
+  el.quickAddMoreBtn.addEventListener("click", () => {
+    const extras = ["600519.SH", "300750.SZ", "600036.SH"];
+    let added = 0;
+    extras.forEach((c) => {
+      if (!state.watchlist.includes(c)) {
+        state.watchlist.push(c);
+        added++;
+      }
+    });
+    renderWatchlist();
+    renderQuotePanel();
+    if (added > 0) showToast(`已加入 ${added} 只示例对比股，可在左侧点击切换`);
+  });
+
+  // --- Empty workspace quick-start buttons ---
+  el.emptyTryGoertekBtn.addEventListener("click", () => {
+    el.searchInput.value = "歌尔股份";
+    el.searchInput.focus();
+    openSearchDropdown();
+  });
+
+  el.emptyFocusSearchBtn.addEventListener("click", () => {
+    el.searchInput.focus();
+    openSearchDropdown();
+  });
+
+  // --- Quote actions ---
+  el.refreshQuoteBtn.addEventListener("click", refreshActiveQuote);
+  el.toggleFollowBtn.addEventListener("click", () => {
+    if (!state.activeCode) return;
+    if (state.watchlist.includes(state.activeCode)) {
+      removeFromWatchlist(state.activeCode);
+    } else {
+      addToWatchlist(state.activeCode, false);
+    }
+  });
+
+  el.orderbookToggleBtn.addEventListener("click", () => {
+    state.orderbookOpen = !state.orderbookOpen;
+    el.orderbookPopover.classList.toggle("open", state.orderbookOpen);
+    el.obArrow.textContent = state.orderbookOpen ? "▴" : "▾";
+  });
+
+  el.closeObPopover.addEventListener("click", () => {
+    state.orderbookOpen = false;
+    el.orderbookPopover.classList.remove("open");
+    el.obArrow.textContent = "▾";
+  });
+
+  // --- Chart toolbar actions ---
+  el.loadEarlierBtn.addEventListener("click", () => triggerLoadEarlier("button"));
+  el.chartSourcePill.addEventListener("click", () => {
+    if (!state.activeCode) return;
+    const cs = getStockChartState(state.activeCode);
+    switchKlineSource(cs.source === "tdx" ? "eastmoney" : "tdx", false);
+  });
+  el.protoFailoverBtn.addEventListener("click", () => {
+    if (!state.activeCode) return;
+    const cs = getStockChartState(state.activeCode);
+    if (cs.source === "tdx") {
+      switchKlineSource("eastmoney", true);
+    } else {
+      switchKlineSource("tdx", false);
+    }
+  });
+
+  el.switchBackTdxBtn.addEventListener("click", () => switchKlineSource("tdx", false));
+  el.dismissNoticeBtn.addEventListener("click", () => {
+    if (!state.activeCode) return;
+    getStockChartState(state.activeCode).notice = null;
+    renderChartChrome();
+  });
+
+  el.zoomInBtn.addEventListener("click", () => zoomChart(0.78));
+  el.zoomOutBtn.addEventListener("click", () => zoomChart(1.28));
+  el.zoomResetBtn.addEventListener("click", () => {
+    if (!state.activeCode) return;
+    const cs = getStockChartState(state.activeCode);
+    const bars = getLoadedBars(state.activeCode);
+    cs.viewCount = 64;
+    cs.viewRightIndex = bars.length - 0.5;
+    drawChart();
+  });
+
+  function zoomChart(factor, anchorRatio = 0.85) {
+    if (!state.activeCode) return;
+    const cs = getStockChartState(state.activeCode);
+    const bars = getLoadedBars(state.activeCode);
+    const oldCount = cs.viewCount;
+    const newCount = Math.max(18, Math.min(bars.length, Math.round(oldCount * factor)));
+    const anchorIndex = cs.viewRightIndex - oldCount * (1 - anchorRatio);
+    cs.viewCount = newCount;
+    cs.viewRightIndex = anchorIndex + newCount * (1 - anchorRatio);
+    drawChart();
+  }
+
+  // --- Canvas Mouse Pan / Pull-to-Load / Wheel Zoom / Hover Crosshair ---
+  el.chartStage.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || !state.activeCode) return;
+    const cs = getStockChartState(state.activeCode);
+    chartInteraction.isDragging = true;
+    chartInteraction.dragStartX = e.clientX;
+    chartInteraction.dragStartRightIndex = cs.viewRightIndex;
+    chartInteraction.pullPastLeftPx = 0;
+    el.chartStage.classList.add("panning");
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (!state.activeCode) return;
+    const rect = el.chartStage.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const cs = getStockChartState(state.activeCode);
+    const bars = getLoadedBars(state.activeCode);
+    const pr = chartInteraction.plotRect;
+
+    if (chartInteraction.isDragging) {
+      const dx = e.clientX - chartInteraction.dragStartX;
+      const stepX = pr.width / cs.viewCount;
+      // Natural Lightweight Charts pan: dragging mouse right reveals earlier left-side bars
+      let nextRight = chartInteraction.dragStartRightIndex - dx / stepX;
+      const minRight = Math.min(bars.length - 0.5, cs.viewCount - 0.5);
+      const maxRight = bars.length - 0.5;
+
+      // Trigger earlier history load when user pulls past the earliest loaded bar on the left
+      if (nextRight < minRight) {
+        const overshootPx = (minRight - nextRight) * stepX;
+        chartInteraction.pullPastLeftPx = overshootPx;
+        nextRight = minRight;
+        if (!cs.loadingPage) {
+          if (cs.exhausted) {
+            showLeftRibbon("exhausted", `<span>⇤ 已至最早历史（${bars[0].date}），暂无更早数据</span>`);
+          } else if (overshootPx > 28) {
+            showLeftRibbon("pull", `<span>← 松开加载 ${bars[0].date} 之前更早日 K</span>`);
+          } else {
+            showLeftRibbon("pull", `<span>继续向更早方向拉动，或点击「加载更早」…</span>`);
+          }
+        }
+      } else if (nextRight > maxRight + 1.8 && !cs.loadingPage) {
+        chartInteraction.pullPastLeftPx = 0;
+        showLeftRibbon("pull", `<span>已到最新交易日（${bars[bars.length - 1].date}）；向右拖动画布可查看更早历史</span>`, 2200);
+      } else {
+        chartInteraction.pullPastLeftPx = 0;
+        if (!cs.loadingPage && el.leftEdgeRibbon.classList.contains("pull")) {
+          showLeftRibbon(null);
+        }
+      }
+
+      cs.viewRightIndex = Math.max(minRight, Math.min(maxRight, nextRight));
+      chartInteraction.hoverIndex = -1;
+      drawChart();
+      return;
+    }
+
+    // Hover crosshair inside stage
+    if (x >= pr.left && x <= pr.right && y >= pr.top && y <= pr.bottom) {
+      const { leftFloat, count } = getVisibleSlice(bars, cs);
+      const stepX = pr.width / count;
+      const idx = Math.round(leftFloat + (x - pr.left) / stepX);
+      if (idx >= 0 && idx < bars.length) {
+        chartInteraction.hoverIndex = idx;
+        chartInteraction.hoverX = x;
+        chartInteraction.hoverY = y;
+        if (!state.step3Seen.hovered) {
+          state.step3Seen.hovered = true;
+          checkStep3Done();
+        }
+        drawChart();
+      }
+    } else if (chartInteraction.hoverIndex !== -1) {
+      chartInteraction.hoverIndex = -1;
+      drawChart();
+    }
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (!chartInteraction.isDragging) return;
+    chartInteraction.isDragging = false;
+    el.chartStage.classList.remove("panning");
+    const pulled = chartInteraction.pullPastLeftPx;
+    chartInteraction.pullPastLeftPx = 0;
+
+    if (state.activeCode && pulled > 28) {
+      triggerLoadEarlier("drag");
+    } else if (el.leftEdgeRibbon.classList.contains("pull")) {
+      showLeftRibbon(null);
+    }
+  });
+
+  el.chartStage.addEventListener("mouseleave", () => {
+    if (!chartInteraction.isDragging && chartInteraction.hoverIndex !== -1) {
+      chartInteraction.hoverIndex = -1;
+      drawChart();
+    }
+  });
+
+  el.chartStage.addEventListener("wheel", (e) => {
+    if (!state.activeCode) return;
+    e.preventDefault();
+    const cs = getStockChartState(state.activeCode);
+    const bars = getLoadedBars(state.activeCode);
+    const pr = chartInteraction.plotRect;
+
+    // Horizontal trackpad scroll or Shift+Wheel pans timeline
+    if (Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.shiftKey) {
+      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      const stepX = pr.width / cs.viewCount;
+      const shiftBars = delta / Math.max(8, stepX);
+      const minRight = Math.min(bars.length - 0.5, cs.viewCount - 0.5);
+      const nextRight = cs.viewRightIndex + shiftBars;
+      if (nextRight < minRight - 2.5 && !cs.loadingPage) {
+        triggerLoadEarlier("drag");
+      }
+      cs.viewRightIndex = Math.max(minRight, Math.min(bars.length - 0.5, nextRight));
+      drawChart();
+      return;
+    }
+
+    // Vertical wheel zooms around pointer X
+    const rect = el.chartStage.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const ratio = Math.max(0.05, Math.min(0.95, (x - pr.left) / pr.width));
+    zoomChart(e.deltaY > 0 ? 1.15 : 0.87, ratio);
+  }, { passive: false });
+
+  // --- Draggable Watchlist Splitter ---
+  let resizingWatchlist = false;
+  let resizeStartX = 0;
+  let resizeStartW = 268;
+
+  el.paneResizer.addEventListener("mousedown", (e) => {
+    resizingWatchlist = true;
+    resizeStartX = e.clientX;
+    resizeStartW = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--watchlist-width"), 10) || 268;
+    el.paneResizer.classList.add("dragging");
+    document.body.style.cursor = "col-resize";
+    e.preventDefault();
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (!resizingWatchlist) return;
+    const nextW = Math.max(216, Math.min(344, resizeStartW + (e.clientX - resizeStartX)));
+    document.documentElement.style.setProperty("--watchlist-width", `${nextW}px`);
+    el.resizerTip.textContent = `${nextW}px`;
+    el.watchlistWidthHint.textContent = `自选栏 ${nextW}px`;
+    resizeAndDrawChart();
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (!resizingWatchlist) return;
+    resizingWatchlist = false;
+    el.paneResizer.classList.remove("dragging");
+    document.body.style.cursor = "";
+  });
+
+  // --- External Prototype Review Bar Controls ---
+  function setQuoteLayout(mode) {
+    state.quoteLayout = mode;
+    el.detailArea.classList.toggle("quote-right", mode === "right");
+    el.layoutTopBtn.classList.toggle("active", mode === "top");
+    el.layoutRightBtn.classList.toggle("active", mode === "right");
+    if (mode === "right") {
+      state.orderbookOpen = false;
+      el.orderbookPopover.classList.remove("open");
+      el.obArrow.textContent = "▾";
+    }
+    requestAnimationFrame(resizeAndDrawChart);
+  }
+
+  function setViewportMode(mode) {
+    state.viewportMode = mode;
+    el.stage.classList.toggle("mode-fixed", mode === "fixed");
+    el.stage.classList.toggle("mode-compact", mode === "compact");
+    el.stage.classList.toggle("mode-fluid", mode === "fluid");
+    el.modeFixedBtn.classList.toggle("active", mode === "fixed");
+    el.modeCompactBtn.classList.toggle("active", mode === "compact");
+    el.modeFluidBtn.classList.toggle("active", mode === "fluid");
+    requestAnimationFrame(() => {
+      updateViewportReadout();
+      resizeAndDrawChart();
+    });
+  }
+
+  function updateViewportReadout() {
+    const r = el.appWindow.getBoundingClientRect();
+    el.viewportReadout.textContent = `${Math.round(r.width)} × ${Math.round(r.height)}`;
+    if (el.chartPanel) {
+      const cw = el.chartPanel.getBoundingClientRect().width;
+      el.chartPanel.classList.toggle("compact-footer", cw > 0 && cw < 680);
+    }
+  }
+
+  el.layoutTopBtn.addEventListener("click", () => setQuoteLayout("top"));
+  el.layoutRightBtn.addEventListener("click", () => setQuoteLayout("right"));
+  el.modeFixedBtn.addEventListener("click", () => setViewportMode("fixed"));
+  el.modeCompactBtn.addEventListener("click", () => setViewportMode("compact"));
+  el.modeFluidBtn.addEventListener("click", () => setViewportMode("fluid"));
+
+  el.resetEmptyBtn.addEventListener("click", () => {
+    state.watchlist = [];
+    state.activeCode = null;
+    state.chartState.clear();
+    state.orderbookOpen = false;
+    state.steps = { s1: false, s2: false, s3: false, s4: false };
+    state.step3Seen = { loading: false, appended: false, exhausted: false, hovered: false };
+    el.searchInput.value = "";
+    closeSearchDropdown();
+    el.orderbookPopover.classList.remove("open");
+    el.detailContent.style.display = "none";
+    el.workspaceEmpty.style.display = "flex";
+    showLeftRibbon(null);
+    renderWatchlist();
+    syncProtoFailoverBtn();
+    updateGuideProgress();
+    showToast("已重置为空自选初始状态");
+  });
+
+  el.guideToggleBtn.addEventListener("click", () => {
+    const open = el.guideDrawer.classList.toggle("open");
+    el.guideToggleBtn.classList.toggle("guide-active", open);
+  });
+
+  el.guideCloseBtn.addEventListener("click", () => {
+    el.guideDrawer.classList.remove("open");
+    el.guideToggleBtn.classList.remove("guide-active");
+  });
+
+  // ResizeObserver keeps canvas razor-sharp on any layout or window resize
+  const ro = new ResizeObserver(() => {
+    updateViewportReadout();
+    resizeAndDrawChart();
+  });
+  ro.observe(el.appWindow);
+  ro.observe(el.chartStage);
+
+  // Initial render (starts from Empty Watchlist!)
+  renderWatchlist();
+  syncProtoFailoverBtn();
+  updateGuideProgress();
+  updateViewportReadout();
+})();
+</script>
+</body>
+</html>
