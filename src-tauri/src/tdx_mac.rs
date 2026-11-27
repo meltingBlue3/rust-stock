@@ -1,5 +1,6 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
+    future::Future,
     io::Read,
     ops::AsyncFnMut,
     time::{Duration, Instant},
@@ -594,6 +595,170 @@ where
     )
 }
 
+struct DailyPaginator {
+    market: Market,
+    symbol: String,
+    adjust: Adjust,
+    effective_limit: usize,
+    before: Option<NaiveDate>,
+    host: Option<String>,
+    by_date: BTreeMap<NaiveDate, RawMacBar>,
+    offset: u32,
+    name: String,
+    decimal: u8,
+    saw_any_bar: bool,
+    server_exhausted: bool,
+}
+
+impl DailyPaginator {
+    fn new(
+        market: Market,
+        symbol: &str,
+        adjust: Adjust,
+        limit: usize,
+        before: Option<NaiveDate>,
+        host: Option<String>,
+    ) -> Result<Self, MacError> {
+        if limit == 0 {
+            return Err(MacError::InvalidParameter("请求条数必须大于 0。".into()));
+        }
+        Ok(Self {
+            market,
+            symbol: symbol.trim().to_string(),
+            adjust,
+            effective_limit: limit.min(MAX_DEEP_BARS),
+            before,
+            host,
+            by_date: BTreeMap::new(),
+            offset: 0,
+            name: String::new(),
+            decimal: 2,
+            saw_any_bar: false,
+            server_exhausted: false,
+        })
+    }
+
+    fn offset(&self) -> u32 {
+        self.offset
+    }
+
+    /// Consumes one chunk reply and returns `Ok(true)` if pagination should continue.
+    fn push_reply(&mut self, reply: MacSymbolBarsReply) -> Result<bool, MacError> {
+        validate_reply_metadata(
+            reply.market,
+            &reply.code,
+            reply.period,
+            reply.start,
+            !reply.bars.is_empty(),
+            self.market,
+            &self.symbol,
+            KLINE_TYPE_DAILY,
+            self.offset,
+        )?;
+        if self.name.is_empty() && !reply.name.is_empty() {
+            self.name = reply.name;
+        }
+        if (1..=6).contains(&reply.decimal) {
+            self.decimal = reply.decimal;
+        }
+
+        let page_len = reply.bars.len();
+        if page_len == 0 {
+            self.server_exhausted = true;
+            return Ok(false);
+        }
+        self.saw_any_bar = true;
+
+        let mut added = 0usize;
+        for bar in reply.bars {
+            if let Entry::Vacant(slot) = self.by_date.entry(bar.trading_date) {
+                slot.insert(bar);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            return Err(MacError::DuplicatePage { start: self.offset });
+        }
+
+        self.offset = self.offset.saturating_add(page_len as u32);
+
+        let matching = match self.before {
+            Some(cutoff) => self.by_date.range(..=cutoff).count(),
+            None => self.by_date.len(),
+        };
+        Ok(matching <= self.effective_limit && self.by_date.len() < MAX_DEEP_BARS)
+    }
+
+    fn finish(self) -> Result<DailyKLinePage, MacError> {
+        if !self.saw_any_bar {
+            return Err(MacError::NoData);
+        }
+
+        let all_sorted: Vec<RawMacBar> = self.by_date.into_values().collect();
+        let matching_indices: Vec<usize> = all_sorted
+            .iter()
+            .enumerate()
+            .filter(|(_, bar)| self.before.is_none_or(|cutoff| bar.trading_date <= cutoff))
+            .map(|(index, _)| index)
+            .collect();
+
+        let total_matching = matching_indices.len();
+        let has_more = if total_matching > self.effective_limit {
+            true
+        } else {
+            !self.server_exhausted && total_matching > 0
+        };
+
+        let selected_indices = if total_matching > self.effective_limit {
+            &matching_indices[total_matching - self.effective_limit..]
+        } else {
+            &matching_indices[..]
+        };
+
+        let mut bars = Vec::with_capacity(selected_indices.len());
+        for &idx in selected_indices {
+            let raw = &all_sorted[idx];
+            let prev_close = if idx > 0 {
+                Some(all_sorted[idx - 1].close)
+            } else {
+                raw.pre_close
+            };
+            bars.push(convert_bar(raw, prev_close, self.decimal));
+        }
+        fill_volume_ratio(&mut bars);
+
+        let oldest_date = selected_indices
+            .first()
+            .map(|&idx| all_sorted[idx].trading_date);
+        let latest_date = selected_indices
+            .last()
+            .map(|&idx| all_sorted[idx].trading_date);
+        let next_before_date = if has_more {
+            oldest_date
+                .and_then(|date| date.pred_opt())
+                .map(|date| date.format("%Y-%m-%d").to_string())
+        } else {
+            None
+        };
+
+        Ok(DailyKLinePage {
+            code: format!("{}.{}", self.symbol, self.market.suffix()),
+            name: self.name,
+            source: SOURCE_ID.to_string(),
+            source_label: SOURCE_LABEL.to_string(),
+            host: self.host,
+            period: DAILY_PERIOD_CODE.to_string(),
+            requested_adjust: self.adjust,
+            actual_adjust: self.adjust,
+            latest_trading_date: latest_date.map(|date| date.format("%Y-%m-%d").to_string()),
+            oldest_trading_date: oldest_date.map(|date| date.format("%Y-%m-%d").to_string()),
+            next_before_date,
+            has_more,
+            bars,
+        })
+    }
+}
+
 /// Paginates daily MAC bars backwards from newest (`start = 0`), advancing `start` by each
 /// page's actual returned bar count (typically 699 rather than 700) to match legacy `go-stock`
 /// without gaps or duplicates.
@@ -609,133 +774,14 @@ pub async fn paginate_daily_bars<F>(
 where
     F: AsyncFnMut(u32, u16) -> Result<MacSymbolBarsReply, MacError>,
 {
-    if limit == 0 {
-        return Err(MacError::InvalidParameter("请求条数必须大于 0。".into()));
-    }
-    let effective_limit = limit.min(MAX_DEEP_BARS);
-
-    let mut by_date: BTreeMap<NaiveDate, RawMacBar> = BTreeMap::new();
-    let mut offset: u32 = 0;
-    let mut name = String::new();
-    let mut decimal: u8 = 2;
-    let mut saw_any_bar = false;
-    let mut server_exhausted = false;
-
+    let mut paginator = DailyPaginator::new(market, symbol, adjust, limit, before, host)?;
     loop {
-        let reply = fetch_chunk(offset, MAC_REQUEST_PAGE_SIZE).await?;
-        validate_reply_metadata(
-            reply.market,
-            &reply.code,
-            reply.period,
-            reply.start,
-            !reply.bars.is_empty(),
-            market,
-            symbol.trim(),
-            KLINE_TYPE_DAILY,
-            offset,
-        )?;
-        if name.is_empty() && !reply.name.is_empty() {
-            name = reply.name;
-        }
-        if (1..=6).contains(&reply.decimal) {
-            decimal = reply.decimal;
-        }
-
-        let page_len = reply.bars.len();
-        if page_len == 0 {
-            server_exhausted = true;
-            break;
-        }
-        saw_any_bar = true;
-
-        let mut added = 0usize;
-        for bar in reply.bars {
-            if !by_date.contains_key(&bar.trading_date) {
-                by_date.insert(bar.trading_date, bar);
-                added += 1;
-            }
-        }
-        if added == 0 {
-            return Err(MacError::DuplicatePage { start: offset });
-        }
-
-        offset = offset.saturating_add(page_len as u32);
-
-        let matching = match before {
-            Some(cutoff) => by_date.range(..=cutoff).count(),
-            None => by_date.len(),
-        };
-        if matching > effective_limit || by_date.len() >= MAX_DEEP_BARS {
+        let reply = fetch_chunk(paginator.offset(), MAC_REQUEST_PAGE_SIZE).await?;
+        if !paginator.push_reply(reply)? {
             break;
         }
     }
-
-    if !saw_any_bar {
-        return Err(MacError::NoData);
-    }
-
-    let all_sorted: Vec<RawMacBar> = by_date.into_values().collect();
-    let matching_indices: Vec<usize> = all_sorted
-        .iter()
-        .enumerate()
-        .filter(|(_, bar)| before.is_none_or(|cutoff| bar.trading_date <= cutoff))
-        .map(|(index, _)| index)
-        .collect();
-
-    let total_matching = matching_indices.len();
-    let has_more = if total_matching > effective_limit {
-        true
-    } else {
-        !server_exhausted && total_matching > 0
-    };
-
-    let selected_indices = if total_matching > effective_limit {
-        &matching_indices[total_matching - effective_limit..]
-    } else {
-        &matching_indices[..]
-    };
-
-    let mut bars = Vec::with_capacity(selected_indices.len());
-    for &idx in selected_indices {
-        let raw = &all_sorted[idx];
-        let prev_close = if idx > 0 {
-            Some(all_sorted[idx - 1].close)
-        } else {
-            raw.pre_close
-        };
-        bars.push(convert_bar(raw, prev_close, decimal));
-    }
-    fill_volume_ratio(&mut bars);
-
-    let oldest_date = selected_indices
-        .first()
-        .map(|&idx| all_sorted[idx].trading_date);
-    let latest_date = selected_indices
-        .last()
-        .map(|&idx| all_sorted[idx].trading_date);
-    let next_before_date = if has_more {
-        oldest_date
-            .and_then(|date| date.pred_opt())
-            .map(|date| date.format("%Y-%m-%d").to_string())
-    } else {
-        None
-    };
-
-    Ok(DailyKLinePage {
-        code: format!("{}.{}", symbol.trim(), market.suffix()),
-        name,
-        source: SOURCE_ID.to_string(),
-        source_label: SOURCE_LABEL.to_string(),
-        host,
-        period: DAILY_PERIOD_CODE.to_string(),
-        requested_adjust: adjust,
-        actual_adjust: adjust,
-        latest_trading_date: latest_date.map(|date| date.format("%Y-%m-%d").to_string()),
-        oldest_trading_date: oldest_date.map(|date| date.format("%Y-%m-%d").to_string()),
-        next_before_date,
-        has_more,
-        bars,
-    })
+    paginator.finish()
 }
 
 pub async fn probe_reachable_hosts(hosts: &[String], probe_timeout: Duration) -> Vec<String> {
@@ -762,6 +808,43 @@ pub async fn probe_reachable_hosts(hosts: &[String], probe_timeout: Duration) ->
     }
     reachable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     reachable.into_iter().map(|(_, addr)| addr).collect()
+}
+
+#[cfg(test)]
+pub(crate) async fn fetch_daily_kline_with_connector<C, Fut, S>(
+    market: Market,
+    symbol: &str,
+    limit: usize,
+    before: Option<&str>,
+    adjust: Adjust,
+    config: &MacClientConfig,
+    connect: C,
+) -> Result<DailyKLinePage, MacError>
+where
+    C: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<S, MacError>>,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let cutoff = before.map(parse_cutoff_date).transpose()?;
+    if limit == 0 {
+        return Err(MacError::InvalidParameter("请求条数必须大于 0。".into()));
+    }
+    if config.hosts.is_empty() {
+        return Err(MacError::Connect("未配置通达信 MAC 主站地址。".into()));
+    }
+    let deadline = Instant::now() + config.request_timeout;
+    fetch_daily_from_candidates_with(
+        &config.hosts,
+        market,
+        symbol,
+        limit,
+        cutoff,
+        adjust,
+        deadline,
+        config.io_timeout,
+        connect,
+    )
+    .await
 }
 
 pub async fn fetch_daily_kline(
@@ -830,8 +913,8 @@ async fn fetch_daily_kline_inner(
         adjust,
         deadline,
         config.io_timeout,
-        async |addr| {
-            let stream = TcpStream::connect(addr)
+        |addr| async move {
+            let stream = TcpStream::connect(&addr)
                 .await
                 .map_err(|error| MacError::Connect(format!("{addr}: {error}")))?;
             let _ = stream.set_nodelay(true);
@@ -842,7 +925,7 @@ async fn fetch_daily_kline_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_daily_from_candidates_with<C, S>(
+async fn fetch_daily_from_candidates_with<C, Fut, S>(
     candidates: &[String],
     market: Market,
     symbol: &str,
@@ -854,7 +937,8 @@ async fn fetch_daily_from_candidates_with<C, S>(
     mut connect: C,
 ) -> Result<DailyKLinePage, MacError>
 where
-    C: AsyncFnMut(&str) -> Result<S, MacError>,
+    C: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<S, MacError>>,
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut last_error: Option<MacError> = None;
@@ -870,8 +954,9 @@ where
             .min(io_timeout)
             .max(Duration::from_millis(1));
 
-        let attempt = async {
-            let mut stream = connect(addr).await?;
+        let connect_fut = connect(addr.clone());
+        let attempt = async move {
+            let mut stream = connect_fut.await?;
             fetch_daily_from_stream(
                 &mut stream,
                 addr,
@@ -914,22 +999,30 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let symbol_owned = symbol.trim().to_string();
-    paginate_daily_bars(
+    let mut paginator = DailyPaginator::new(
         market,
         &symbol_owned,
         adjust,
         limit,
         before,
         Some(addr.to_string()),
-        async |start, count| {
-            let req =
-                MacSymbolBarsRequest::daily(market, symbol_owned.clone(), start, count, adjust);
-            timeout(io_timeout, exchange_symbol_bars(stream, &req))
-                .await
-                .map_err(|_| MacError::Timeout)?
-        },
-    )
-    .await
+    )?;
+    loop {
+        let req = MacSymbolBarsRequest::daily(
+            market,
+            symbol_owned.clone(),
+            paginator.offset(),
+            MAC_REQUEST_PAGE_SIZE,
+            adjust,
+        );
+        let reply = timeout(io_timeout, exchange_symbol_bars(stream, &req))
+            .await
+            .map_err(|_| MacError::Timeout)??;
+        if !paginator.push_reply(reply)? {
+            break;
+        }
+    }
+    paginator.finish()
 }
 
 fn convert_bar(raw: &RawMacBar, prev_close: Option<f64>, decimal: u8) -> DailyBar {
@@ -1747,10 +1840,11 @@ mod tests {
             Adjust::Qfq,
             started + request_timeout,
             IO_TIMEOUT,
-            async |addr| {
-                streams
-                    .remove(addr)
-                    .ok_or_else(|| MacError::Connect(format!("missing mock host {addr}")))
+            |addr| {
+                let res = streams
+                    .remove(&addr)
+                    .ok_or_else(|| MacError::Connect(format!("missing mock host {addr}")));
+                async move { res }
             },
         )
         .await

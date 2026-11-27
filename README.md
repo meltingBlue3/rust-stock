@@ -1,6 +1,6 @@
 # Rust Stock
 
-go-stock 重写 Spec 的开工步骤 1 至 3（Phase 0 与 Phase 1A）。Windows 桌面应用由官方 Tauri 2 React TypeScript 模板启动。当前可通过 `002241.SZ`、`sz002241`、`002241`、`歌尔股份` 或 `gegf` 查询歌尔股份的腾讯报价，加入和移除自选；Rust 核心层已完成 `002241.SZ` 的通达信 MAC 前复权日 K 取数、分页与离线/真实上游验收。
+go-stock 重写 Spec 的开工步骤 1 至 3（Phase 0、Phase 1A 与 Phase 1B）。Windows 桌面应用由官方 Tauri 2 React TypeScript 模板启动，已按看盘工作台布局接入 `002241.SZ`（歌尔股份）的腾讯实时报价、五档盘口弹窗、SQLite 自选持久化，以及基于通达信 MAC 与 Lightweight Charts v5 的日 K 线图表（支持前复权 / 后复权 / 不复权切换、向左拖拽或按钮翻历史分页、悬停 OHLCV 读数及数据来源与复权标识）。当前搜索覆盖 `002241.SZ`、`sz002241`、`002241`、`歌尔股份` 与 `gegf`。
 
 ## 项目文档
 
@@ -42,16 +42,30 @@ x64 NSIS 安装包输出到 `src-tauri/target/release/bundle/nsis`。应用首�
   - 有意口径修正：旧版 `GetMACKLineData` 截取 800 根后再算涨跌导致第一页首根（`2023-08-08`）涨跌字段为空；新版保留已取到的前一日收盘基准（`2023-08-07` 收 `17.06`），首根输出 `-0.07 / -0.41% / 振幅 1.47%`，其余 1,199 根涨跌与振幅与旧版逐条一致（见 `replays_legacy_qfq_recent_and_earlier_pages_offline`）。
   - 前复权核验：固定历史日 `2023-08-08` 前复权收盘 `16.99`，同日不复权收盘 `17.89`；最新日 `2026-11-26` 两者同为 `21.61`。同时离线验证了 zlib 压缩帧（`zip_size != unzip_size`）、命令码错误、超限帧、坏压缩流、错市场/错代码/错周期/错偏移、整页重复异常、多字节非法日期、单主站超时预算切换与历史已取尽/空响应区分。
 
-### 3. 测试命令与验收结果
+### 3. 日 K 图表与分页接入（Phase 1B）
+
+- **Tauri 命令**：`src-tauri/src/commands.rs` 暴露 `daily_kline(input, adjust?, limit?, before?)`，复用 `tdx_mac::fetch_daily_kline` / `fetch_daily_kline_before`（默认 `qfq`，首屏默认 800 根，向前翻页默认 400 根），离线命令测试通过内存双工流回放 Phase 1A 捕获帧，校验别名查找、默认参数、`before` 翻页、上市前历史耗尽（`hasMore = false`、`bars = []`）及 camelCase JSON 契约。
+- **前端图表与交互**：`src/components/DailyKlineChart.tsx`、`src/kline.ts` 与 `src/App.tsx` 使用 `lightweight-charts` v5.3.0 构建日 K 与成交量（股）双窗格，固定展示周期（`日 K`）、实际来源（`来源：通达信 MAC` 及主站地址）、复权选择与实际复权标识（`前复权` / `后复权` / `不复权`）、截至日期与历史区间。支持十字光标 OHLCV / 成交量 / 成交额 / 换手率读数、左拖接近边界自动翻页（保持可视蜡烛锚点不跳动）与「← 加载更早」按钮翻页（展示新增边界与左边缘反馈条），严格按交易日升序去重并区分「暂无更早数据」与上游失败重试。
+
+### 4. 测试命令与验收结果
 
 ```powershell
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path src-tauri/Cargo.toml
+npm test
+npm run build
+npm run tauri build
 cargo test --locked --manifest-path src-tauri/Cargo.toml live_tencent_quote -- --ignored --nocapture
 cargo test --locked --manifest-path src-tauri/Cargo.toml live_tdx_mac_daily_kline_pages -- --ignored --nocapture
 ```
 
-- **离线测试（2026-11-27）**：第一条命令运行 11 项离线测试全部通过（Phase 0 共 4 项 + Phase 1A 共 7 项），`cargo fmt --check` 通过，不触网、可重复执行。
-- **真实上游只读抽查（2026-11-27，Phase 1A）**：第三条命令直连通达信 MAC 主站（实际命中 `121.37.207.165:7709`，来源 `tdx-mac`，无上游异常），拉取 `002241.SZ`（歌尔股份）前复权日 K：第一页 800 根 `2023-08-08 ~ 2026-11-26`（末根开 `22.02`、收 `21.61`、高 `22.15`、低 `21.38`、量 `55013560`、换手 `1.74%`、涨跌 `-0.96%`），第二页 `before = 2023-08-07` 返回 400 根 `2021-12-14 ~ 2023-08-07`（首根 `2021-12-14` 收 `55.86`，末根 `2023-08-07` 收 `17.06`），1,200 根日期唯一且严格升序；同窗口不复权首日 `2023-08-08` 收 `17.89`（前复权 `16.99`）。
+- **离线测试与打包（2026-11-27，Phase 1B）**：
+  - Rust：`cargo fmt --check` 与 `cargo clippy --locked --all-targets -- -D warnings` 全部零警告通过；`cargo test --locked` 共 13 项离线测试全部通过（Phase 0 共 4 项 + Phase 1A 共 7 项 + Phase 1B 命令与参数校验 2 项），不触网、可重复执行。
+  - 前端：`npm test`（`node --test tests/kline.test.ts`）3 项离线测试全部通过（覆盖 Phase 1A 800 + 400 根样本去重升序合并、拖拽与按钮翻页视口锚点计算、零值/缺失值/股/元格式化）；`npm run build`（`tsc && vite build`）通过。
+  - 界面交互核验（`1280×820`，基于 Phase 1A 固定捕获样本离线回放 `dist/`）：验证首屏渲染 800 根日 K 与成交量双窗格（`来源：通达信 MAC`、`实际：前复权`、`截至 2026-11-26`、`历史区间：2023-08-08 ~ 2026-11-26（共 800 根）`）、十字光标悬停更新 OHLCV 读数、五档盘口弹窗展开与关闭、点击「← 加载更早」追加 400 根至 `2021-12-14 ~ 2026-11-26（共 1200 根）`、再次点击进入「暂无更早数据」禁用态、切换「不复权」更新实际复权标识与区间、以及「+ 加入自选」更新左侧自选栏，全程零控制台报错。
+  - Windows 打包：`npm run tauri build` 生成 release 可执行文件与 x64 NSIS 安装包 `src-tauri/target/release/bundle/nsis/Rust Stock_0.1.0_x64-setup.exe`（2.56 MiB）。
+- **真实上游只读抽查（2026-11-27，Phase 1B 复验）**：`live_tdx_mac_daily_kline_pages` 直连通达信 MAC 主站（实际命中 `121.37.207.165:7709`，来源 `tdx-mac`，无上游异常），拉取 `002241.SZ`（歌尔股份）前复权日 K：第一页 800 根 `2023-08-09 ~ 2026-11-27`（末根开 `21.80`、收 `21.70`、高 `21.87`、低 `21.20`、量 `36355800`、换手 `1.15%`、涨跌 `+0.42%`），第二页 `before = 2023-08-08` 返回 400 根 `2021-12-15 ~ 2023-08-08`（首根 `2021-12-15` 收 `55.50`，末根 `2023-08-08` 收 `16.99`），1,200 根日期唯一且严格升序；同窗口不复权首日 `2023-08-09` 收 `17.59`（前复权 `16.69`）；上市前截止日 `2008-05-01` 返回 `bars = 0, has_more = false`。
 
 ## Windows 验收记录
 
