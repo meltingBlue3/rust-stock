@@ -3,17 +3,14 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
-use chrono::{NaiveDate, Utc};
+use chrono::NaiveDate;
 use rusqlite::Connection;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Notify, watch};
 
 use crate::{
-    alerts::{
-        self, AlertEvent, AlertRuleType, AllMarketSessions, CreateAlertInput, MarketHolidayFlags,
-        PriceAlert,
-    },
+    alerts::{self, AlertEvent, AlertRuleType, CreateAlertInput, PriceAlert},
     instrument::{Instrument, SAMPLE},
     kline_router::KlineRouter,
     tdx_mac::{self, Adjust, DailyKLinePage, parse_cutoff_date},
@@ -40,7 +37,6 @@ pub(crate) struct Workspace {
     alerts: Vec<PriceAlert>,
     recent_events: Vec<AlertEvent>,
     allow_after_hours_alerts: bool,
-    market_sessions: AllMarketSessions,
 }
 
 #[derive(Serialize)]
@@ -136,9 +132,6 @@ pub(crate) async fn open_workspace(state: State<'_, AppState>) -> Result<Workspa
         })
         .await?;
 
-    let market_sessions =
-        alerts::build_all_market_sessions(Utc::now(), MarketHolidayFlags::default());
-
     state.monitor_wake.notify_one();
 
     Ok(Workspace {
@@ -147,7 +140,6 @@ pub(crate) async fn open_workspace(state: State<'_, AppState>) -> Result<Workspa
         alerts,
         recent_events,
         allow_after_hours_alerts,
-        market_sessions,
     })
 }
 

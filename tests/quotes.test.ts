@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { beginStockSwitchKlineRequest, createEmptyKlineState } from "../src/kline.ts";
 import {
+  alertPriceDecimals,
   createEmptyQuotesStore,
   formatAlertRuleThreshold,
   formatExtendedHoursSummary,
@@ -261,6 +262,8 @@ test("filters multi-market watchlist, formats currencies/decimals/US extended ho
   assert.equal(instrumentCurrency(items[3]), "USD");
   assert.equal(instrumentCurrency(items[4]), "");
   assert.equal(instrumentPriceDecimals(items[6]), 3);
+  assert.equal(alertPriceDecimals({ market: "HK", kind: "stock" }, 1.813), 3);
+  assert.equal(alertPriceDecimals({ market: "HK", kind: "stock" }, 1.81), 2);
   assert.equal(instrumentHasOrderbook(items[0]), true);
   assert.equal(instrumentHasOrderbook(items[1]), true);
   assert.equal(instrumentHasOrderbook(items[6]), true);
@@ -327,4 +330,15 @@ test("filters multi-market watchlist, formats currencies/decimals/US extended ho
   assert.equal(selectMarketSessionForInstrument(sessions, items[2])?.market, "HK");
   assert.equal(selectMarketSessionForInstrument(sessions, items[3])?.market, "US");
   assert.equal(selectMarketSessionForInstrument(sessions, items[5])?.market, "US");
+  assert.equal(selectMarketSessionForInstrument(sessions, { market: "GLOBAL", symbol: "100.N225" }), null);
+});
+
+test("keeps timestamped quotes ahead of undated snapshots", () => {
+  const timed = makeQuote();
+  const untimed = makeQuote({ tradingDate: null, time: null, price: 12 });
+  let store = mergeQuoteSingle(createEmptyQuotesStore(), untimed, "13:00:00", 10);
+  assert.equal(store.byKey[instrumentKey(untimed)]?.quote.tradingDate, null);
+  store = mergeQuoteSingle(store, timed, "13:00:01", 11);
+  store = mergeQuoteSingle(store, untimed, "13:00:02", 12);
+  assert.deepEqual(store.byKey[instrumentKey(timed)]?.quote, timed);
 });

@@ -238,7 +238,7 @@ pub fn parse_response(
         let (change_value, change_percent, amplitude) =
             match prev_close.filter(|price| *price > 0.0) {
                 Some(prev) => (
-                    Some(round_ties_even(close - prev, 2)),
+                    Some(round_ties_even(close - prev, instrument.price_decimals)),
                     Some(round_ties_even((close - prev) / prev * 100.0, 2)),
                     Some(round_ties_even((high - low) / prev * 100.0, 2)),
                 ),
@@ -247,10 +247,10 @@ pub fn parse_response(
         prev_close = Some(*close);
         bars.push(DailyBar {
             trading_date: date.format("%Y-%m-%d").to_string(),
-            open: round_ties_even(*open, 2),
-            high: round_ties_even(*high, 2),
-            low: round_ties_even(*low, 2),
-            close: round_ties_even(*close, 2),
+            open: round_ties_even(*open, instrument.price_decimals),
+            high: round_ties_even(*high, instrument.price_decimals),
+            low: round_ties_even(*low, instrument.price_decimals),
+            close: round_ties_even(*close, instrument.price_decimals),
             volume: *volume,
             amount: round_ties_even(*amount, 2),
             turnover_rate: None,

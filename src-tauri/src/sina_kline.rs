@@ -181,7 +181,13 @@ async fn append_today_kline_best_effort(
         return;
     };
     let fallback_prev = page.bars.last().map(|bar| bar.close);
-    if let Some(today_bar) = parse_sina_hq_today_bar(&bytes, &symbol, &today_str, fallback_prev) {
+    if let Some(today_bar) = parse_sina_hq_today_bar(
+        &bytes,
+        &symbol,
+        &today_str,
+        fallback_prev,
+        instrument.price_decimals,
+    ) {
         merge_today_bar_into_page(page, today_bar, limit);
     }
 }
@@ -193,6 +199,7 @@ pub fn parse_sina_hq_today_bar(
     expected_symbol: &str,
     expected_date: &str,
     fallback_prev_close: Option<f64>,
+    price_decimals: u8,
 ) -> Option<DailyBar> {
     let text = GB18030.decode_without_bom_handling_and_without_replacement(bytes)?;
     let (key, value) = text.trim().split_once('=')?;
@@ -228,7 +235,7 @@ pub fn parse_sina_hq_today_bar(
     let prev = hq_prev_close.or(fallback_prev_close.filter(|v| v.is_finite() && *v > 0.0));
     let (change_value, change_percent, amplitude) = match prev {
         Some(prev_close) => (
-            Some(round_ties_even(close - prev_close, 2)),
+            Some(round_ties_even(close - prev_close, price_decimals)),
             Some(round_ties_even(
                 (close - prev_close) / prev_close * 100.0,
                 2,
@@ -240,10 +247,10 @@ pub fn parse_sina_hq_today_bar(
 
     Some(DailyBar {
         trading_date: expected_date.to_string(),
-        open: round_ties_even(open, 2),
-        high: round_ties_even(high, 2),
-        low: round_ties_even(low, 2),
-        close: round_ties_even(close, 2),
+        open: round_ties_even(open, price_decimals),
+        high: round_ties_even(high, price_decimals),
+        low: round_ties_even(low, price_decimals),
+        close: round_ties_even(close, price_decimals),
         // `hq.sinajs.cn` field[8] is already in shares (股), consistent with Sina JSONP & TDX.
         volume: normalize_zero(volume.max(0.0).round_ties_even()),
         amount: round_ties_even(amount.max(0.0), 2),
@@ -369,7 +376,7 @@ pub fn parse_jsonp(
         let (change_value, change_percent, amplitude) =
             match prev_close.filter(|price| *price > 0.0) {
                 Some(prev) => (
-                    Some(round_ties_even(close - prev, 2)),
+                    Some(round_ties_even(close - prev, instrument.price_decimals)),
                     Some(round_ties_even((close - prev) / prev * 100.0, 2)),
                     Some(round_ties_even((high - low) / prev * 100.0, 2)),
                 ),
@@ -378,10 +385,10 @@ pub fn parse_jsonp(
         prev_close = Some(*close);
         bars.push(DailyBar {
             trading_date: date.format("%Y-%m-%d").to_string(),
-            open: round_ties_even(*open, 2),
-            high: round_ties_even(*high, 2),
-            low: round_ties_even(*low, 2),
-            close: round_ties_even(*close, 2),
+            open: round_ties_even(*open, instrument.price_decimals),
+            high: round_ties_even(*high, instrument.price_decimals),
+            low: round_ties_even(*low, instrument.price_decimals),
+            close: round_ties_even(*close, instrument.price_decimals),
             // Sina CN_MarketDataService daily volume is already in shares (股).
             volume: normalize_zero(volume.round_ties_even()),
             amount: 0.0,
@@ -477,18 +484,18 @@ mod tests {
 
         // Ignore stale dates, mismatched markets and mismatched symbols.
         assert!(
-            parse_sina_hq_today_bar(&hq_bytes, "sz002241", "2026-11-28", Some(21.61)).is_none()
+            parse_sina_hq_today_bar(&hq_bytes, "sz002241", "2026-11-28", Some(21.61), 2).is_none()
         );
         assert!(
-            parse_sina_hq_today_bar(&hq_bytes, "sh002241", "2026-11-27", Some(21.61)).is_none()
+            parse_sina_hq_today_bar(&hq_bytes, "sh002241", "2026-11-27", Some(21.61), 2).is_none()
         );
         assert!(
-            parse_sina_hq_today_bar(&hq_bytes, "sz300750", "2026-11-27", Some(21.61)).is_none()
+            parse_sina_hq_today_bar(&hq_bytes, "sz300750", "2026-11-27", Some(21.61), 2).is_none()
         );
 
         // Matching date parses cleanly with volume preserved in shares (股)
         let today =
-            parse_sina_hq_today_bar(&hq_bytes, "sz002241", "2026-11-27", Some(21.61)).unwrap();
+            parse_sina_hq_today_bar(&hq_bytes, "sz002241", "2026-11-27", Some(21.61), 2).unwrap();
         assert_eq!(today.trading_date, "2026-11-27");
         assert_eq!(today.open, 21.80);
         assert_eq!(today.close, 22.46);

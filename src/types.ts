@@ -75,7 +75,6 @@ export type Workspace = {
   alerts: PriceAlert[];
   recentEvents: AlertEvent[];
   allowAfterHoursAlerts: boolean;
-  marketSessions?: AllMarketSessions;
 };
 
 export type BookLevel = {
@@ -100,8 +99,8 @@ export type Quote = {
   symbol: string;
   name: string;
   source: string;
-  tradingDate: string;
-  time: string;
+  tradingDate: string | null;
+  time: string | null;
   price: number;
   previousClose: number | null;
   open: number | null;
@@ -128,7 +127,6 @@ export type QuotesUpdatedPayload = {
   fetchedAt: string;
   startedAt: number;
   tradingSession: boolean;
-  marketSessions?: AllMarketSessions;
 };
 
 export type QuotesRefreshErrorPayload = {

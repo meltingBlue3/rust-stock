@@ -197,7 +197,7 @@ pub fn parse_response(
 
     let mut by_date: BTreeMap<NaiveDate, DailyBar> = BTreeMap::new();
     for line in &data.klines {
-        let (date, bar) = parse_kline_row(line)
+        let (date, bar) = parse_kline_row(line, instrument.price_decimals)
             .ok_or_else(|| EastMoneyError::Decode("东方财富返回了无法解析的 K 线行".into()))?;
         if before.is_some_and(|cutoff| date > cutoff) {
             return Err(EastMoneyError::Decode(
@@ -279,7 +279,7 @@ fn parse_opt_f64(raw: &str) -> Option<f64> {
     val.is_finite().then_some(val)
 }
 
-fn parse_kline_row(line: &str) -> Option<(NaiveDate, DailyBar)> {
+fn parse_kline_row(line: &str, price_decimals: u8) -> Option<(NaiveDate, DailyBar)> {
     let parts: Vec<&str> = line.split(',').map(str::trim).collect();
     if parts.len() < 11 {
         return None;
@@ -295,7 +295,7 @@ fn parse_kline_row(line: &str) -> Option<(NaiveDate, DailyBar)> {
     let amount = round_ties_even(parse_opt_f64(parts[6]).unwrap_or(0.0).max(0.0), 2);
     let amplitude = parse_opt_f64(parts[7]).map(|v| round_ties_even(v, 2));
     let change_percent = parse_opt_f64(parts[8]).map(|v| round_ties_even(v, 2));
-    let change_value = parse_opt_f64(parts[9]).map(|v| round_ties_even(v, 2));
+    let change_value = parse_opt_f64(parts[9]).map(|v| round_ties_even(v, price_decimals));
     let turnover_rate = parse_opt_f64(parts[10])
         .filter(|&v| v > 0.0 && v <= 1000.0)
         .map(|v| round_ties_even(v, 2));
@@ -304,10 +304,10 @@ fn parse_kline_row(line: &str) -> Option<(NaiveDate, DailyBar)> {
         date,
         DailyBar {
             trading_date: date.format("%Y-%m-%d").to_string(),
-            open: round_ties_even(open, 2),
-            high: round_ties_even(high, 2),
-            low: round_ties_even(low, 2),
-            close: round_ties_even(close, 2),
+            open: round_ties_even(open, price_decimals),
+            high: round_ties_even(high, price_decimals),
+            low: round_ties_even(low, price_decimals),
+            close: round_ties_even(close, price_decimals),
             volume,
             amount,
             turnover_rate,

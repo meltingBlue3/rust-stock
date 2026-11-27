@@ -11,7 +11,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{Notify, watch};
 
 use crate::{
-    alerts::{self, AlertEvent, AllMarketSessions, HolidayCache, MarketSessionKind},
+    alerts::{
+        self, AlertEvent, AllMarketSessions, HolidayCache, MarketHolidayFlags, MarketSessionKind,
+    },
     instrument::Instrument,
     tencent::{self, Quote},
     tray, watchlist,
@@ -29,7 +31,6 @@ pub struct QuotesUpdatedEvent {
     pub fetched_at: String,
     pub started_at: i64,
     pub trading_session: bool,
-    pub market_sessions: AllMarketSessions,
 }
 
 #[derive(Clone, Serialize)]
@@ -84,11 +85,44 @@ async fn load_monitor_snapshot(database_path: PathBuf) -> Result<MonitorSnapshot
 fn any_watched_market_open(instruments: &[Instrument], sessions: &AllMarketSessions) -> bool {
     instruments.iter().any(|inst| {
         match MarketSessionKind::from_instrument_parts(inst.market.as_ref(), inst.symbol.as_ref()) {
-            MarketSessionKind::Cn => sessions.cn.is_trading,
-            MarketSessionKind::Hk => sessions.hk.is_trading,
-            MarketSessionKind::Us => sessions.us.is_trading,
+            Some(MarketSessionKind::Cn) => sessions.cn.is_trading,
+            Some(MarketSessionKind::Hk) => sessions.hk.is_trading,
+            Some(MarketSessionKind::Us) => sessions.us.is_trading,
+            None => false,
         }
     })
+}
+
+fn spawn_market_clock(
+    app: AppHandle,
+    database_path: PathBuf,
+    quote_client: reqwest::Client,
+    mut shutdown: watch::Receiver<bool>,
+) -> watch::Receiver<Option<MarketHolidayFlags>> {
+    let (send_holidays, holidays) = watch::channel(None);
+    tauri::async_runtime::spawn(async move {
+        let calendar = HolidayCache::new();
+        let mut interval = tokio::time::interval(POLL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = interval.tick() => {}
+            }
+            let now = Utc::now();
+            let flags = calendar
+                .resolve_all_holidays(&quote_client, Some(&database_path), now)
+                .await;
+            if *shutdown.borrow() || send_holidays.send(Some(flags)).is_err() {
+                break;
+            }
+            let _ = app.emit(
+                "market-sessions-updated",
+                alerts::build_all_market_sessions(now, flags),
+            );
+        }
+    });
+    holidays
 }
 
 pub fn spawn_monitor(
@@ -99,8 +133,13 @@ pub fn spawn_monitor(
     wake_notify: Arc<Notify>,
     latest_alert_event: Arc<Mutex<Option<AlertEvent>>>,
 ) {
+    let holiday_rx = spawn_market_clock(
+        app.clone(),
+        database_path.clone(),
+        quote_client.clone(),
+        shutdown_rx.clone(),
+    );
     tauri::async_runtime::spawn(async move {
-        let holiday_cache = HolidayCache::new();
         let mut interval = tokio::time::interval(POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -123,10 +162,10 @@ pub fn spawn_monitor(
                 continue;
             };
 
+            let Some(holidays) = *holiday_rx.borrow() else {
+                continue;
+            };
             let now_utc = Utc::now();
-            let holidays = holiday_cache
-                .resolve_all_holidays(&quote_client, Some(&database_path), now_utc)
-                .await;
             let sessions = alerts::build_all_market_sessions(now_utc, holidays);
             let watched_open = any_watched_market_open(&snapshot.instruments, &sessions);
 
@@ -155,13 +194,10 @@ pub fn spawn_monitor(
                             fetched_at: started_at.format("%H:%M:%S").to_string(),
                             started_at: started_at.timestamp_millis(),
                             trading_session: sessions.any_trading(),
-                            market_sessions: sessions.clone(),
                         },
                     );
 
-                    if !snapshot.enabled_alerts.is_empty()
-                        && (sessions.any_trading() || snapshot.allow_after_hours)
-                    {
+                    if !snapshot.enabled_alerts.is_empty() {
                         let quotes_by_key: HashMap<String, Quote> = batch
                             .quotes
                             .into_iter()
@@ -170,8 +206,8 @@ pub fn spawn_monitor(
                         let hits = alerts::evaluate_alerts_multi_market(
                             &snapshot.enabled_alerts,
                             &quotes_by_key,
-                            now_utc,
-                            holidays,
+                            Utc::now(),
+                            (*holiday_rx.borrow()).unwrap_or(holidays),
                             snapshot.allow_after_hours,
                         );
 

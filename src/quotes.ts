@@ -36,7 +36,6 @@ export type QuotesStore = {
   lastRefreshAt: string | null;
   lastRefreshError: string | null;
   tradingSession: boolean;
-  marketSessions: AllMarketSessions | null;
 };
 
 export function instrumentKey(
@@ -128,6 +127,16 @@ export function instrumentPriceDecimals(
   if (quote?.priceDecimals !== undefined) return quote.priceDecimals;
   if (item.priceDecimals !== undefined) return item.priceDecimals;
   return item.kind === "etf" ? 3 : 2;
+}
+
+export function alertPriceDecimals(
+  item: Pick<Instrument, "market" | "kind" | "priceDecimals">,
+  value: number,
+): number {
+  const scaled = value * 100;
+  return item.market === "HK" && Math.abs(scaled - Math.round(scaled)) > 1e-8
+    ? 3
+    : instrumentPriceDecimals(item);
 }
 
 export function instrumentHasOrderbook(
@@ -269,8 +278,9 @@ export function selectMarketSessionForInstrument(
     ) {
       return sessions.us;
     }
+    return null;
   }
-  return sessions.cn;
+  return ["SH", "SZ", "BJ", "CSI"].includes(m) ? sessions.cn : null;
 }
 
 export function marketBadgeInfo(
@@ -317,7 +327,6 @@ export function createEmptyQuotesStore(): QuotesStore {
     lastRefreshAt: null,
     lastRefreshError: null,
     tradingSession: false,
-    marketSessions: null,
   };
 }
 
@@ -330,6 +339,10 @@ export function isQuoteNotOlder(
   incoming: Pick<Quote, "tradingDate" | "time">,
   existing: Pick<Quote, "tradingDate" | "time">,
 ): boolean {
+  if (!incoming.tradingDate || !incoming.time) {
+    return !existing.tradingDate || !existing.time;
+  }
+  if (!existing.tradingDate || !existing.time) return true;
   const dateCmp = incoming.tradingDate.localeCompare(existing.tradingDate);
   if (dateCmp !== 0) {
     return dateCmp > 0;
@@ -374,7 +387,6 @@ export function mergeQuoteBatch(
   requestedKeys: readonly string[],
   startedAt: number,
   partialError?: string | null,
-  marketSessions?: AllMarketSessions | null,
 ): QuotesStore {
   const nextByKey: Record<string, QuoteEntry> = { ...store.byKey };
   const returnedKeys = new Set<string>();
@@ -437,7 +449,6 @@ export function mergeQuoteBatch(
     lastRefreshAt: acceptedCount > 0 ? fetchedAt : store.lastRefreshAt,
     lastRefreshError: nextRefreshError,
     tradingSession,
-    marketSessions: marketSessions ?? store.marketSessions,
   };
 }
 

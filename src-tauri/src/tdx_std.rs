@@ -529,6 +529,12 @@ where
         .map_err(|_| TdxStdError::Timeout)??;
 
     let effective_limit = limit.min(MAX_DEEP_BARS);
+    let price_decimals =
+        if crate::instrument::on_exchange_fund_market(symbol) == Some(market.suffix()) {
+            3
+        } else {
+            2
+        };
     let mut by_date: BTreeMap<NaiveDate, RawStdBar> = BTreeMap::new();
     let mut start: u16 = 0;
     let mut saw_any = false;
@@ -619,7 +625,7 @@ where
         let (change_value, change_percent, amplitude) =
             match prev_close.filter(|price| *price > 0.0) {
                 Some(prev) => (
-                    Some(round_ties_even(raw.close - prev, 2)),
+                    Some(round_ties_even(raw.close - prev, price_decimals)),
                     Some(round_ties_even((raw.close - prev) / prev * 100.0, 2)),
                     Some(round_ties_even((raw.high - raw.low) / prev * 100.0, 2)),
                 ),
@@ -627,10 +633,10 @@ where
             };
         bars.push(DailyBar {
             trading_date: raw.trading_date.format("%Y-%m-%d").to_string(),
-            open: round_ties_even(raw.open, 2),
-            high: round_ties_even(raw.high, 2),
-            low: round_ties_even(raw.low, 2),
-            close: round_ties_even(raw.close, 2),
+            open: round_ties_even(raw.open, price_decimals),
+            high: round_ties_even(raw.high, price_decimals),
+            low: round_ties_even(raw.low, price_decimals),
+            close: round_ties_even(raw.close, price_decimals),
             volume: normalize_zero(raw.volume.round_ties_even()),
             amount: round_ties_even(raw.amount, 2),
             turnover_rate: None,

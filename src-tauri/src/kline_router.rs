@@ -410,6 +410,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn http_fallback_candles_preserve_etf_price_precision() {
+        let etf = Instrument::lookup("510300.SH").unwrap();
+        let east = r#"{"rc":0,"data":{"code":"510300","market":1,"klines":["2026-11-27,4.161,4.162,4.173,4.151,100,1000,0.22,0.01,0.001,0.1"]}}"#;
+        let sina = r#"[{"day":"2026-11-27","open":"4.161","close":"4.162","high":"4.173","low":"4.151","volume":"100"}]"#;
+        let tx = r#"{"code":0,"data":{"sh510300":{"qfqday":[["2026-11-27","4.161","4.162","4.173","4.151","100"]]}}}"#;
+        let pages = [
+            eastmoney::parse_response(east.as_bytes(), &etf, Adjust::None, 1, None).unwrap(),
+            sina_kline::parse_jsonp(sina, &etf, Adjust::None, 1).unwrap(),
+            tencent_kline::parse_response(tx, &etf, Adjust::None, 1).unwrap(),
+        ];
+        for page in pages {
+            let bar = &page.bars[0];
+            assert_eq!(
+                (bar.open, bar.close, bar.high, bar.low),
+                (4.161, 4.162, 4.173, 4.151)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn follows_five_tier_initial_fallback_chain_in_exact_order() {
         let calls = Arc::new(Mutex::new(Vec::new()));

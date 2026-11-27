@@ -6,11 +6,11 @@ go-stock 重写 Spec 的 Phase 0、Phase 1（1A/1B）、Phase 2（沪深 A 股�
 - **多市场并发批量实时报价与 5 秒定时推送**：
   - 腾讯行情（`qt.gtimg.cn`）覆盖沪/深/北 A 股（五档盘口 + 2 位小数）、港股 `r_hk*`（无五档盘口、自动识别 2/3 位小数、隔离 52 周低点字段不误作量比）、沪深北指数（点位无币种）与场内 ETF（3 位小数 + 五档盘口），叠加腾讯全球指数（`qt.gtimg.cn` 富行情 + `indexRankDetail2` 兜底）；
   - 新浪美股（`hq.sinajs.cn` `gb_*`）覆盖美股常规报价 + 盘前/盘后扩展行情（`[21]/[22]/[23]/[24]`），自动将响应中的北京时间 `fields[3]` 经 `chrono-tz` 转换为 `America/New_York` 美东当地时间（自动适应 EST/EDT 夏令时）；
-  - 东财中证指数快照（`90.*`）单独隔离并发拉取；Rust 后台任务每 5 秒通过 `tokio::join!` 并发刷新「自选 ∪ 启用预警标的」，按子源局部失败隔离并通过 `quotes-updated` 同步推送 `CN / HK / US` 实时交易时段状态。
+  - 东财中证指数快照（`90.*`）单独隔离并发拉取；Rust 后台任务每 5 秒通过 `tokio::join!` 并发刷新「自选 ∪ 启用预警标的」，按子源局部失败隔离并通过 `market-sessions-updated` 独立推送 `CN / HK / US` 实时交易时段状态。
 - **日 K 主链、5 级/3 级降级路由与物理市场隔离**：
   - 沪深北 A 股、指数与场内 ETF 保持首屏 5 级（`tdx-mac → eastmoney → sina → tencent → tdx`）与分页 3 级（`tdx-mac → eastmoney → tdx`）降级链，前端对 ETF/指数隐藏复权切换并按 3 位小数渲染 ETF 坐标与 OHLCV；
   - 港股、美股、中证与海外指数由 `kline_router.rs` 物理隔离守卫拦截，绝不落入 `tdx-mac` / `sina` / `tencent` / `tdx` 等 A 股主链，前端呈现 Phase 3B 友好占位说明（多周期与跨市场 K 线将于 Phase 3B 接入）。
-- **多市场价位预警、SQLite v3 迁移与系统托盘运行**：SQLite 自动从 v1/v2 无损升级至 **v3**（`003_phase3_market_expansion.sql`：预建 `tick_cache_meta`、`tick_cache_rows`、`followed_funds`、`market_calendar_cache`），预警引擎基于 `chrono-tz` 分别判定沪深北（含午休 11:30–13:00 拦截）、港股（09:00–12:00 / 13:00–16:10 HKT，午休拦截）与美股（美东 04:00–20:00 含盘前盘后与夏令时自动切换）交易时段并按交易所本地日期重置「当日仅一次」额度，支持多币种（`¥` / `HK$` / `$` / `点`）通知与点击回跳定位。
+- **多市场价位预警、SQLite v3 迁移与系统托盘运行**：SQLite 自动从 v1/v2 无损升级至 **v3**（`003_phase3_market_expansion.sql`：预建 `tick_cache_meta`、`tick_cache_rows`、`followed_funds`、`market_calendar_cache`），预警引擎基于 `chrono-tz` 分别判定沪深北（含午休 11:30–13:00 拦截）、港股（09:00–12:00 / 13:00–16:10 HKT，午休拦截）与美股（美东 04:00–20:00 含盘前盘后与夏令时自动切换）交易时段并按交易所本地日期重置「当日仅一次」额度，支持多币种（`¥` / `HK$` / `$` / `点`）通知与点击回跳定位。美股盘前盘后预警使用相应时段的有效报价和行情时间。缺少来源时间的行情显示「行情时间未知」，未覆盖的交易所显示「交易时段未知」，两类数据均跳过常规预警。
 
 ## 项目文档
 
@@ -84,10 +84,11 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --no-fail-fast --
   - `src-tauri/data/` 内嵌 `cn_a_shares.tsv`（5,151）、`bj_stocks.tsv`（267）、`hk_stocks.tsv`（4,420）、`us_stocks.tsv`（14,500）与 `indices_etfs.tsv`（85：沪深北指数 19 + 中证指数 8 + 海外指数 12 + 场内 ETF 46），全部提取自基准提交 `b8535cbb0f876c51f8e2f0b5e24736357de4faef`。
   - 真实离线回放样本：`tencent-multimarket-batch.gb18030`（含深 A / 北交所 `bj920799` / 港股 `r_hk00700` & 3 位小数 `r_hk02202` / 沪深北指数 / 3 位小数 ETF）、`sina-us-batch.gb18030`（真实美股盘前 `gb_aapl,gb_nvda,gb_tsla,gb_baba`）、`tencent-global-indices.json`（`indexRankDetail2`）。
 - **离线验证结果**：
-  - Rust：`cargo fmt --check` 与 `cargo clippy --locked --all-targets -- -D warnings` 零警告通过；`cargo test --locked` 共 **40 项离线测试全部通过**（新增 8 项覆盖多市场主键与防碰撞、多市场过滤搜索、腾讯北/港/指数/ETF 与全球/中证样本回放、新浪美股 CST→美东夏令时与盘前盘后解析、SQLite v1/v2→v3 无损升级、跨时区 CN/HK/US 交易时段与跨零点美股预警评估、以及 `kline_router` 对 HK/US/CSI/GLOBAL 的物理隔离守卫）。
-  - 前端：`npm test` 共 **12 项离线测试全部通过**（新增 3 项覆盖 `000001.SZ` vs `000001.SH` 复合键、市场筛选器、多币种/小数精度/五档盘口能力与复权显隐、美股盘前盘后摘要及交易所时段映射）；`npm run build`（`tsc && vite build`）与 `git diff --check` 零报错通过。
+  - Rust：`cargo fmt --check` 与 `cargo clippy --locked --all-targets -- -D warnings` 零警告通过；`cargo test --locked` 共 **44 项离线测试全部通过**（覆盖多市场主键与防碰撞、多市场过滤搜索、腾讯北/港/指数/ETF 与全球/中证样本回放、新浪美股 CST→美东夏令时与盘前盘后解析、SQLite v1/v2→v3 无损升级、跨时区 CN/HK/US 交易时段与跨零点美股预警评估、以及 `kline_router` 对 HK/US/CSI/GLOBAL 的物理隔离守卫）。
+  - 前端：`npm test` 共 **13 项离线测试全部通过**（覆盖 `000001.SZ` vs `000001.SH` 复合键、市场筛选器、多币种/小数精度/五档盘口能力与复权显隐、美股盘前盘后摘要及交易所时段映射）；`npm run build`（`tsc && vite build`）与 `git diff --check` 零报错通过。
+- **Phase 3A Review 回归**：验证 `USB`、`USM`、`USPH` 优先匹配完整代码，盘前及盘后规则使用对应报价，旧日期和无时间戳报价不能触发常规预警，ETF 降级日 K 与港股阈值保留三位精度。生产前端使用模拟 Tauri IPC 验证空自选和报价失败时交易状态仍可更新。真实上游复测 8/9 通过，东方财富仍连接失败。
 - **真实上游只读抽查（2026-11-27 18:30 北京时间，Phase 3A，8/9 通过）**：
-  - `live_sina_us_batch_quote`（`AAPL.US, NVDA.US`）：**通过** — 新浪美股 `AAPL.US` 常规 `355.58` USD（`+0.43%`，美东 `2026-11-27 05:30:41`，盘前 `358.94 +0.94% · Nov 27 05:30AM EST`）、`NVDA.US` 常规 `149.30` USD（`-3.91%`，盘前 `155.50 +4.15% · Nov 27 05:30AM EST`）。
+  - `live_sina_us_batch_quote`（`AAPL.US, NVDA.US`）：**通过** — 新浪美股 `AAPL.US` 常规 `355.58` USD（`+0.43%`），盘前 `358.94 +0.94% · Nov 27 05:30AM EST`、`NVDA.US` 常规 `149.30` USD（`-3.91%`，盘前 `155.50 +4.15% · Nov 27 05:30AM EST`）。
   - `live_multimarket_batch_quote`（8 市场并发批量）：**通过**（`missing_keys = []`, `partial_error = None`）— 单次并发请求按序返回 `002241.SZ`（`23.18 CNY`, 2 dec, 盘口）、`920799.BJ`（艾融软件 `29.51 CNY +30.00%`, 盘口）、`00700.HK`（腾讯控股 `352.00 HKD +3.226%`, 无盘口）、`AAPL.US`（`355.58 USD` + 盘前 `358.94`）、`000001.SH`（上证指数 `3606.49 点 +3.728%`, 无盘口）、`510300.SH`（沪深300ETF `4.162 CNY`, 3 dec, 盘口）、`100.NDX`（纳斯达克100 `26046.90 点`）、`100.HSI`（恒生指数 `22694.77 点`）。
   - 既有 Phase 1/2 在线抽查：`live_tencent_quote`、`live_tencent_batch_quote`、`live_tdx_mac_daily_kline_pages`、`live_tdx_std_daily_kline`、`live_sina_daily_kline`、`live_tencent_daily_kline` 全部**通过**；`live_eastmoney_daily_kline` 仍为已知东财 WAF 断连。
 

@@ -4,7 +4,6 @@ use std::{
 };
 
 use chrono::{NaiveDateTime, TimeZone, Utc};
-use chrono_tz::Tz;
 use encoding_rs::GB18030;
 use reqwest::{Client, Request, header};
 use serde::{Deserialize, Serialize};
@@ -37,6 +36,8 @@ pub struct ExtendedQuote {
     pub change: Option<f64>,
     pub change_percent: Option<f64>,
     pub time: String,
+    pub trading_date: Option<String>,
+    pub exchange_time: Option<String>,
 }
 
 #[derive(Clone, Serialize, Debug, PartialEq)]
@@ -49,8 +50,8 @@ pub struct Quote {
     pub symbol: String,
     pub name: String,
     pub source: &'static str,
-    pub trading_date: String,
-    pub time: String,
+    pub trading_date: Option<String>,
+    pub time: Option<String>,
     pub price: f64,
     pub previous_close: Option<f64>,
     pub open: Option<f64>,
@@ -386,7 +387,7 @@ async fn fetch_global_rank_json(
         .bytes()
         .await
         .map_err(|e| format!("读取腾讯全球指数响应失败（{e}）。"))?;
-    parse_global_indices_rank(&bytes, instruments, Utc::now()).map_err(|e| e.to_string())
+    parse_global_indices_rank(&bytes, instruments).map_err(|e| e.to_string())
 }
 
 #[derive(Deserialize)]
@@ -409,7 +410,6 @@ struct GlobalRankRow {
 pub fn parse_global_indices_rank(
     bytes: &[u8],
     expected: &[Instrument],
-    now_utc: chrono::DateTime<Utc>,
 ) -> Result<Vec<Quote>, ParseError> {
     let parsed: GlobalRankResponse =
         serde_json::from_slice(bytes).map_err(|_| ParseError::Fields)?;
@@ -453,9 +453,6 @@ pub fn parse_global_indices_rank(
         });
         let change = previous_close.map(|prev| ((price - prev) * 100.0).round() / 100.0);
 
-        let tz: Tz = inst.timezone.parse().unwrap_or(Tz::UTC);
-        let local_dt = now_utc.with_timezone(&tz);
-
         quotes.push(Quote {
             code: inst.symbol.to_string(),
             ts_code: inst.ts_code(),
@@ -468,8 +465,9 @@ pub fn parse_global_indices_rank(
                 row.name.trim().to_string()
             },
             source: "腾讯全球指数",
-            trading_date: local_dt.format("%Y-%m-%d").to_string(),
-            time: local_dt.format("%H:%M:%S").to_string(),
+            // The ranking endpoint does not provide an exchange timestamp.
+            trading_date: None,
+            time: None,
             price: (price * 100.0).round() / 100.0,
             previous_close,
             open: None,
@@ -558,8 +556,7 @@ pub fn parse_eastmoney_csi_snapshot(
     let dt_bj = data
         .f86
         .and_then(|ts| Utc.timestamp_opt(ts, 0).single())
-        .unwrap_or_else(Utc::now)
-        .with_timezone(&chrono_tz::Asia::Shanghai);
+        .map(|ts| ts.with_timezone(&chrono_tz::Asia::Shanghai));
 
     Ok(Quote {
         code: instrument.eastmoney_secid(),
@@ -573,8 +570,8 @@ pub fn parse_eastmoney_csi_snapshot(
             data.f58.trim().to_string()
         },
         source: "东财快照",
-        trading_date: dt_bj.format("%Y-%m-%d").to_string(),
-        time: dt_bj.format("%H:%M:%S").to_string(),
+        trading_date: dt_bj.map(|t| t.format("%Y-%m-%d").to_string()),
+        time: dt_bj.map(|t| t.format("%H:%M:%S").to_string()),
         price,
         previous_close,
         open,
@@ -980,8 +977,8 @@ fn parse_record(record: &str, instrument: &Instrument) -> Result<Quote, ParseErr
         symbol: instrument.symbol.to_string(),
         name: fields[1].into(),
         source: "腾讯行情",
-        trading_date: datetime.format("%Y-%m-%d").to_string(),
-        time: datetime.format("%H:%M:%S").to_string(),
+        trading_date: Some(datetime.format("%Y-%m-%d").to_string()),
+        time: Some(datetime.format("%H:%M:%S").to_string()),
         price,
         previous_close,
         open,
@@ -1041,8 +1038,8 @@ mod tests {
         assert_eq!(quote.code, "sz002241");
         assert_eq!(quote.ts_code, "002241.SZ");
         assert_eq!(quote.name, "歌尔股份");
-        assert_eq!(quote.trading_date, "2025-05-09");
-        assert_eq!(quote.time, "09:42:09");
+        assert_eq!(quote.trading_date.as_deref(), Some("2025-05-09"));
+        assert_eq!(quote.time.as_deref(), Some("09:42:09"));
         assert_eq!(quote.price, 21.92);
         assert_eq!(quote.effective_price(), Some(21.92));
         assert_eq!(quote.previous_close, Some(22.27));
@@ -1120,8 +1117,8 @@ mod tests {
         assert_eq!(hk_tx.storage_key(), "HK:stock:00700");
         assert_eq!(hk_tx.code, "r_hk00700");
         assert_eq!(hk_tx.name, "腾讯控股");
-        assert_eq!(hk_tx.trading_date, "2026-11-27");
-        assert_eq!(hk_tx.time, "16:09:04");
+        assert_eq!(hk_tx.trading_date.as_deref(), Some("2026-11-27"));
+        assert_eq!(hk_tx.time.as_deref(), Some("16:09:04"));
         assert_eq!(hk_tx.price, 352.0);
         assert_eq!(hk_tx.currency, "HKD");
         assert_eq!(hk_tx.price_decimals, 2);
@@ -1176,8 +1173,8 @@ mod tests {
         let legacy_hk_str = "v_r_hk09660=\"100~地平线机器人-W~09660~6.340~5.690~5.800~210980204.0~0~0~6.340~0~0~0~0~0~0~0~0~0~6.340~0~0~0~0~0~0~0~0~0~210980204.0~2025/04/29\n14:14:52~0.650~11.42~6.450~5.710~6.340~210980204.0~1295585259.040~0~33.03~~0~0~13.01~702.2123~836.8986~HORIZONROBOT-W~0.00~10.380~3.320~1.00~-53.74~0~0~0~0~0~33.03~6.50~1.90~600~76.11~19.85~GP~19.70~11.51~0.63~-17.23~46.76~13200293682.00~11075904412.00~33.03~0.000~6.141~58.90~HKD~1~30\";";
         let legacy_hk_bytes = GB18030.encode(legacy_hk_str).0;
         let q_legacy = parse_single(&legacy_hk_bytes, &hk_legacy).unwrap();
-        assert_eq!(q_legacy.trading_date, "2025-04-29");
-        assert_eq!(q_legacy.time, "14:14:52");
+        assert_eq!(q_legacy.trading_date.as_deref(), Some("2025-04-29"));
+        assert_eq!(q_legacy.time.as_deref(), Some("14:14:52"));
         assert_eq!(q_legacy.price, 6.34);
         assert_eq!(q_legacy.volume_ratio, None);
     }
@@ -1188,13 +1185,9 @@ mod tests {
         let hsi = Instrument::lookup("100.HSI").unwrap();
         let n225 = Instrument::lookup("100.N225").unwrap();
         let ftse = Instrument::lookup("100.FTSE").unwrap();
-        let now = Utc
-            .with_ymd_and_hms(2026, 11, 27, 10, 5, 0)
-            .single()
-            .unwrap();
 
         let quotes =
-            parse_global_indices_rank(GLOBAL_INDICES_JSON, &[djia, hsi, n225, ftse], now).unwrap();
+            parse_global_indices_rank(GLOBAL_INDICES_JSON, &[djia, hsi, n225, ftse]).unwrap();
         assert_eq!(quotes.len(), 4);
         assert_eq!(quotes[0].ts_code, "100.DJIA");
         assert_eq!(quotes[0].price, 50182.95);
@@ -1214,6 +1207,11 @@ mod tests {
         assert_eq!(q_csi.previous_close, Some(4165.20));
         assert_eq!(q_csi.change, Some(53.34));
         assert_eq!(q_csi.change_percent, Some(1.28));
+        assert!(q_csi.trading_date.is_some() && q_csi.time.is_some());
+        let no_time = br#"{"rc":0,"data":{"f43":421854,"f57":"930599"}}"#;
+        let undated = parse_eastmoney_csi_snapshot(no_time, &csi).unwrap();
+        assert_eq!(undated.trading_date, None);
+        assert_eq!(undated.time, None);
     }
 
     #[test]

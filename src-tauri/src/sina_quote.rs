@@ -3,13 +3,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use chrono::{NaiveDateTime, TimeZone, Timelike};
-use chrono_tz::{America, Asia};
+use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone};
+use chrono_tz::{America, Asia, Tz};
 use encoding_rs::GB18030;
 use reqwest::{Client, Request, header};
 use thiserror::Error;
 
 use crate::{
+    alerts::{TradingPhase, us_trading_phase},
     instrument::Instrument,
     tencent::{BatchQuoteResult, ExtendedQuote, Quote},
 };
@@ -276,68 +277,29 @@ fn parse_opt_nonneg(fields: &[&str], index: usize) -> Result<Option<f64>, SinaQu
 
 /// Converts Sina's Beijing wall-clock timestamp (`fields[3]`, e.g. `2026-11-27 18:02:41`)
 /// into US Eastern (`America/New_York`) automatically honoring EST/EDT DST.
-fn convert_sina_cst_to_et(raw: &str) -> Result<(String, String, u32, u32), SinaQuoteError> {
+fn convert_sina_cst_to_et(raw: &str) -> Result<DateTime<Tz>, SinaQuoteError> {
     let naive = NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M:%S")
         .map_err(|_| SinaQuoteError::Fields)?;
-    let cst_dt = Asia::Shanghai
+    Asia::Shanghai
         .from_local_datetime(&naive)
         .single()
-        .ok_or(SinaQuoteError::Fields)?;
-    let ny_dt = cst_dt.with_timezone(&America::New_York);
-    Ok((
-        ny_dt.format("%Y-%m-%d").to_string(),
-        ny_dt.format("%H:%M:%S").to_string(),
-        ny_dt.hour(),
-        ny_dt.minute(),
-    ))
+        .map(|time| time.with_timezone(&America::New_York))
+        .ok_or(SinaQuoteError::Fields)
 }
 
-/// Classifies US extended hours session (`pre` vs `post`) from Sina `fields[24]`
-/// (e.g. `"Nov 27 05:02AM EST"` or `"Feb 27 07:59PM EST"`), falling back to NY wall clock.
-fn classify_extended_session(
-    ext_time_raw: &str,
-    ny_hour: u32,
-    ny_min: u32,
-) -> (&'static str, &'static str) {
-    let upper = ext_time_raw.trim().to_ascii_uppercase();
-    for token in upper.split_whitespace() {
-        let (time_part, is_pm) = if let Some(t) = token.strip_suffix("AM") {
-            (t, false)
-        } else if let Some(t) = token.strip_suffix("PM") {
-            (t, true)
-        } else {
-            continue;
-        };
-        if let Some((hh_str, mm_str)) = time_part.split_once(':')
-            && let (Ok(hh12), Ok(mm)) = (hh_str.parse::<u32>(), mm_str.parse::<u32>())
-            && (1..=12).contains(&hh12)
-            && mm < 60
-        {
-            let hh24 = match (hh12, is_pm) {
-                (12, false) => 0,
-                (12, true) => 12,
-                (h, false) => h,
-                (h, true) => h + 12,
-            };
-            let mins = hh24 * 60 + mm;
-            if mins < 9 * 60 + 30 {
-                return ("pre", "盘前");
-            }
-            if mins >= 16 * 60 {
-                return ("post", "盘后");
-            }
-            return ("extended", "盘前/盘后");
-        }
-    }
-
-    let mins = ny_hour * 60 + ny_min;
-    if mins < 9 * 60 + 30 {
-        ("pre", "盘前")
-    } else if mins >= 16 * 60 {
-        ("post", "盘后")
-    } else {
-        ("extended", "盘前/盘后")
-    }
+// Sina regular and extended timestamps omit the year. Use the feed update to
+// resolve it, including the previous December for quotes served in January.
+fn parse_sina_trade_time(raw: &str, reference: DateTime<Tz>) -> Option<DateTime<Tz>> {
+    let (wall_time, zone) = raw.trim().rsplit_once(' ')?;
+    let parse = |year| {
+        NaiveDateTime::parse_from_str(&format!("{year} {wall_time}"), "%Y %b %d %I:%M%p").ok()
+    };
+    let time = match parse(reference.year()) {
+        Some(time) if time.date() <= reference.date_naive() => time,
+        _ => parse(reference.year() - 1)?,
+    };
+    let local = America::New_York.from_local_datetime(&time).single()?;
+    (local <= reference && local.format("%Z").to_string() == zone).then_some(local)
 }
 
 fn parse_us_record(record: &str, instrument: &Instrument) -> Result<Quote, SinaQuoteError> {
@@ -380,7 +342,14 @@ fn parse_us_record(record: &str, instrument: &Instrument) -> Result<Quote, SinaQ
     let high = parse_opt_nonneg(&fields, 6)?;
     let low = parse_opt_nonneg(&fields, 7)?;
 
-    let (trading_date, time, ny_hour, ny_min) = convert_sina_cst_to_et(fields[3])?;
+    let update_time = convert_sina_cst_to_et(fields[3])?;
+    let regular_time = parse_sina_trade_time(fields[25], update_time).map(|time| {
+        if time.timestamp() / 60 == update_time.timestamp() / 60 {
+            update_time
+        } else {
+            time
+        }
+    });
 
     let computed_pair = if price > 0.0 {
         previous_close
@@ -399,7 +368,12 @@ fn parse_us_record(record: &str, instrument: &Instrument) -> Result<Quote, SinaQ
     let ext_price = parse_opt_nonneg(&fields, 21)?.filter(|p| *p > 0.0);
     let extended_quote = ext_price.map(|ext_p| {
         let ext_time = fields.get(24).copied().unwrap_or("").trim().to_string();
-        let (session, label) = classify_extended_session(&ext_time, ny_hour, ny_min);
+        let exchange_time = parse_sina_trade_time(&ext_time, update_time);
+        let (session, label) = match exchange_time.map(|t| us_trading_phase(t, false)) {
+            Some(TradingPhase::PreMarket) => ("pre", "盘前"),
+            Some(TradingPhase::PostMarket) => ("post", "盘后"),
+            _ => ("extended", "盘前/盘后"),
+        };
         let ext_change_pct = parse_opt_signed(&fields, 22);
         let ext_change = parse_opt_signed(&fields, 23)
             .map(|v| (v * 100.0).round() / 100.0)
@@ -417,6 +391,8 @@ fn parse_us_record(record: &str, instrument: &Instrument) -> Result<Quote, SinaQ
             change: ext_change,
             change_percent: ext_change_pct,
             time: ext_time,
+            trading_date: exchange_time.map(|t| t.format("%Y-%m-%d").to_string()),
+            exchange_time: exchange_time.map(|t| t.format("%H:%M:%S").to_string()),
         }
     });
 
@@ -428,8 +404,8 @@ fn parse_us_record(record: &str, instrument: &Instrument) -> Result<Quote, SinaQ
         symbol: instrument.symbol.to_string(),
         name: fields[0].to_string(),
         source: SOURCE_LABEL,
-        trading_date,
-        time,
+        trading_date: regular_time.map(|t| t.format("%Y-%m-%d").to_string()),
+        time: regular_time.map(|t| t.format("%H:%M:%S").to_string()),
         price: (price * 100.0).round() / 100.0,
         previous_close: previous_close.map(|v| (v * 100.0).round() / 100.0),
         open: open.map(|v| (v * 100.0).round() / 100.0),
@@ -483,8 +459,8 @@ mod tests {
         assert_eq!(q_aapl.volume_unit, "股");
         assert_eq!(q_aapl.timezone, "America/New_York");
         assert!(!q_aapl.has_orderbook);
-        assert_eq!(q_aapl.trading_date, "2026-11-27");
-        assert_eq!(q_aapl.time, "05:02:41");
+        assert_eq!(q_aapl.trading_date.as_deref(), Some("2026-11-25"));
+        assert_eq!(q_aapl.time.as_deref(), Some("16:00:00"));
         assert_eq!(q_aapl.price, 355.58);
         assert_eq!(q_aapl.previous_close, Some(354.07));
         assert_eq!(q_aapl.change, Some(1.51));
@@ -495,6 +471,8 @@ mod tests {
         assert_eq!(ext.price, 359.20);
         assert_eq!(ext.change_percent, Some(1.02));
         assert_eq!(ext.time, "Nov 27 05:02AM EST");
+        assert_eq!(ext.trading_date.as_deref(), Some("2026-11-27"));
+        assert_eq!(ext.exchange_time.as_deref(), Some("05:02:00"));
 
         assert_eq!(quotes[1].ts_code, "NVDA.US");
         assert_eq!(quotes[1].price, 149.30);
@@ -512,8 +490,8 @@ mod tests {
         let regular_raw = "var hq_str_gb_tsla = \"特斯拉,268.8472,-5.55,2025-03-04 22:52:56,-15.8028,270.9300,278.2800,268.1000,488.5400,138.8030,23618295,88214389,864751599149,2.23,120.550000,0.00,0.00,0.00,0.00,3216517037,61,0.0000,0.00,0.00,,Mar 04 09:52AM EST,284.6500,0,1,2025,6458502467.0000,0.0000,0.0000,0.0000,0.0000,284.6500\";";
         let encoded = GB18030.encode(regular_raw).0;
         let q = parse_single(&encoded, &tsla).unwrap();
-        assert_eq!(q.trading_date, "2025-03-04");
-        assert_eq!(q.time, "09:52:56");
+        assert_eq!(q.trading_date.as_deref(), Some("2025-03-04"));
+        assert_eq!(q.time.as_deref(), Some("09:52:56"));
         assert_eq!(q.price, 268.85);
         assert_eq!(q.previous_close, Some(284.65));
         assert_eq!(q.extended_quote, None);
@@ -523,12 +501,13 @@ mod tests {
         let after_raw = "var hq_str_gb_goog=\"谷歌,170.2100,-2.57,2026-07-16 05:15:00,-4.4900,175.9400,176.5900,169.7520,208.7000,130.9500,25930485,17083496,2074859900000,8.13,20.940000,0.00,0.00,0.20,0.00,12190000000,71,170.2000,-0.01,-0.01,Jul 15 05:15PM EDT,Jul 15 04:00PM EDT,174.7000,2917444,1,2026,4456143849.0000,176.1200,163.7039,496605933.1411,170.2100,174.7000\";";
         let after_bytes = GB18030.encode(after_raw).0;
         let q_after = parse_single(&after_bytes, &goog).unwrap();
-        assert_eq!(q_after.trading_date, "2026-07-15");
-        assert_eq!(q_after.time, "17:15:00");
+        assert_eq!(q_after.trading_date.as_deref(), Some("2026-07-15"));
+        assert_eq!(q_after.time.as_deref(), Some("16:00:00"));
         let ext = q_after.extended_quote.unwrap();
         assert_eq!(ext.session, "post");
         assert_eq!(ext.label, "盘后");
         assert_eq!(ext.price, 170.20);
+        assert_eq!(ext.exchange_time.as_deref(), Some("17:15:00"));
         assert_eq!(ext.change_percent, Some(-0.01));
 
         // Rejects empty quote, wrong code, and non-US instruments

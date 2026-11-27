@@ -711,6 +711,11 @@ impl Instrument {
             }
             return Err(format!("未找到代码为「{trimmed}」的标的。"));
         }
+        if upper.starts_with("US")
+            && let Some(&pos) = idx.by_ts_code.get(&format!("{upper}.US"))
+        {
+            return Ok(idx.all[pos].clone());
+        }
         if let Some(rest) = upper.strip_prefix("US")
             && !rest.is_empty()
             && rest
@@ -833,6 +838,9 @@ impl Instrument {
 
         // Pre-normalize common search aliases so typing `gb_aapl`, `r_hk00700`, `usAAPL`, `600519.SS` matches cleanly.
         let alias_upper = q_upper.strip_suffix(".SS").map(|s| format!("{s}.SH"));
+        let us_prefix_alias = q_upper
+            .strip_prefix("US")
+            .filter(|_| !idx.by_ts_code.contains_key(&format!("{q_upper}.US")));
         let stripped_prefix = q_lower
             .strip_prefix("r_hk")
             .or_else(|| q_lower.strip_prefix("gb_"))
@@ -865,9 +873,7 @@ impl Instrument {
                     || (item.market == "HK"
                         && q_lower.starts_with("hk")
                         && item.symbol.as_ref() == &q_lower[2..])
-                    || (item.market == "US"
-                        && q_lower.starts_with("us")
-                        && sym_upper == q_upper[2..])
+                    || (item.market == "US" && us_prefix_alias == Some(sym_upper.as_str()))
                 {
                     Some(0)
                 } else if name_lower == q_lower {
@@ -1199,5 +1205,24 @@ mod tests {
         assert!(only_us.iter().any(|item| item.symbol == "AAPL"));
 
         assert!(Instrument::search("   ", 10).is_empty());
+    }
+
+    #[test]
+    fn prefers_exact_us_tickers_over_ambiguous_legacy_prefixes() {
+        for symbol in ["USB", "USM", "USPH"] {
+            let canonical = format!("{symbol}.US");
+            for query in [symbol.to_string(), symbol.to_ascii_lowercase()] {
+                assert_eq!(Instrument::lookup(&query).unwrap().ts_code(), canonical);
+                assert_eq!(Instrument::search(&query, 1)[0].ts_code(), canonical);
+            }
+        }
+        for (query, expected) in [
+            ("usAAPL", "AAPL.US"),
+            ("gb_b", "B.US"),
+            ("gb_usb", "USB.US"),
+        ] {
+            assert_eq!(Instrument::lookup(query).unwrap().ts_code(), expected);
+            assert_eq!(Instrument::search(query, 1)[0].ts_code(), expected);
+        }
     }
 }

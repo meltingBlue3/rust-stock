@@ -28,6 +28,7 @@ import {
 } from "./kline.ts";
 import {
   WATCHLIST_FILTERS,
+  alertPriceDecimals,
   createEmptyQuotesStore,
   formatAlertRuleThreshold,
   formatExtendedHoursSummary,
@@ -53,6 +54,7 @@ import {
 import type {
   Adjust,
   AlertEvent,
+  AllMarketSessions,
   DailyKLinePage,
   FocusAlertPayload,
   Instrument,
@@ -203,6 +205,7 @@ function App() {
   const [quotesStore, setQuotesStore] = useState<QuotesStore>(() =>
     createEmptyQuotesStore(),
   );
+  const [marketSessions, setMarketSessions] = useState<AllMarketSessions | null>(null);
   const [quoteBusy, setQuoteBusy] = useState(false);
   const [quoteError, setQuoteError] = useState("");
   const [watchBusy, setWatchBusy] = useState<"follow" | "remove" | null>(null);
@@ -280,7 +283,7 @@ function App() {
     ? marketBadgeInfo(activeInstrument)
     : null;
   const activeSession = selectMarketSessionForInstrument(
-    quotesStore.marketSessions,
+    marketSessions,
     activeInstrument,
   );
 
@@ -510,12 +513,6 @@ function App() {
         setAlerts(result.alerts);
         setRecentEvents(result.recentEvents);
         setAllowAfterHoursAlerts(result.allowAfterHoursAlerts);
-        if (result.marketSessions) {
-          setQuotesStore((prev) => ({
-            ...prev,
-            marketSessions: result.marketSessions ?? prev.marketSessions,
-          }));
-        }
 
         const initialKey = instrumentKey(result.instrument);
         const initialCode = instrumentDisplayCode(result.instrument);
@@ -548,6 +545,16 @@ function App() {
     const unlisteners: Array<() => void> = [];
 
     const setupListeners = async () => {
+      const unlistenMarketSessions = await listen<AllMarketSessions>(
+        "market-sessions-updated",
+        (event) => setMarketSessions(event.payload),
+      );
+      if (disposed) {
+        unlistenMarketSessions();
+        return;
+      }
+      unlisteners.push(unlistenMarketSessions);
+
       const unlistenQuotes = await listen<QuotesUpdatedPayload>(
         "quotes-updated",
         (event) => {
@@ -560,7 +567,6 @@ function App() {
               event.payload.requestedKeys,
               event.payload.startedAt,
               event.payload.partialError,
-              event.payload.marketSessions,
             ),
           );
         },
@@ -1312,16 +1318,18 @@ function App() {
         </div>
 
         <div className="header-meta">
-          {activeSession ? (
+          {activeInstrument ? (
             <span
-              className={`header-session-pill ${activeSession.phase}`}
-              title={`${activeSession.market} 交易所当地时间 ${activeSession.exchangeDate} ${activeSession.localTime} (${activeSession.timezoneAbbr})`}
+              className={`header-session-pill ${activeSession?.phase ?? "closed"}`}
+              title={activeSession
+                ? `${activeSession.market} 交易所当地时间 ${activeSession.exchangeDate} ${activeSession.localTime} (${activeSession.timezoneAbbr})`
+                : "交易所时段未知"}
             >
               <span
-                className={`session-dot ${activeSession.phase}`}
+                className={`session-dot ${activeSession?.phase ?? "closed"}`}
                 aria-hidden="true"
               />
-              <span>{activeSession.label}</span>
+              <span>{activeSession?.label ?? "交易时段未知"}</span>
             </span>
           ) : null}
           <button
@@ -1446,7 +1454,7 @@ function App() {
                           className="watch-row-trigger"
                           title={
                             itemStale && itemQuote
-                              ? `上次更新 ${itemQuote.time} · ${itemEntry?.staleError}`
+                              ? `${itemQuote.time ? `行情时间 ${itemQuote.time}` : "行情时间未知"} · ${itemEntry?.staleError}`
                               : undefined
                           }
                           onClick={() => selectInstrument(item)}
@@ -1680,11 +1688,11 @@ function App() {
                             void loadQuote(activeKey, selectionSeqRef.current)
                           }
                         >
-                          上次更新 {quote.time} · 刷新失败（点击重试）
+                          {quote.time ? `行情时间 ${quote.time}` : "行情时间未知"} · 刷新失败（点击重试）
                         </button>
                       ) : (
                         <span className="mono">
-                          {quote ? (
+                          {quote?.tradingDate && quote.time ? (
                             <time
                               dateTime={`${quote.tradingDate}T${quote.time}`}
                             >
@@ -1695,6 +1703,8 @@ function App() {
                               )}
                               )
                             </time>
+                          ) : quote ? (
+                            "行情时间未知"
                           ) : quoteBusy ? (
                             "正在拉取实时行情…"
                           ) : (
@@ -1789,7 +1799,7 @@ function App() {
                         {formatMoneyPrice(
                           activeFocusEvent.triggerPrice,
                           instrumentCurrency(activeFocusEvent),
-                          instrumentPriceDecimals(activeFocusEvent),
+                          alertPriceDecimals(activeFocusEvent, activeFocusEvent.triggerPrice),
                         )}
                       </strong>
                       {activeFocusEvent.alertId === 0
@@ -1798,7 +1808,7 @@ function App() {
                             activeFocusEvent.ruleType,
                             activeFocusEvent.threshold,
                             instrumentCurrency(activeFocusEvent),
-                            instrumentPriceDecimals(activeFocusEvent),
+                            alertPriceDecimals(activeFocusEvent, activeFocusEvent.threshold),
                           )}（来源：${activeFocusEvent.source}）`}
                     </span>
                     <button

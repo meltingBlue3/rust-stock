@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    instrument::{Instrument, currency_for, default_price_decimals},
+    instrument::{Instrument, currency_for, default_price_decimals, timezone_for},
     tencent::Quote,
     watchlist,
 };
@@ -41,16 +41,12 @@ impl MarketSessionKind {
         }
     }
 
-    pub fn from_instrument_parts(market: &str, symbol: &str) -> Self {
-        match market.trim().to_ascii_uppercase().as_str() {
-            "HK" => Self::Hk,
-            "US" => Self::Us,
-            "GLOBAL" => match symbol.trim().to_ascii_uppercase().as_str() {
-                "100.HSI" | "100.HSTECH" | "100.HSCEI" => Self::Hk,
-                "100.DJIA" | "100.SPX" | "100.NDX" | "100.IXIC" => Self::Us,
-                _ => Self::Cn,
-            },
-            _ => Self::Cn,
+    pub fn from_instrument_parts(market: &str, symbol: &str) -> Option<Self> {
+        match timezone_for(market, symbol) {
+            "Asia/Shanghai" if matches!(market, "SH" | "SZ" | "BJ" | "CSI") => Some(Self::Cn),
+            "Asia/Hong_Kong" => Some(Self::Hk),
+            "America/New_York" => Some(Self::Us),
+            _ => None,
         }
     }
 }
@@ -183,9 +179,17 @@ impl AlertRuleType {
     }
 }
 
+fn alert_price_decimals(price: f64, market: &str, kind: &str) -> u8 {
+    if market == "HK" && (price * 100.0 - (price * 100.0).round()).abs() > 1e-8 {
+        3
+    } else {
+        default_price_decimals(market, kind)
+    }
+}
+
 pub fn format_price_for_market(price: f64, market: &str, kind: &str) -> String {
     let currency = currency_for(market, kind);
-    let decimals = usize::from(default_price_decimals(market, kind));
+    let decimals = usize::from(alert_price_decimals(price, market, kind));
     match currency {
         "HKD" => format!("HK${price:.decimals$}"),
         "USD" => format!("${price:.decimals$}"),
@@ -251,7 +255,7 @@ impl AlertEvent {
 
     pub fn formatted_threshold(&self) -> String {
         let currency = currency_for(&self.market, &self.kind);
-        let decimals = default_price_decimals(&self.market, &self.kind);
+        let decimals = alert_price_decimals(self.threshold, &self.market, &self.kind);
         self.rule_type
             .format_threshold_for_market(self.threshold, currency, decimals)
     }
@@ -338,7 +342,7 @@ pub fn hk_trading_phase(dt_hk: DateTime<Tz>, is_holiday: bool) -> TradingPhase {
 /// US equity trading hours in `America/New_York` (auto EST UTC-5 / EDT UTC-4 DST, matching legacy `IsUSTradingTime`):
 /// - `04:00–09:29` Pre-market (`PreMarket`)
 /// - `09:30–16:00` Regular trading (`Open`)
-/// - `16:01–20:00` After-hours (`PostMarket`)
+/// - `16:00–20:00` After-hours (`PostMarket`)
 pub fn us_trading_phase(dt_ny: DateTime<Tz>, is_holiday: bool) -> TradingPhase {
     if is_holiday || matches!(dt_ny.weekday(), Weekday::Sat | Weekday::Sun) {
         return TradingPhase::Closed;
@@ -346,9 +350,9 @@ pub fn us_trading_phase(dt_ny: DateTime<Tz>, is_holiday: bool) -> TradingPhase {
     let mins = dt_ny.hour() * 60 + dt_ny.minute();
     if (4 * 60..9 * 60 + 30).contains(&mins) {
         TradingPhase::PreMarket
-    } else if (9 * 60 + 30..=16 * 60).contains(&mins) {
+    } else if (9 * 60 + 30..16 * 60).contains(&mins) {
         TradingPhase::Open
-    } else if (16 * 60 + 1..=20 * 60).contains(&mins) {
+    } else if (16 * 60..=20 * 60).contains(&mins) {
         TradingPhase::PostMarket
     } else {
         TradingPhase::Closed
@@ -644,8 +648,103 @@ async fn probe_us_holiday(client: &reqwest::Client, date_key: &str) -> (bool, bo
     }
 }
 
-/// Evaluates enabled alerts across CN, HK, and US markets using each instrument's own
-/// exchange timezone, trading session, lunch break, DST offset, and exchange trading date.
+struct AlertObservation<'a> {
+    price: f64,
+    change_percent: Option<f64>,
+    trading_date: &'a str,
+    time: &'a str,
+    source: &'a str,
+}
+
+fn regular_observation(quote: &Quote) -> Option<AlertObservation<'_>> {
+    let price = quote.effective_price()?;
+    let change_percent = quote.change_percent.or_else(|| {
+        quote
+            .previous_close
+            .filter(|prev| prev.is_finite() && *prev > 0.0)
+            .map(|prev| (((price - prev) / prev) * 100_000.0).round() / 1_000.0)
+    });
+    Some(AlertObservation {
+        price,
+        change_percent,
+        trading_date: quote.trading_date.as_deref()?,
+        time: quote.time.as_deref()?,
+        source: quote.source,
+    })
+}
+
+fn observation_for_phase(quote: &Quote, phase: TradingPhase) -> Option<AlertObservation<'_>> {
+    let session = match (quote.market.as_str(), phase) {
+        ("US", TradingPhase::PreMarket | TradingPhase::PostMarket) => phase.as_str(),
+        _ => return regular_observation(quote),
+    };
+    let extended = quote
+        .extended_quote
+        .as_ref()
+        .filter(|q| q.session == session)?;
+    Some(AlertObservation {
+        price: extended.price,
+        change_percent: extended.change_percent,
+        trading_date: extended.trading_date.as_deref()?,
+        time: extended.exchange_time.as_deref()?,
+        source: if session == "pre" {
+            "新浪美股盘前"
+        } else {
+            "新浪美股盘后"
+        },
+    })
+}
+
+fn evaluate_observation(
+    alert: &PriceAlert,
+    observed: AlertObservation<'_>,
+    exchange_today: &str,
+    is_trading_session: bool,
+    now_ts: i64,
+    now_text: &str,
+) -> Option<AlertTriggerHit> {
+    if !alert.enabled
+        || observed.trading_date > exchange_today
+        || (is_trading_session && observed.trading_date != exchange_today)
+        || alert
+            .last_triggered_date
+            .as_deref()
+            .is_some_and(|last| observed.trading_date < last)
+    {
+        return None;
+    }
+    if alert.once_per_day {
+        if alert.last_triggered_date.as_deref() == Some(exchange_today) {
+            return None;
+        }
+    } else if alert
+        .last_triggered_at
+        .is_some_and(|last| now_ts.saturating_sub(last) < alert.cooldown_seconds.max(0))
+    {
+        return None;
+    }
+    let matched = match alert.rule_type {
+        AlertRuleType::PriceAbove => observed.price >= alert.threshold,
+        AlertRuleType::PriceBelow => observed.price <= alert.threshold,
+        AlertRuleType::ChangePctUp => observed
+            .change_percent
+            .is_some_and(|pct| pct >= alert.threshold),
+        AlertRuleType::ChangePctDown => observed
+            .change_percent
+            .is_some_and(|pct| pct <= -alert.threshold),
+    };
+    matched.then(|| AlertTriggerHit {
+        alert: alert.clone(),
+        trigger_price: observed.price,
+        change_percent: observed.change_percent,
+        quote_time: format!("{} {}", observed.trading_date, observed.time),
+        source: observed.source.to_string(),
+        triggered_at: now_ts,
+        triggered_date: exchange_today.to_string(),
+        triggered_at_text: now_text.to_string(),
+    })
+}
+
 pub fn evaluate_alerts_multi_market(
     alerts: &[PriceAlert],
     quotes_by_key: &HashMap<String, Quote>,
@@ -653,93 +752,38 @@ pub fn evaluate_alerts_multi_market(
     holidays: MarketHolidayFlags,
     allow_after_hours: bool,
 ) -> Vec<AlertTriggerHit> {
-    let now_ts = now_utc.timestamp();
-    let now_bj_text = now_utc
+    let now_text = now_utc
         .with_timezone(&beijing_offset())
         .format("%H:%M:%S")
         .to_string();
-
-    let mut hits = Vec::new();
-    for alert in alerts {
-        if !alert.enabled {
-            continue;
-        }
-
-        let session_kind = MarketSessionKind::from_instrument_parts(&alert.market, &alert.symbol);
-        let is_holiday = holidays.is_holiday(session_kind);
-        let phase = market_trading_phase(session_kind, now_utc, is_holiday);
-        let is_trading_session = is_phase_active(session_kind, phase);
-
-        if !is_trading_session && !allow_after_hours {
-            continue;
-        }
-
-        // Cross-day `once_per_day` resets strictly on the instrument's exchange calendar date.
-        let exchange_today = now_utc
-            .with_timezone(&session_kind.timezone())
-            .format("%Y-%m-%d")
-            .to_string();
-
-        if alert.once_per_day {
-            if alert.last_triggered_date.as_deref() == Some(exchange_today.as_str()) {
-                continue;
+    alerts
+        .iter()
+        .filter_map(|alert| {
+            let kind = MarketSessionKind::from_instrument_parts(&alert.market, &alert.symbol)?;
+            let phase = market_trading_phase(kind, now_utc, holidays.is_holiday(kind));
+            let is_trading = is_phase_active(kind, phase);
+            if !is_trading && !allow_after_hours {
+                return None;
             }
-        } else if let Some(last_ts) = alert.last_triggered_at {
-            let cooldown = alert.cooldown_seconds.max(0);
-            if now_ts.saturating_sub(last_ts) < cooldown {
-                continue;
-            }
-        }
-
-        let Some(quote) = quotes_by_key.get(&alert.storage_key()) else {
-            continue;
-        };
-        if is_trading_session && quote.trading_date != exchange_today {
-            continue;
-        }
-        if alert
-            .last_triggered_date
-            .as_deref()
-            .is_some_and(|last_date| quote.trading_date.as_str() < last_date)
-        {
-            continue;
-        }
-        let Some(effective_price) = quote.effective_price() else {
-            continue;
-        };
-
-        let change_pct = quote.change_percent.or_else(|| {
-            quote
-                .previous_close
-                .filter(|prev| prev.is_finite() && *prev > 0.0)
-                .map(|prev| (((effective_price - prev) / prev) * 100_000.0).round() / 1_000.0)
-        });
-
-        let matched = match alert.rule_type {
-            AlertRuleType::PriceAbove => effective_price >= alert.threshold,
-            AlertRuleType::PriceBelow => effective_price <= alert.threshold,
-            AlertRuleType::ChangePctUp => change_pct.is_some_and(|pct| pct >= alert.threshold),
-            AlertRuleType::ChangePctDown => change_pct.is_some_and(|pct| pct <= -alert.threshold),
-        };
-
-        if matched {
-            hits.push(AlertTriggerHit {
-                alert: alert.clone(),
-                trigger_price: effective_price,
-                change_percent: change_pct,
-                quote_time: format!("{} {}", quote.trading_date, quote.time),
-                source: quote.source.to_string(),
-                triggered_at: now_ts,
-                triggered_date: exchange_today,
-                triggered_at_text: now_bj_text.clone(),
-            });
-        }
-    }
-
-    hits
+            let quote = quotes_by_key.get(&alert.storage_key())?;
+            let observed = observation_for_phase(quote, phase)?;
+            let exchange_today = now_utc
+                .with_timezone(&kind.timezone())
+                .format("%Y-%m-%d")
+                .to_string();
+            evaluate_observation(
+                alert,
+                observed,
+                &exchange_today,
+                is_trading,
+                now_utc.timestamp(),
+                &now_text,
+            )
+        })
+        .collect()
 }
 
-/// Phase 2 A-share single-market evaluator retained for direct compatibility and focused unit tests.
+/// Phase 2 A-share evaluator with an explicit session override.
 pub fn evaluate_alerts(
     alerts: &[PriceAlert],
     quotes_by_key: &HashMap<String, Quote>,
@@ -750,73 +794,23 @@ pub fn evaluate_alerts(
     if !is_trading_session && !allow_after_hours {
         return Vec::new();
     }
-
-    let now_ts = now_beijing.timestamp();
-    let today_str = now_beijing.format("%Y-%m-%d").to_string();
+    let today = now_beijing.format("%Y-%m-%d").to_string();
     let now_text = now_beijing.format("%H:%M:%S").to_string();
-
-    let mut hits = Vec::new();
-    for alert in alerts {
-        if !alert.enabled {
-            continue;
-        }
-        if alert.once_per_day {
-            if alert.last_triggered_date.as_deref() == Some(today_str.as_str()) {
-                continue;
-            }
-        } else if let Some(last_ts) = alert.last_triggered_at {
-            let cooldown = alert.cooldown_seconds.max(0);
-            if now_ts.saturating_sub(last_ts) < cooldown {
-                continue;
-            }
-        }
-
-        let Some(quote) = quotes_by_key.get(&alert.storage_key()) else {
-            continue;
-        };
-        if is_trading_session && quote.trading_date != today_str {
-            continue;
-        }
-        if alert
-            .last_triggered_date
-            .as_deref()
-            .is_some_and(|last_date| quote.trading_date.as_str() < last_date)
-        {
-            continue;
-        }
-        let Some(effective_price) = quote.effective_price() else {
-            continue;
-        };
-
-        let change_pct = quote.change_percent.or_else(|| {
-            quote
-                .previous_close
-                .filter(|prev| prev.is_finite() && *prev > 0.0)
-                .map(|prev| (((effective_price - prev) / prev) * 100_000.0).round() / 1_000.0)
-        });
-
-        let matched = match alert.rule_type {
-            AlertRuleType::PriceAbove => effective_price >= alert.threshold,
-            AlertRuleType::PriceBelow => effective_price <= alert.threshold,
-            AlertRuleType::ChangePctUp => change_pct.is_some_and(|pct| pct >= alert.threshold),
-            AlertRuleType::ChangePctDown => change_pct.is_some_and(|pct| pct <= -alert.threshold),
-        };
-
-        if matched {
-            hits.push(AlertTriggerHit {
-                alert: alert.clone(),
-                trigger_price: effective_price,
-                change_percent: change_pct,
-                quote_time: format!("{} {}", quote.trading_date, quote.time),
-                source: quote.source.to_string(),
-                triggered_at: now_ts,
-                triggered_date: today_str.clone(),
-                triggered_at_text: now_text.clone(),
-            });
-        }
-    }
-
-    hits
+    alerts
+        .iter()
+        .filter_map(|alert| {
+            let quote = quotes_by_key.get(&alert.storage_key())?;
+            let observed = regular_observation(quote)?;
+            evaluate_observation(
+                alert,
+                observed,
+                &today,
+                is_trading_session,
+                now_beijing.timestamp(),
+                &now_text,
+            )
+        })
+        .collect()
 }
 
 fn format_ts_code(market: &str, symbol: &str) -> String {
@@ -1070,8 +1064,9 @@ pub fn record_test_event(
     let price = quote.and_then(Quote::effective_price).unwrap_or(0.0);
     let change_percent = quote.and_then(|q| q.change_percent);
     let quote_time = quote
-        .map(|q| format!("{} {}", q.trading_date, q.time))
-        .unwrap_or_else(|| now_beijing.format("%Y-%m-%d %H:%M:%S").to_string());
+        .and_then(|q| q.trading_date.as_deref().zip(q.time.as_deref()))
+        .map(|(date, time)| format!("{date} {time}"))
+        .unwrap_or_else(|| "未知".to_string());
     let name = quote
         .map(|q| q.name.as_str())
         .unwrap_or(instrument.name.as_ref());
@@ -1204,8 +1199,8 @@ mod tests {
             symbol: "002241".into(),
             name: "歌尔股份".into(),
             source: "腾讯行情",
-            trading_date: "2026-11-27".into(),
-            time: "10:15:02".into(),
+            trading_date: Some("2026-11-27".into()),
+            time: Some("10:15:02".into()),
             price,
             previous_close: Some(prev_close),
             open: Some(21.80),
@@ -1422,8 +1417,8 @@ mod tests {
                 symbol: "AAPL".into(),
                 name: "苹果".into(),
                 source: "新浪美股",
-                trading_date: "2026-11-27".into(),
-                time: "13:00:00".into(),
+                trading_date: Some("2026-11-27".into()),
+                time: Some("13:00:00".into()),
                 price: 355.58,
                 previous_close: Some(354.07),
                 open: Some(353.48),
@@ -1454,6 +1449,116 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].alert.ts_code, "AAPL.US");
         assert_eq!(hits[0].triggered_date, "2026-11-27");
+    }
+
+    #[test]
+    fn evaluates_us_premarket_only_against_the_current_extended_quote() {
+        let aapl = Instrument::lookup("AAPL.US").unwrap();
+        let captured = include_bytes!("../tests/fixtures/sina-us-batch.gb18030");
+        let quote = crate::sina_quote::parse_single(captured, &aapl).unwrap();
+        let alert = |rule_type, threshold| PriceAlert {
+            market: "US".into(),
+            symbol: "AAPL".into(),
+            ts_code: "AAPL.US".into(),
+            ..sample_alert(rule_type, threshold, true)
+        };
+        let rules = [
+            alert(AlertRuleType::PriceAbove, 358.0),
+            alert(AlertRuleType::PriceBelow, 357.0),
+            alert(AlertRuleType::ChangePctUp, 1.0),
+        ];
+        let now = dt_utc(2026, 11, 27, 10, 3, 0);
+        let mut quotes = HashMap::from([(quote.storage_key(), quote)]);
+        let evaluate = |quotes: &HashMap<String, Quote>| {
+            evaluate_alerts_multi_market(&rules, quotes, now, MarketHolidayFlags::default(), false)
+        };
+        let hits = evaluate(&quotes);
+        assert_eq!(hits.len(), 2);
+        assert!(
+            hits.iter()
+                .all(|hit| hit.trigger_price == 359.20 && hit.quote_time == "2026-11-27 05:02:00")
+        );
+        let ext = quotes
+            .get_mut("US:stock:AAPL")
+            .unwrap()
+            .extended_quote
+            .as_mut()
+            .unwrap();
+        ext.trading_date = Some("2026-11-25".into());
+        assert!(evaluate(&quotes).is_empty());
+        let ext = quotes
+            .get_mut("US:stock:AAPL")
+            .unwrap()
+            .extended_quote
+            .as_mut()
+            .unwrap();
+        ext.trading_date = Some("2026-11-27".into());
+        ext.session = "post";
+        assert!(evaluate(&quotes).is_empty());
+        let after_close = dt_utc(2026, 11, 27, 21, 15, 0);
+        let ext = quotes
+            .get_mut("US:stock:AAPL")
+            .unwrap()
+            .extended_quote
+            .as_mut()
+            .unwrap();
+        ext.exchange_time = Some("16:14:00".into());
+        let hits = evaluate_alerts_multi_market(
+            &rules,
+            &quotes,
+            after_close,
+            MarketHolidayFlags::default(),
+            false,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].source, "新浪美股盘后");
+        assert_eq!(hits[0].quote_time, "2026-11-27 16:14:00");
+    }
+
+    #[test]
+    fn rejects_undated_index_snapshots_and_does_not_assume_china_hours() {
+        let hsi = Instrument::lookup("100.HSI").unwrap();
+        let rank = include_bytes!("../tests/fixtures/tencent-global-indices.json");
+        let quote = crate::tencent::parse_global_indices_rank(rank, &[hsi])
+            .unwrap()
+            .remove(0);
+        assert!(quote.trading_date.is_none() && quote.time.is_none());
+        let alert = PriceAlert {
+            market: "GLOBAL".into(),
+            kind: "index".into(),
+            symbol: "100.HSI".into(),
+            ..sample_alert(AlertRuleType::PriceAbove, 10000.0, true)
+        };
+        let now = dt_utc(2026, 11, 30, 3, 0, 0);
+        let quotes = HashMap::from([(quote.storage_key(), quote)]);
+        assert!(
+            evaluate_alerts_multi_market(
+                &[alert],
+                &quotes,
+                now,
+                MarketHolidayFlags::default(),
+                false
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            MarketSessionKind::from_instrument_parts("GLOBAL", "100.N225"),
+            None
+        );
+        assert_eq!(
+            MarketSessionKind::from_instrument_parts("GLOBAL", "100.FTSE"),
+            None
+        );
+        assert_eq!(
+            MarketSessionKind::from_instrument_parts("GLOBAL", "100.HSI"),
+            Some(MarketSessionKind::Hk)
+        );
+        assert_eq!(format_price_for_market(1.813, "HK", "stock"), "HK$1.813");
+        let decimals = alert_price_decimals(1.813, "HK", "stock");
+        assert_eq!(
+            AlertRuleType::PriceAbove.format_threshold_for_market(1.813, "HKD", decimals),
+            "≥ HK$1.813"
+        );
     }
 
     #[test]
@@ -1509,7 +1614,7 @@ mod tests {
         );
 
         let mut fresh_monday = sample_quote(22.15, Some(22.16), Some(22.14), 22.08);
-        fresh_monday.trading_date = "2026-11-30".into();
+        fresh_monday.trading_date = Some("2026-11-30".into());
         let mut monday_quotes = HashMap::new();
         monday_quotes.insert(fresh_monday.storage_key(), fresh_monday);
         assert_eq!(

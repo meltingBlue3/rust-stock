@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { formatPrice } from "../kline.ts";
 import {
+  alertPriceDecimals,
   currencyPrefix,
   currencyUnitLabel,
   formatAlertRuleLabel,
@@ -285,7 +286,7 @@ export function AlertModal({
             <div className="alert-rules-list" role="list">
               {visibleAlerts.map((rule) => {
                 const ruleCurrency = instrumentCurrency(rule);
-                const ruleDecimals = instrumentPriceDecimals(rule);
+                const ruleDecimals = alertPriceDecimals(rule, rule.threshold);
                 return (
                   <div
                     key={rule.id}
