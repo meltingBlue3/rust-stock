@@ -1,0 +1,3571 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Rust Stock Phase 3 行情扩展 Design</title>
+<style>
+  :root {
+    --font-sans: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
+
+    --shell-bg: #0c1724;
+    --shell-surface: #142437;
+    --shell-border: #253b55;
+    --shell-text: #dce8f6;
+    --shell-muted: #8fa8c4;
+
+    --header-bg: #12243a;
+    --header-surface: #1e3550;
+    --header-border: #304b69;
+    --header-text: #f3f7fc;
+    --header-muted: #a6bdd6;
+
+    --canvas-bg: #eef2f7;
+    --panel-bg: #ffffff;
+    --panel-subtle: #f7f9fc;
+    --panel-hover: #f2f6fb;
+    --panel-active: #eaf2fc;
+
+    --border: #d8e1eb;
+    --border-soft: #e8eef4;
+    --text: #152536;
+    --text-secondary: #4c6075;
+    --text-muted: #728599;
+
+    --accent: #1756a5;
+    --accent-hover: #124587;
+    --accent-soft: #edf4fc;
+
+    /* CN market Red-Up / Green-Down */
+    --up: #c82534;
+    --up-candle: #dc2e3c;
+    --up-soft: #fdf1f2;
+    --up-border: #f5c2c7;
+
+    --down: #077b52;
+    --down-candle: #0c9463;
+    --down-soft: #edf9f4;
+    --down-border: #b5e7d3;
+
+    --flat: #54667a;
+    --flat-soft: #f1f4f8;
+
+    --warn-text: #9a5204;
+    --warn-bg: #fff8eb;
+    --warn-border: #f2cf8d;
+    --warn-dot: #d97706;
+
+    --ok-text: #0f6b47;
+    --ok-bg: #ecf9f3;
+    --ok-border: #b3e5cf;
+
+    --purple-text: #6b349a;
+    --purple-bg: #f3edf9;
+    --teal-text: #0e6973;
+    --teal-bg: #e9f7f8;
+    --amber-text: #92400e;
+    --amber-bg: #fef3c7;
+    --indigo-text: #3730a3;
+    --indigo-bg: #eef2ff;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    min-height: 100%;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    color: var(--text);
+    background: var(--canvas-bg);
+    -webkit-font-smoothing: antialiased;
+  }
+  h1, h2, h3, h4, p, ul { margin: 0; }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; border: none; background: none; padding: 0; }
+  button:disabled { cursor: not-allowed; opacity: 0.48; }
+  button:focus-visible, input:focus-visible, select:focus-visible {
+    outline: 2px solid #3b82f6;
+    outline-offset: 1px;
+  }
+  .num { font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .up { color: var(--up); }
+  .down { color: var(--down); }
+  .flat { color: var(--flat); }
+
+  /* ================= DESIGN DOC SHELL BAR ================= */
+  .design-nav {
+    position: sticky;
+    top: 0;
+    z-index: 80;
+    background: var(--shell-bg);
+    color: var(--shell-text);
+    border-bottom: 1px solid #1d3149;
+    padding: 0 18px;
+    height: 48px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .design-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    white-space: nowrap;
+  }
+  .design-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #38bdf8;
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22);
+  }
+  .design-title { font-size: 14px; font-weight: 700; color: #fff; }
+  .design-sub {
+    font-size: 11.5px; color: var(--shell-muted);
+    padding-left: 10px; border-left: 1px solid #28405c;
+  }
+
+  .design-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--shell-surface);
+    border: 1px solid var(--shell-border);
+    border-radius: 7px;
+    padding: 3px;
+    overflow-x: auto;
+  }
+  .design-tab {
+    padding: 5px 12px;
+    border-radius: 5px;
+    font-size: 12px;
+    font-weight: 500;
+    color: #adc3dc;
+    white-space: nowrap;
+    transition: background 0.12s, color 0.12s;
+  }
+  .design-tab:hover { color: #fff; background: rgba(255,255,255,0.06); }
+  .design-tab.active {
+    background: #1f5596;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .design-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--shell-muted);
+    white-space: nowrap;
+  }
+  .meta-pill {
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.12);
+    color: #c8dcf2;
+  }
+
+  /* ================= TAB VIEWS ================= */
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  .doc-container {
+    max-width: 1420px;
+    margin: 0 auto;
+    padding: 20px 22px 44px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  /* ================= SECTION CARDS ================= */
+  .card {
+    background: var(--panel-bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .card-head {
+    padding: 12px 16px;
+    background: var(--panel-subtle);
+    border-bottom: 1px solid var(--border-soft);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .card-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .card-sub { font-size: 12px; color: var(--text-muted); }
+  .card-body { padding: 16px; }
+
+  .section-intro {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    background: var(--panel-bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 18px;
+  }
+  .section-intro h2 { font-size: 16px; font-weight: 700; margin-bottom: 5px; }
+  .section-intro p { font-size: 12.5px; color: var(--text-secondary); line-height: 1.6; max-width: 820px; }
+  .kpi-strip { display: flex; gap: 10px; flex-wrap: wrap; }
+  .kpi-box {
+    min-width: 106px;
+    padding: 8px 12px;
+    border-radius: 6px;
+    background: var(--panel-subtle);
+    border: 1px solid var(--border-soft);
+  }
+  .kpi-box .k { font-size: 11px; color: var(--text-muted); }
+  .kpi-box .v { font-size: 16px; font-weight: 700; color: var(--text); margin-top: 2px; }
+
+  /* Badges */
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    line-height: 16px;
+  }
+  .tag-sh { background: var(--purple-bg); color: var(--purple-text); }
+  .tag-sz { background: var(--accent-soft); color: var(--accent); }
+  .tag-bj { background: var(--amber-bg); color: var(--amber-text); }
+  .tag-hk { background: #fce7f3; color: #9d174d; }
+  .tag-us { background: var(--indigo-bg); color: var(--indigo-text); }
+  .tag-idx { background: var(--teal-bg); color: var(--teal-text); }
+  .tag-etf { background: #ecfdf5; color: #065f46; }
+  .tag-fund { background: #fff7ed; color: #c2410c; }
+  .tag-warn { background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-border); }
+  .tag-ok { background: var(--ok-bg); color: var(--ok-text); border: 1px solid var(--ok-border); }
+  .tag-err { background: var(--up-soft); color: var(--up); border: 1px solid var(--up-border); }
+  .tag-gray { background: var(--flat-soft); color: var(--text-secondary); border: 1px solid var(--border-soft); }
+
+  /* ================= TAB 1: PROTOTYPE STAGE ================= */
+  .proto-stage-wrap {
+    padding: 12px 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-height: calc(100vh - 48px);
+    background:
+      radial-gradient(circle at 1px 1px, rgba(18, 36, 58, 0.08) 1px, transparent 0);
+    background-size: 20px 20px;
+    background-color: #dce4ee;
+  }
+  .proto-control-bar {
+    background: #102033;
+    color: #d7e4f3;
+    border: 1px solid #243b55;
+    border-radius: 7px;
+    padding: 7px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .proto-ctrl-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .proto-label { color: #8da8c6; font-size: 11.5px; font-weight: 600; }
+  .sim-seg {
+    display: inline-flex;
+    background: #182b42;
+    border: 1px solid #2c4564;
+    border-radius: 5px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .sim-seg button {
+    padding: 3px 9px;
+    border-radius: 3px;
+    font-size: 11.5px;
+    color: #a8c0da;
+    white-space: nowrap;
+  }
+  .sim-seg button:hover { color: #fff; }
+  .sim-seg button.active { background: #265c9c; color: #fff; font-weight: 600; }
+  .sim-seg button.warn-active { background: #9a5204; color: #fffbeb; font-weight: 600; }
+
+  .proto-hint-pill {
+    padding: 3px 9px;
+    border-radius: 4px;
+    background: rgba(56,189,248,0.12);
+    border: 1px solid rgba(56,189,248,0.3);
+    color: #bae6fd;
+    font-size: 11.5px;
+  }
+
+  /* App Window (1400x760 target, responsive) */
+  .app-window {
+    width: min(1420px, 100%);
+    height: min(760px, calc(100vh - 126px));
+    min-height: 620px;
+    margin: 0 auto;
+    background: var(--canvas-bg);
+    border-radius: 8px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 16px 44px rgba(15, 29, 46, 0.22), 0 0 0 1px rgba(15, 29, 46, 0.16);
+    position: relative;
+  }
+
+  /* App Header (Matches real Rust Stock 48px header) */
+  .app-header {
+    height: 48px;
+    flex: 0 0 48px;
+    background: var(--header-bg);
+    color: var(--header-text);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 14px;
+    border-bottom: 1px solid #0b1726;
+    user-select: none;
+    z-index: 30;
+  }
+  .brand { display: flex; align-items: center; gap: 9px; flex: 0 0 auto; }
+  .brand-mark {
+    width: 24px; height: 24px; border-radius: 5px; background: #245b9d;
+    display: inline-flex; align-items: flex-end; justify-content: center;
+    gap: 2.5px; padding: 5px 4px;
+  }
+  .brand-mark i { display: block; width: 3px; border-radius: 1px; background: #eef5ff; }
+  .brand-mark i:nth-child(1) { height: 6px; }
+  .brand-mark i:nth-child(2) { height: 10px; }
+  .brand-mark i:nth-child(3) { height: 13px; }
+  .brand-name { font-size: 14.5px; font-weight: 700; color: #fff; }
+
+  .mode-switch {
+    display: inline-flex;
+    background: #1a2f49;
+    border: 1px solid #2e4969;
+    border-radius: 5px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .mode-switch button {
+    padding: 3px 10px;
+    border-radius: 3px;
+    font-size: 12px;
+    color: #a9c1dc;
+    font-weight: 500;
+  }
+  .mode-switch button.active {
+    background: #2c62a3;
+    color: #fff;
+    font-weight: 600;
+  }
+
+  /* Unified Multi-Market Search */
+  .search-wrap { position: relative; flex: 0 1 420px; width: min(420px, 38vw); }
+  .search-box {
+    display: flex; align-items: center; gap: 7px;
+    height: 32px; padding: 0 8px 0 10px;
+    background: var(--header-surface);
+    border: 1px solid var(--header-border);
+    border-radius: 6px;
+  }
+  .search-box:focus-within {
+    background: #243f5e; border-color: #5b93d6;
+    box-shadow: 0 0 0 2px rgba(91,147,214,0.24);
+  }
+  .search-box input {
+    flex: 1; min-width: 0; border: none; background: transparent;
+    color: #f6faff; font-size: 12.5px; outline: none;
+  }
+  .search-box input::placeholder { color: #8ea8c6; }
+  .search-kbd {
+    font-family: var(--font-mono); font-size: 10.5px; color: #8ea8c6;
+    background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 3px; padding: 1px 5px;
+  }
+  .search-dropdown {
+    position: absolute; top: calc(100% + 5px); left: 0; right: 0;
+    background: #fff; border: 1px solid #c3d1e0; border-radius: 7px;
+    box-shadow: 0 14px 34px rgba(15,29,46,0.24); color: var(--text);
+    display: none; overflow: hidden; z-index: 60;
+  }
+  .search-dropdown.open { display: block; }
+  .search-dd-head {
+    padding: 6px 11px; background: var(--panel-subtle);
+    border-bottom: 1px solid var(--border-soft);
+    font-size: 11px; color: var(--text-muted);
+    display: flex; justify-content: space-between; gap: 8px;
+  }
+  .search-dd-list { max-height: 300px; overflow-y: auto; padding: 3px 0; }
+  .search-item {
+    width: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 11px;
+    text-align: left;
+  }
+  .search-item:hover { background: var(--panel-active); }
+  .search-item-main { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .search-item-name { font-weight: 600; font-size: 12.5px; color: var(--text); white-space: nowrap; }
+  .search-item-code { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); }
+  .search-item-note { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+
+  .header-right { display: flex; align-items: center; gap: 7px; flex: 0 0 auto; }
+  .header-pill {
+    font-size: 11.5px; color: #cfe0f4;
+    background: rgba(255,255,255,0.08);
+    border: 1px solid rgba(255,255,255,0.16);
+    border-radius: 4px; padding: 3px 8px;
+    display: inline-flex; align-items: center; gap: 5px;
+    white-space: nowrap;
+  }
+  .session-dot { width: 6px; height: 6px; border-radius: 50%; background: #34d399; }
+  .session-dot.lunch { background: #fbbf24; }
+  .session-dot.pre { background: #60a5fa; }
+  .session-dot.closed { background: #94a3b8; }
+
+  /* Workbench Body */
+  .workbench { flex: 1; min-height: 0; display: flex; background: var(--canvas-bg); }
+
+  /* Left Watchlist */
+  .watchlist-pane {
+    width: 280px; flex: 0 0 280px;
+    background: #fff; border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .watchlist-header {
+    height: 38px; flex: 0 0 38px;
+    padding: 0 11px;
+    display: flex; align-items: center; justify-content: space-between;
+    border-bottom: 1px solid var(--border-soft);
+  }
+  .watchlist-title { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+  .watchlist-count {
+    font-size: 11px; color: var(--text-muted); background: var(--panel-subtle);
+    border: 1px solid var(--border-soft); border-radius: 10px; padding: 0 6px; line-height: 17px;
+  }
+  .mkt-filter-bar {
+    padding: 6px 8px;
+    display: flex; align-items: center; gap: 3px; flex-wrap: wrap;
+    background: var(--panel-subtle);
+    border-bottom: 1px solid var(--border-soft);
+  }
+  .mkt-filter-btn {
+    padding: 2px 7px; border-radius: 4px; font-size: 11px;
+    color: var(--text-secondary); background: transparent;
+    border: 1px solid transparent;
+  }
+  .mkt-filter-btn:hover { background: #e8eff8; color: var(--text); }
+  .mkt-filter-btn.active {
+    background: #fff; color: var(--accent); font-weight: 600;
+    border-color: #bfd4ec;
+  }
+
+  .watchlist-cols {
+    height: 25px; flex: 0 0 25px;
+    display: grid; grid-template-columns: minmax(0, 1fr) 64px 62px;
+    align-items: center; padding: 0 11px; gap: 4px;
+    font-size: 11px; color: var(--text-muted);
+    background: var(--panel-subtle); border-bottom: 1px solid var(--border);
+  }
+  .watchlist-cols span:nth-child(2), .watchlist-cols span:nth-child(3) { text-align: right; }
+
+  .watchlist-body { flex: 1; min-height: 0; overflow-y: auto; }
+  .watch-row {
+    width: 100%;
+    display: grid; grid-template-columns: minmax(0, 1fr) 64px 62px;
+    align-items: center; gap: 4px;
+    padding: 8px 11px; text-align: left;
+    border-bottom: 1px solid var(--border-soft);
+    border-left: 3px solid transparent;
+  }
+  .watch-row:hover { background: var(--panel-hover); }
+  .watch-row.active { background: var(--panel-active); border-left-color: var(--accent); }
+  .watch-id { min-width: 0; }
+  .watch-name-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
+  .watch-name { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .watch-code-row {
+    margin-top: 2px; display: flex; align-items: center; gap: 4px;
+    font-family: var(--font-mono); font-size: 11px; color: var(--text-muted);
+  }
+  .watch-price { text-align: right; font-size: 12.5px; font-weight: 650; }
+  .watch-sub-val { display: block; font-size: 10px; font-weight: 400; color: var(--text-muted); }
+  .watch-pct {
+    text-align: right; font-size: 11.5px; font-weight: 600;
+    padding: 2px 4px; border-radius: 4px; justify-self: end; min-width: 56px;
+  }
+  .watch-pct.up { background: var(--up-soft); color: var(--up); }
+  .watch-pct.down { background: var(--down-soft); color: var(--down); }
+  .watch-pct.flat { background: var(--flat-soft); color: var(--flat); }
+
+  .watchlist-footer {
+    padding: 7px 11px; background: var(--panel-subtle);
+    border-top: 1px solid var(--border-soft);
+    font-size: 11px; color: var(--text-muted);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+
+  /* Right Detail Area */
+  .detail-area {
+    flex: 1; min-width: 0; min-height: 0;
+    display: flex; flex-direction: column;
+    background: #fff; position: relative;
+  }
+
+  .quote-panel {
+    flex: 0 0 auto;
+    border-bottom: 1px solid var(--border);
+    background: #fff;
+  }
+  .quote-main-row {
+    padding: 9px 14px 7px;
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; flex-wrap: wrap;
+  }
+  .quote-identity { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  .stock-id-block { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .stock-name { font-size: 18px; font-weight: 700; color: var(--text); }
+  .stock-code { font-family: var(--font-mono); font-size: 12.5px; color: var(--text-secondary); }
+  .price-hero { display: flex; align-items: baseline; gap: 8px; }
+  .price-val { font-size: 25px; font-weight: 700; line-height: 1; letter-spacing: -0.02em; }
+  .price-chg { font-size: 13px; font-weight: 650; }
+  .ext-hours-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px; border-radius: 4px;
+    background: var(--indigo-bg); border: 1px solid #c7d2fe;
+    color: var(--indigo-text); font-size: 11.5px; font-weight: 600;
+  }
+
+  .quote-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .prov-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 9px; border-radius: 5px;
+    background: var(--panel-subtle); border: 1px solid var(--border-soft);
+    font-size: 11.5px; color: var(--text-secondary);
+  }
+  .prov-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+  .btn-sm {
+    height: 28px; padding: 0 10px; border-radius: 5px;
+    font-size: 12px; font-weight: 500;
+    border: 1px solid var(--border); background: #fff; color: var(--text);
+    display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+  }
+  .btn-sm:hover:not(:disabled) { background: var(--panel-hover); border-color: #b5c6d8; }
+  .btn-sm.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-sm.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn-sm.active-pill { background: var(--accent-soft); border-color: #a9c7ea; color: var(--accent); font-weight: 600; }
+
+  .quote-metrics-row {
+    padding: 5px 14px 7px;
+    border-top: 1px solid var(--border-soft);
+    background: var(--panel-subtle);
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 14px; flex-wrap: wrap;
+    font-size: 11.5px;
+  }
+  .metric-items { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .metric-kv { display: inline-flex; align-items: baseline; gap: 4px; }
+  .metric-kv .k { color: var(--text-muted); }
+  .metric-kv .v { font-weight: 600; color: var(--text); }
+
+  .quick-index-strip {
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .qi-label { font-size: 11px; color: var(--text-muted); margin-right: 2px; }
+  .qi-btn {
+    padding: 1px 7px; border-radius: 3px; font-size: 11px;
+    border: 1px solid var(--border); background: #fff; color: var(--text-secondary);
+  }
+  .qi-btn:hover { background: var(--panel-hover); color: var(--text); }
+  .qi-btn.active { background: var(--teal-bg); border-color: #99d5dc; color: var(--teal-text); font-weight: 600; }
+
+  /* Chart Toolbar */
+  .chart-toolbar {
+    padding: 5px 12px;
+    border-bottom: 1px solid var(--border);
+    background: #fff;
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; flex-wrap: wrap;
+  }
+  .tb-left, .tb-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+  .period-seg {
+    display: inline-flex; align-items: center;
+    background: var(--panel-subtle); border: 1px solid var(--border);
+    border-radius: 5px; padding: 2px; gap: 1px;
+  }
+  .period-seg button {
+    padding: 2px 7px; border-radius: 3px; font-size: 11.5px;
+    color: var(--text-secondary); white-space: nowrap;
+  }
+  .period-seg button:hover:not(:disabled) { color: var(--text); background: #e8eff8; }
+  .period-seg button.active { background: var(--accent); color: #fff; font-weight: 600; }
+  .period-seg .p-sep { width: 1px; height: 13px; background: var(--border); margin: 0 2px; }
+
+  .adjust-seg {
+    display: inline-flex; align-items: center;
+    background: var(--panel-subtle); border: 1px solid var(--border);
+    border-radius: 5px; padding: 2px; gap: 1px;
+  }
+  .adjust-seg button {
+    padding: 2px 7px; border-radius: 3px; font-size: 11px; color: var(--text-secondary);
+  }
+  .adjust-seg button.active { background: #fff; color: var(--accent); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.06); }
+
+  .src-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600;
+    background: var(--ok-bg); border: 1px solid var(--ok-border); color: var(--ok-text);
+  }
+  .src-pill.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
+  .src-pill.info { background: var(--accent-soft); border-color: #bfd6f0; color: var(--accent); }
+
+  /* Notice Banner */
+  .notice-bar {
+    display: none;
+    padding: 6px 14px;
+    font-size: 12px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    border-bottom: 1px solid var(--warn-border);
+    background: var(--warn-bg);
+    color: var(--warn-text);
+  }
+  .notice-bar.visible { display: flex; }
+  .notice-bar.error { background: var(--up-soft); border-bottom-color: var(--up-border); color: var(--up); }
+  .notice-action {
+    padding: 2px 9px; border-radius: 4px; font-size: 11.5px; font-weight: 600;
+    border: 1px solid currentColor; background: rgba(255,255,255,0.7); white-space: nowrap;
+  }
+
+  /* Main Chart + Optional Split Tick Pane */
+  .chart-workspace {
+    flex: 1; min-height: 0;
+    display: flex;
+    position: relative;
+    overflow: hidden;
+  }
+  .chart-main-col {
+    flex: 1; min-width: 0; min-height: 0;
+    display: flex; flex-direction: column;
+    position: relative;
+  }
+  .hud-bar {
+    padding: 5px 12px;
+    border-bottom: 1px solid var(--border-soft);
+    background: #fbfcfe;
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    font-size: 11.5px;
+  }
+  .hud-k { color: var(--text-muted); margin-right: 3px; }
+  .hud-v { font-weight: 600; }
+
+  .canvas-host {
+    flex: 1; min-height: 0; position: relative; background: #fff;
+  }
+  .canvas-host canvas { width: 100%; height: 100%; display: block; }
+
+  /* Right Tick-by-Tick Pane (Visible in Timeshare Mode) */
+  .tick-pane {
+    width: 310px; flex: 0 0 310px;
+    border-left: 1px solid var(--border);
+    background: #fff;
+    display: none;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .tick-pane.open { display: flex; }
+  .tick-head {
+    padding: 7px 10px;
+    background: var(--panel-subtle);
+    border-bottom: 1px solid var(--border-soft);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; font-weight: 700;
+  }
+  .bucket-card {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    background: #fcfdff;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .bucket-row {
+    display: grid; grid-template-columns: 44px 1fr 66px;
+    align-items: center; gap: 6px; font-size: 11px;
+  }
+  .bucket-bar-track {
+    height: 8px; border-radius: 4px; background: #e8eef4;
+    overflow: hidden; display: flex;
+  }
+  .bucket-buy { background: var(--up); height: 100%; }
+  .bucket-sell { background: var(--down); height: 100%; }
+  .tick-table-wrap { flex: 1; min-height: 0; overflow-y: auto; }
+  .tick-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  .tick-table th {
+    position: sticky; top: 0; background: var(--panel-subtle);
+    border-bottom: 1px solid var(--border); padding: 4px 8px;
+    font-weight: 600; color: var(--text-muted); text-align: right;
+  }
+  .tick-table th:first-child { text-align: left; }
+  .tick-table td {
+    padding: 3.5px 8px; border-bottom: 1px solid #f1f4f8; text-align: right;
+  }
+  .tick-table td:first-child { text-align: left; color: var(--text-secondary); }
+  .tick-empty {
+    padding: 28px 16px; text-align: center; color: var(--text-muted);
+    font-size: 12px; line-height: 1.6;
+  }
+
+  /* Fund Mode Specifics */
+  .fund-cards-grid {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px; padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel-subtle);
+  }
+  .fund-stat-card {
+    background: #fff; border: 1px solid var(--border);
+    border-radius: 6px; padding: 9px 11px;
+  }
+  .fund-stat-card.est { border-color: var(--warn-border); background: #fffdf7; }
+  .fund-stat-card.mkt { border-color: #b7d2ef; background: #f8fbff; }
+  .fund-stat-label {
+    font-size: 11px; color: var(--text-muted);
+    display: flex; align-items: center; justify-content: space-between; gap: 4px;
+  }
+  .fund-stat-val { font-size: 20px; font-weight: 700; margin-top: 4px; display: flex; align-items: baseline; gap: 8px; }
+  .fund-stat-foot { font-size: 11px; color: var(--text-muted); margin-top: 3px; }
+
+  .fund-rank-bar {
+    padding: 7px 14px; border-bottom: 1px solid var(--border);
+    background: var(--panel-subtle);
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px;
+  }
+  .fund-rank-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .fund-rank-table th {
+    position: sticky; top: 0; background: var(--panel-subtle);
+    border-bottom: 1px solid var(--border); padding: 7px 10px;
+    text-align: right; font-weight: 600; color: var(--text-secondary);
+  }
+  .fund-rank-table th:first-child, .fund-rank-table th:nth-child(2) { text-align: left; }
+  .fund-rank-table td {
+    padding: 7px 10px; border-bottom: 1px solid var(--border-soft); text-align: right;
+  }
+  .fund-rank-table td:first-child, .fund-rank-table td:nth-child(2) { text-align: left; }
+  .fund-rank-table tr:hover td { background: var(--panel-hover); }
+
+  /* Orderbook Popover */
+  .ob-popover {
+    position: absolute; top: 82px; right: 16px; width: 240px;
+    background: #fff; border: 1px solid #bfd0e2; border-radius: 7px;
+    box-shadow: 0 14px 32px rgba(15,29,46,0.2); z-index: 50;
+    display: none; overflow: hidden;
+  }
+  .ob-popover.open { display: block; }
+  .ob-head {
+    padding: 7px 10px; background: var(--panel-subtle);
+    border-bottom: 1px solid var(--border-soft);
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 12px; font-weight: 700;
+  }
+  .ob-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  .ob-table td { padding: 3px 9px; border-bottom: 1px solid #f3f6fa; }
+  .ob-table td:nth-child(2), .ob-table td:nth-child(3) { text-align: right; }
+
+  .chart-footer {
+    height: 27px; flex: 0 0 27px;
+    padding: 0 12px;
+    background: var(--panel-subtle); border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; color: var(--text-secondary);
+  }
+
+  /* ================= TAB 2: MATRIX & ROUTING SIMULATOR ================= */
+  .data-table-wrap { overflow-x: auto; }
+  .spec-table {
+    width: 100%; border-collapse: collapse; font-size: 12px; min-width: 1080px;
+  }
+  .spec-table th {
+    background: var(--panel-subtle); border-bottom: 1px solid var(--border);
+    padding: 9px 10px; text-align: left; font-weight: 700; color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .spec-table td {
+    padding: 9px 10px; border-bottom: 1px solid var(--border-soft);
+    vertical-align: top; line-height: 1.5;
+  }
+  .spec-table tr:hover td { background: #f9fbfe; }
+  .code-chip {
+    font-family: var(--font-mono); font-size: 11px;
+    background: #f1f5f9; border: 1px solid #dce3ec;
+    border-radius: 3px; padding: 1px 5px; color: #1e3a5f;
+    display: inline-block;
+  }
+
+  .sim-grid {
+    display: grid; grid-template-columns: 340px 1fr; gap: 16px;
+  }
+  .sim-form {
+    display: flex; flex-direction: column; gap: 11px;
+    background: var(--panel-subtle); border: 1px solid var(--border-soft);
+    border-radius: 7px; padding: 13px;
+  }
+  .form-group { display: flex; flex-direction: column; gap: 4px; }
+  .form-group label { font-size: 11.5px; font-weight: 600; color: var(--text-secondary); }
+  .form-group select {
+    height: 32px; padding: 0 8px; border-radius: 5px;
+    border: 1px solid var(--border); background: #fff; font-size: 12.5px;
+  }
+  .fault-checks { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+  .fault-check {
+    display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text);
+    cursor: pointer;
+  }
+  .sim-output {
+    border: 1px solid var(--border); border-radius: 7px; padding: 14px;
+    background: #fff; display: flex; flex-direction: column; gap: 12px;
+  }
+  .hop-list { display: flex; flex-direction: column; gap: 8px; }
+  .hop-card {
+    border: 1px solid var(--border); border-radius: 6px; padding: 9px 12px;
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+    background: var(--panel-subtle);
+  }
+  .hop-card.hit { background: var(--ok-bg); border-color: var(--ok-border); }
+  .hop-card.fail { background: var(--up-soft); border-color: var(--up-border); }
+  .hop-card.skip { background: #f8fafc; border-style: dashed; opacity: 0.78; }
+  .hop-title { font-weight: 700; font-size: 12.5px; display: flex; align-items: center; gap: 7px; }
+  .hop-desc { font-size: 11.5px; color: var(--text-secondary); margin-top: 3px; line-height: 1.5; }
+
+  .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .three-col { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+
+  .callout {
+    border-radius: 7px; padding: 12px 14px; border: 1px solid var(--border);
+    background: var(--panel-subtle); line-height: 1.6; font-size: 12px;
+  }
+  .callout.danger { background: var(--up-soft); border-color: var(--up-border); }
+  .callout.ok { background: var(--ok-bg); border-color: var(--ok-border); }
+  .callout.warn { background: var(--warn-bg); border-color: var(--warn-border); }
+  .callout h4 { font-size: 13px; font-weight: 700; margin-bottom: 5px; }
+
+  pre.code-block {
+    margin: 0;
+    padding: 12px 14px;
+    background: #0f1b2b;
+    color: #dbeafe;
+    border-radius: 6px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.58;
+    overflow-x: auto;
+  }
+  .kw { color: #93c5fd; }
+  .ty { color: #6ee7b7; }
+  .cm { color: #7c94b0; }
+  .st { color: #fcd34d; }
+
+  /* Architecture Diagram */
+  .arch-layers { display: flex; flex-direction: column; gap: 10px; }
+  .arch-layer {
+    border: 1px solid var(--border); border-radius: 7px;
+    padding: 11px 14px; background: var(--panel-subtle);
+  }
+  .arch-layer-head {
+    font-size: 11.5px; font-weight: 700; color: var(--accent);
+    text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 8px;
+    display: flex; justify-content: space-between;
+  }
+  .arch-boxes { display: flex; flex-wrap: wrap; gap: 8px; }
+  .arch-box {
+    flex: 1 1 170px;
+    background: #fff; border: 1px solid var(--border); border-radius: 5px;
+    padding: 8px 10px;
+  }
+  .arch-box.new { border-left: 3px solid #0c9463; }
+  .arch-box.ext { border-left: 3px solid #1756a5; }
+  .arch-box-title { font-weight: 700; font-size: 12px; font-family: var(--font-mono); }
+  .arch-box-desc { font-size: 11px; color: var(--text-secondary); margin-top: 3px; line-height: 1.45; }
+
+  /* Roadmap Milestones */
+  .milestone-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .milestone-card {
+    border: 1px solid var(--border); border-radius: 7px; background: #fff;
+    padding: 14px 16px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .ms-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .ms-badge {
+    font-family: var(--font-mono); font-weight: 700; font-size: 12px;
+    padding: 2px 8px; border-radius: 4px; background: var(--accent); color: #fff;
+  }
+  .ms-list { padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-secondary); line-height: 1.5; }
+
+  .check-list { display: flex; flex-direction: column; gap: 6px; }
+  .check-row {
+    display: flex; align-items: flex-start; gap: 8px;
+    padding: 7px 10px; border-radius: 5px; border: 1px solid var(--border-soft);
+    background: var(--panel-subtle); font-size: 12px; line-height: 1.5;
+  }
+  .check-row input { margin-top: 3px; accent-color: var(--accent); }
+  .check-row.checked { background: var(--ok-bg); border-color: var(--ok-border); }
+
+  @media (max-width: 1024px) {
+    .sim-grid, .two-col, .three-col, .milestone-grid { grid-template-columns: 1fr; }
+    .watchlist-pane { width: 230px; flex: 0 0 230px; }
+    .tick-pane { width: 250px; flex: 0 0 250px; }
+    .fund-cards-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<!-- ==================== TOP DESIGN NAVIGATION ==================== -->
+<header class="design-nav">
+  <div class="design-brand">
+    <span class="design-dot"></span>
+    <span class="design-title">Rust Stock · Phase 3 Design</span>
+    <span class="design-sub">行情扩展：北交所 · 港美股 · 指数 · ETF · 场外基金 · 多周期 · 分时与分笔</span>
+  </div>
+  <nav class="design-tabs" role="tablist" aria-label="Phase 3 设计章节">
+    <button type="button" class="design-tab active" data-tab="proto">1. 交互原型（多市场工作台）</button>
+    <button type="button" class="design-tab" data-tab="matrix">2. 市场口径与路由推演</button>
+    <button type="button" class="design-tab" data-tab="state">3. 状态机、缓存与时区</button>
+    <button type="button" class="design-tab" data-tab="arch">4. Rust 模块与 IPC 蓝图</button>
+    <button type="button" class="design-tab" data-tab="plan">5. 分批交付与验收基线</button>
+  </nav>
+  <div class="design-meta">
+    <span class="meta-pill mono">基线: go-stock@b8535cb</span>
+    <span class="meta-pill">衔接 Phase 2 (d6ee0eb)</span>
+  </div>
+</header>
+
+<!-- ==================== TAB 1: INTERACTIVE WORKBENCH PROTOTYPE ==================== -->
+<section id="tab-proto" class="tab-panel active">
+  <div class="proto-stage-wrap">
+    <div class="proto-control-bar">
+      <div class="proto-ctrl-group">
+        <span class="proto-label">异常 / 降级演练：</span>
+        <div class="sim-seg" id="simScenarioSeg">
+          <button type="button" class="active" data-sim="normal">正常主源</button>
+          <button type="button" data-sim="mac_fallback">MAC 超时 → 东财</button>
+          <button type="button" data-sim="yahoo_fallback">港美日线 → Yahoo 兜底</button>
+          <button type="button" data-sim="page_mismatch">分页切源拦截</button>
+          <button type="button" data-sim="trends_delay">指数分时 → push2delay</button>
+        </div>
+      </div>
+      <div class="proto-ctrl-group">
+        <span class="proto-hint-pill" id="protoGuideText">提示：切换左侧多市场标的、点击顶部「基金」模式，或切到「分时」体验分时+分笔联控</span>
+      </div>
+    </div>
+
+    <div class="app-window" id="appWindow">
+      <!-- App Header (48px) -->
+      <div class="app-header">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="brand-name">Rust Stock</span>
+          <div class="mode-switch" id="appModeSwitch" role="tablist">
+            <button type="button" class="active" data-mode="market">股票 · 指数 · ETF</button>
+            <button type="button" data-mode="fund">基金（场内 / 场外）</button>
+          </div>
+        </div>
+
+        <div class="search-wrap" id="searchWrap">
+          <div class="search-box">
+            <span style="color:#8ca8c8;font-size:12px;">⌕</span>
+            <input id="protoSearchInput" type="text" placeholder="搜索 A股 / 北交所 / 港美股 / 指数 / ETF / 基金（试试 000001 或 02202 或 110011）" autocomplete="off" />
+            <span class="search-kbd">/</span>
+          </div>
+          <div class="search-dropdown" id="protoSearchDropdown">
+            <div class="search-dd-head">
+              <span id="searchHeadLabel">全市场联合索引（含同名冲突守卫）</span>
+              <span class="mono">Enter 切换</span>
+            </div>
+            <div class="search-dd-list" id="protoSearchList"></div>
+          </div>
+        </div>
+
+        <div class="header-right">
+          <span class="header-pill" id="headerSessionPill">
+            <span class="session-dot" id="headerSessionDot"></span>
+            <span id="headerSessionText">A股 盘中 · CST</span>
+          </span>
+          <span class="header-pill">🔔 预警 (2)</span>
+          <span class="header-pill">托盘</span>
+        </div>
+      </div>
+
+      <!-- Main 2-Column Workbench -->
+      <div class="workbench" id="marketWorkbench">
+        <!-- Left Watchlist -->
+        <aside class="watchlist-pane">
+          <div class="watchlist-header">
+            <span class="watchlist-title">自选列表 <span class="watchlist-count num" id="watchCountBadge">8</span></span>
+            <span class="mono" style="font-size:11px;color:var(--text-muted);" id="watchRefreshStamp">14:32:05</span>
+          </div>
+          <div class="mkt-filter-bar" id="mktFilterBar">
+            <button type="button" class="mkt-filter-btn active" data-filter="ALL">全部</button>
+            <button type="button" class="mkt-filter-btn" data-filter="CN">沪深北</button>
+            <button type="button" class="mkt-filter-btn" data-filter="HK">港股</button>
+            <button type="button" class="mkt-filter-btn" data-filter="US">美股</button>
+            <button type="button" class="mkt-filter-btn" data-filter="IDX">指数</button>
+            <button type="button" class="mkt-filter-btn" data-filter="ETF">ETF</button>
+          </div>
+          <div class="watchlist-cols">
+            <span>名称 / 代码</span>
+            <span>现价</span>
+            <span>涨跌幅</span>
+          </div>
+          <div class="watchlist-body" id="watchlistBody"></div>
+          <div class="watchlist-footer">
+            <span>腾讯批取(沪深北港) + 新浪(美)</span>
+            <span class="mono">5s 轮询</span>
+          </div>
+        </aside>
+
+        <!-- Right Detail Pane -->
+        <main class="detail-area">
+          <!-- Top Quote Panel -->
+          <div class="quote-panel">
+            <div class="quote-main-row">
+              <div class="quote-identity">
+                <div class="stock-id-block">
+                  <span class="stock-name" id="qName">—</span>
+                  <span class="stock-code" id="qCode">—</span>
+                  <span class="tag" id="qMarketTag">—</span>
+                  <span class="tag tag-gray" id="qTzTag">—</span>
+                </div>
+                <div class="price-hero">
+                  <span class="price-val num" id="qPrice">—</span>
+                  <span class="price-chg num" id="qChange">—</span>
+                  <span class="ext-hours-chip" id="qExtHours" style="display:none;"></span>
+                </div>
+              </div>
+              <div class="quote-right">
+                <span class="prov-chip" id="qProvChip">
+                  <span class="prov-dot"></span>
+                  <span id="qProvText">—</span>
+                </span>
+                <button type="button" class="btn-sm" id="btnOrderbook">五档盘口</button>
+                <button type="button" class="btn-sm">🔔 价位预警</button>
+                <button type="button" class="btn-sm active-pill">★ 已自选</button>
+              </div>
+            </div>
+
+            <div class="quote-metrics-row">
+              <div class="metric-items" id="qMetricsItems"></div>
+              <div class="quick-index-strip" id="quickIndexStrip">
+                <span class="qi-label">快捷指数:</span>
+                <button type="button" class="qi-btn" data-qi="000001.SH">上证</button>
+                <button type="button" class="qi-btn" data-qi="399006.SZ">创业板</button>
+                <button type="button" class="qi-btn" data-qi="000688.SH">科创50</button>
+                <button type="button" class="qi-btn" data-qi="899050.BJ">北证50</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Five-level Orderbook Popover -->
+          <div class="ob-popover" id="obPopover">
+            <div class="ob-head">
+              <span id="obHeadTitle">五档盘口 · 腾讯实时</span>
+              <button type="button" id="obCloseBtn" style="font-size:14px;color:var(--text-muted);">×</button>
+            </div>
+            <table class="ob-table mono" id="obTableBody"></table>
+          </div>
+
+          <!-- Chart / Timeshare Toolbar -->
+          <div class="chart-toolbar">
+            <div class="tb-left">
+              <div class="period-seg" id="periodSeg" role="group" aria-label="周期与分时切换">
+                <button type="button" data-period="timeshare">分时</button>
+                <span class="p-sep"></span>
+                <button type="button" data-period="1">1分</button>
+                <button type="button" data-period="5">5分</button>
+                <button type="button" data-period="15">15分</button>
+                <button type="button" data-period="30">30分</button>
+                <button type="button" data-period="60">60分</button>
+                <span class="p-sep"></span>
+                <button type="button" class="active" data-period="101">日K</button>
+                <button type="button" data-period="102">周K</button>
+                <button type="button" data-period="103">月K</button>
+                <button type="button" data-period="104">季K</button>
+                <button type="button" data-period="106">年K</button>
+              </div>
+
+              <div class="adjust-seg" id="adjustSeg" role="group" aria-label="复权方式">
+                <button type="button" class="active" data-adjust="qfq">前复权</button>
+                <button type="button" data-adjust="hfq">后复权</button>
+                <button type="button" data-adjust="none">不复权</button>
+              </div>
+
+              <!-- Timeshare specific controls -->
+              <div class="adjust-seg" id="tsDateSeg" style="display:none;" role="group" aria-label="分时日期模式">
+                <button type="button" class="active" data-ts="today">当日</button>
+                <button type="button" data-ts="hist-1">历史 11-26</button>
+                <button type="button" data-ts="multi-3">3日分时</button>
+                <button type="button" data-ts="multi-5">5日分时</button>
+              </div>
+
+              <span class="src-pill" id="chartSourcePill">来源：通达信 MAC</span>
+              <span class="tag tag-gray" id="chartAdjustMeta">实际：前复权</span>
+            </div>
+
+            <div class="tb-right">
+              <button type="button" class="btn-sm" id="btnLoadEarlier">← 加载更早</button>
+              <button type="button" class="btn-sm" id="btnForceRefresh" style="display:none;">⚡ 强刷直取 (跳过5分缓存)</button>
+              <button type="button" class="btn-sm" id="btnToggleTicks" style="display:none;">分笔明细</button>
+            </div>
+          </div>
+
+          <!-- Dynamic Notice Banner -->
+          <div class="notice-bar" id="chartNoticeBar">
+            <span id="chartNoticeText"></span>
+            <button type="button" class="notice-action" id="chartNoticeAction" style="display:none;"></button>
+          </div>
+
+          <!-- Chart + Optional Tick Split Workspace -->
+          <div class="chart-workspace">
+            <div class="chart-main-col">
+              <div class="hud-bar mono" id="chartHudBar"></div>
+              <div class="canvas-host">
+                <canvas id="mainChartCanvas"></canvas>
+              </div>
+            </div>
+
+            <aside class="tick-pane" id="tickPane">
+              <div class="tick-head">
+                <span id="tickHeadTitle">分笔成交明细（倒序）</span>
+                <span class="tag tag-ok" id="tickCacheTag">缓存命中 · 5m TTL</span>
+              </div>
+              <div class="bucket-card" id="tickBucketCard"></div>
+              <div class="tick-table-wrap" id="tickTableWrap"></div>
+            </aside>
+          </div>
+
+          <div class="chart-footer">
+            <span id="chartFooterLeft">Lightweight Charts v5 · 成交量单位：手 (100股)</span>
+            <span class="mono" id="chartFooterRight">区间：2026-07-10 → 2026-11-27 · 共 95 根</span>
+          </div>
+        </main>
+      </div>
+
+      <!-- FUND MODE WORKBENCH (Hidden until mode='fund') -->
+      <div class="workbench" id="fundWorkbench" style="display:none;">
+        <aside class="watchlist-pane">
+          <div class="watchlist-header">
+            <span class="watchlist-title">基金工作台</span>
+            <div class="adjust-seg" id="fundLeftTabSeg">
+              <button type="button" class="active" data-ftab="follow">自选(3)</button>
+              <button type="button" data-ftab="rank">排行榜</button>
+            </div>
+          </div>
+          <div class="watchlist-cols">
+            <span>基金 / 类型</span>
+            <span>净值/现价</span>
+            <span>涨跌/估值</span>
+          </div>
+          <div class="watchlist-body" id="fundWatchlistBody"></div>
+          <div class="watchlist-footer">
+            <span>公布净值与盘中估值严格分源</span>
+            <span class="mono">东财 / 新浪</span>
+          </div>
+        </aside>
+
+        <main class="detail-area" id="fundDetailMain">
+          <!-- Fund Detail View -->
+          <div id="fundDetailView" style="display:flex;flex-direction:column;flex:1;min-height:0;">
+            <div class="quote-panel">
+              <div class="quote-main-row">
+                <div class="quote-identity">
+                  <div class="stock-id-block">
+                    <span class="stock-name" id="fName">—</span>
+                    <span class="stock-code" id="fCode">—</span>
+                    <span class="tag" id="fKindTag">—</span>
+                    <span class="tag tag-gray" id="fTypeTag">—</span>
+                  </div>
+                </div>
+                <div class="quote-right">
+                  <span class="prov-chip" id="fProvChip">—</span>
+                  <button type="button" class="btn-sm" id="btnFundNavFallbackSim">模拟场内源全失败→净值兜底(无重入)</button>
+                  <button type="button" class="btn-sm active-pill">★ 已关注基金</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 3 Distinct Valuation / NAV / Exchange Price Cards -->
+            <div class="fund-cards-grid" id="fundCardsGrid"></div>
+
+            <div class="chart-toolbar">
+              <div class="tb-left">
+                <div class="period-seg" id="fundPeriodSeg">
+                  <button type="button" class="active" data-fperiod="101">日线 / 日净值</button>
+                  <button type="button" data-fperiod="102">周 (合成)</button>
+                  <button type="button" data-fperiod="103">月 (合成)</button>
+                </div>
+                <span class="src-pill" id="fundChartSrcPill">—</span>
+                <span class="tag tag-warn" id="fundSyntheticPill" style="display:none;">净值合成 · 仅供展示</span>
+              </div>
+              <div class="tb-right">
+                <span style="font-size:11.5px;color:var(--text-muted);" id="fundRouteHint">—</span>
+              </div>
+            </div>
+
+            <div class="notice-bar" id="fundNoticeBar">
+              <span id="fundNoticeText"></span>
+            </div>
+
+            <div class="chart-workspace">
+              <div class="chart-main-col">
+                <div class="canvas-host"><canvas id="fundChartCanvas"></canvas></div>
+              </div>
+              <aside class="tick-pane open" style="width:320px;flex:0 0 320px;">
+                <div class="tick-head">
+                  <span>历史净值明细 (/f10/lsjz)</span>
+                  <span class="tag tag-gray">4 位小数</span>
+                </div>
+                <div class="tick-table-wrap" id="fundHistoryTableWrap"></div>
+              </aside>
+            </div>
+            <div class="chart-footer">
+              <span id="fundFooterLeft">场外基金无成交量与盘口；场内 ETF 作为股票加入自选时走股票主 K 线通道</span>
+              <span class="mono" id="fundFooterRight">东财 f10/lsjz → pingzhongdata</span>
+            </div>
+          </div>
+
+          <!-- Fund Ranking View -->
+          <div id="fundRankView" style="display:none;flex-direction:column;flex:1;min-height:0;">
+            <div class="fund-rank-bar">
+              <strong>基金排行榜</strong>
+              <span class="tag tag-gray">rankhandler.aspx</span>
+              <div class="adjust-seg" id="rankMarketSeg">
+                <button type="button" class="active" data-rmkt="kf">开放式 (kf)</button>
+                <button type="button" data-rmkt="fb">场内基金 (fb)</button>
+              </div>
+              <div class="adjust-seg" id="rankSortSeg">
+                <button type="button" class="active" data-rsort="jnzf">今年来 ↓</button>
+                <button type="button" data-rsort="1nzf">近1年 ↓</button>
+                <button type="button" data-rsort="rzdf">日涨幅 ↓</button>
+              </div>
+            </div>
+            <div style="flex:1;min-height:0;overflow:auto;">
+              <table class="fund-rank-table">
+                <thead>
+                  <tr>
+                    <th>代码</th>
+                    <th>基金名称</th>
+                    <th>净值日期</th>
+                    <th>单位净值</th>
+                    <th>日涨幅</th>
+                    <th>近3月</th>
+                    <th>近1年</th>
+                    <th>今年来</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="fundRankTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </main>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== TAB 2: MARKET MATRIX & ROUTING SIMULATOR ==================== -->
+<section id="tab-matrix" class="tab-panel">
+  <div class="doc-container">
+    <div class="section-intro">
+      <div>
+        <h2>多市场口径矩阵与路由降级规范</h2>
+        <p>
+          严格对齐 <span class="code-chip">go-stock@b8535cb</span> 与 <span class="code-chip">GO-STOCK-REWRITE-SPEC.md</span> §2–§3，逐市场锁定标的身份、编码映射、冲突守卫、实时/K线/分时/分笔路由、复权默认档、时区午休及量额单位。
+        </p>
+      </div>
+      <div class="kpi-strip">
+        <div class="kpi-box"><div class="k">覆盖品类</div><div class="v num">9 类</div></div>
+        <div class="kpi-box"><div class="k">K 线周期</div><div class="v num">10 档 + 分时</div></div>
+        <div class="kpi-box"><div class="k">关键防坑守卫</div><div class="v num">3 项</div></div>
+      </div>
+    </div>
+
+    <!-- 9-Market Master Matrix -->
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">1. 九类标的口径总表（编码 · 来源 · 降级 · 复权 · 时区 · 单位）</span>
+        <span class="card-sub">每一行对应一组独立离线回放 fixture 与真实上游只读抽查</span>
+      </div>
+      <div class="data-table-wrap">
+        <table class="spec-table">
+          <thead>
+            <tr>
+              <th>市场 / 品类</th>
+              <th>标准身份 & 别名归一</th>
+              <th>实时报价源</th>
+              <th>主 K 线首屏降级链</th>
+              <th>主 K 线向左分页链</th>
+              <th>复权默认与规则</th>
+              <th>分时 / 分笔协议</th>
+              <th>交易时段与时区</th>
+              <th>精度 & 量额单位</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="tag tag-sh">沪</span> <span class="tag tag-sz">深</span><br><strong>沪深 A 股</strong></td>
+              <td><span class="code-chip">SH/SZ:stock:002241</span><br>归一 <span class="code-chip">.SS→.SH</span> / <span class="code-chip">sz002241</span>，保留前导零</td>
+              <td>腾讯 <span class="code-chip">qt.gtimg.cn</span><br>(<span class="code-chip">sh/sz</span> + GB18030，含五档与量比 [49])</td>
+              <td>1. <span class="code-chip">tdx-mac</span> (5s)<br>2. <span class="code-chip">eastmoney</span> (<span class="code-chip">1./0.</span>)<br>3. <span class="code-chip">sina</span> (固定前复权)<br>4. <span class="code-chip">tencent</span> (固定前复权)<br>5. <span class="code-chip">tdx</span> 标准协议</td>
+              <td>1. <span class="code-chip">tdx-mac</span><br>2. <span class="code-chip">eastmoney</span><br>3. <span class="code-chip">tdx</span><br><span style="color:var(--text-muted)">跳过 sina/tencent</span></td>
+              <td>默认 <strong>前复权 (qfq)</strong><br>支持 qfq/hfq/none<br>分钟线隐藏复权传空</td>
+              <td>当日分时: <span class="code-chip">GetMinuteTimeData</span><br>历史分时: <span class="code-chip">StockHistoryTickChart</span><br>分笔: <span class="code-chip">StockFullTransaction</span> / <span class="code-chip">HistoryFullWithTrans</span></td>
+              <td><span class="code-chip">Asia/Shanghai</span><br>09:15–11:30<br>13:00–15:00<br>(午休 90m)</td>
+              <td>价 2 位 (¥)<br>量: <strong>手</strong>(100股) / 股<br>额: 元 / 亿</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-bj">北</span><br><strong>北交所</strong></td>
+              <td><span class="code-chip">BJ:stock:830799</span><br>首位 <span class="code-chip">4/8/92</span>，归一 <span class="code-chip">bj830799</span> / <span class="code-chip">830799.BJ</span></td>
+              <td>腾讯 <span class="code-chip">qt.gtimg.cn</span><br>(<span class="code-chip">bj</span> 前缀，与沪深同批请求)</td>
+              <td>同 A 股 5 级链：<br>TDX <span class="code-chip">MarketBJ=2</span><br>东财 <span class="code-chip">secid=0.830799</span></td>
+              <td>同 A 股 3 级链：<br><span class="code-chip">tdx-mac → eastmoney → tdx</span></td>
+              <td>默认 <strong>前复权 (qfq)</strong><br>30% 涨跌幅口径</td>
+              <td>同 A 股标准协议<br>(<span class="code-chip">market=MarketBJ</span>)</td>
+              <td><span class="code-chip">Asia/Shanghai</span><br>09:15–11:30<br>13:00–15:00</td>
+              <td>价 2 位 (¥)<br>量: <strong>手</strong>(100股)<br>额: 元</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-hk">港</span><br><strong>港股</strong></td>
+              <td><span class="code-chip">HK:stock:00700</span><br>5 位保留前导零，<span class="code-chip">hk00700</span>。<br><strong>守卫: 禁止落入 A 股 MAC 主站</strong></td>
+              <td>腾讯 <span class="code-chip">qt.gtimg.cn</span><br>(<span class="code-chip">r_hk00700</span> 随沪深北合批；无 A 股五档)</td>
+              <td>1. <span class="code-chip">tdx-mac-ex</span> (<span class="code-chip">ExKLine2</span> 主板31 / 创业板08→48)<br>2. <span class="code-chip">eastmoney</span> (<span class="code-chip">128.00700</span>)<br>3. <span class="code-chip">yahoo</span> (<strong>仅日线+空/none</strong>)</td>
+              <td>1. <span class="code-chip">tdx-mac-ex</span><br>2. <span class="code-chip">eastmoney</span><br>3. <span class="code-chip">yahoo</span> (仅日线+none)<br><span style="color:var(--text-muted)">不走 sina/tencent/tdx</span></td>
+              <td>默认 <strong>不复权 (none)</strong><br>保留切换按钮；ExKLine2 无复权参数，求 qfq/hfq 时标差异或直走东财</td>
+              <td>当日分时: <span class="code-chip">MACTickCharts</span><br>历史分时: <span class="code-chip">ExTickChart</span><br>分笔: <span class="code-chip">MACTransactions</span>(分页1000) / <span class="code-chip">ExHistoryTransaction</span></td>
+              <td><span class="code-chip">Asia/Hong_Kong</span><br>09:00–12:00<br>13:00–16:10<br>(午休 60m)</td>
+              <td>价 2–3 位 (HK$)<br>量: <strong>股</strong> (非手!)<br>额: HK$</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-us">美</span><br><strong>美股</strong></td>
+              <td><span class="code-chip">US:stock:AAPL</span><br>归一 <span class="code-chip">AAPL.US</span> / <span class="code-chip">usAAPL</span> / <span class="code-chip">gb_aapl</span></td>
+              <td>新浪 <span class="code-chip">hq.sinajs.cn</span><br>(<span class="code-chip">gb_aapl</span> + GB18030，含盘前/盘后 [21]/[22])</td>
+              <td>1. <span class="code-chip">tdx-mac-ex</span> (<span class="code-chip">ExKLine2</span> cat=74)<br>2. <span class="code-chip">eastmoney</span> (<span class="code-chip">105/106/107.</span>)<br>3. <span class="code-chip">yahoo</span> (<strong>仅日线+空/none</strong>)</td>
+              <td>1. <span class="code-chip">tdx-mac-ex</span><br>2. <span class="code-chip">eastmoney</span><br>3. <span class="code-chip">yahoo</span> (仅日线+none)</td>
+              <td>默认 <strong>不复权 (none)</strong><br>ExKLine2 不支持复权；Yahoo 仅允许不复权日线</td>
+              <td>同港股 MAC / MAC Ex 分时分笔协议<br>简版迷你图: 腾讯 <span class="code-chip">UsMinute/query</span></td>
+              <td><span class="code-chip">America/New_York</span><br>自动 EST/EDT 夏令时<br>盘前 04:00–09:30<br>盘中 09:30–16:00<br>盘后 16:00–20:00</td>
+              <td>价 2 位 ($)<br>量: <strong>股</strong><br>额: USD</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-idx">指数</span><br><strong>沪深/北证指数</strong></td>
+              <td><span class="code-chip">SH:index:000001</span><br>与 <span class="code-chip">SZ:stock:000001</span> 严格以 <span class="code-chip">(market, kind, symbol)</span> 区分</td>
+              <td>腾讯 <span class="code-chip">qt.gtimg.cn</span><br>(<span class="code-chip">sh000001 / sz399006 / bj899050</span>)</td>
+              <td>走 A 股主链 (<span class="code-chip">tdx-mac</span> 主客户端，有沪深镜像代码如 <span class="code-chip">000300.SH</span>)</td>
+              <td><span class="code-chip">tdx-mac → eastmoney → tdx</span></td>
+              <td>指数无复权意义，默认 <strong>不复权</strong></td>
+              <td>当日/历史分时: <span class="code-chip">tdx</span> 标准协议；无逐笔买卖盘口</td>
+              <td><span class="code-chip">Asia/Shanghai</span><br>09:30–11:30<br>13:00–15:00</td>
+              <td>点位 2 位 (无币种)<br>量: 手<br>额: 亿元</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-idx">中证</span><br><strong>中证指数 (.CSI)</strong></td>
+              <td><span class="code-chip">CSI:index:930599</span><br>无沪深镜像代码 (<span class="code-chip">930XXX</span>)</td>
+              <td>东财快照 / K 线最新条兜底</td>
+              <td>1. <span class="code-chip">tdx-mac-ex</span> (<span class="code-chip">ExKLine2</span> cat=62)<br>2. <span class="code-chip">eastmoney</span> (<span class="code-chip">90.930599</span>)<br><strong>无 Yahoo 兜底</strong></td>
+              <td>1. <span class="code-chip">tdx-mac-ex</span><br>2. <span class="code-chip">eastmoney</span></td>
+              <td>默认 <strong>不复权 (none)</strong><br>保留切换(东财支持)</td>
+              <td>分时: <span class="code-chip">ExTickChart</span> / 东财 <span class="code-chip">trends2</span></td>
+              <td><span class="code-chip">Asia/Shanghai</span><br>09:30–11:30<br>13:00–15:00</td>
+              <td>点位 2 位<br>量: 手 / 额: 元</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-idx">海外</span><br><strong>海外指数 (100.*)</strong></td>
+              <td><span class="code-chip">GLOBAL:index:100.NDX</span><br>后缀纯字母 (<span class="code-chip">DJIA/SPX/NDX/HSI</span>)<br><strong>守卫: 跳过 MAC 主站</strong></td>
+              <td>腾讯全球指数 <span class="code-chip">indexRankDetail2</span> / 东财 <span class="code-chip">trends2</span></td>
+              <td><strong>直走东财</strong> (<span class="code-chip">secid=100.NDX</span>)<br>跳过 MAC/新浪/腾讯/TDX/Yahoo</td>
+              <td><strong>仅东财</strong> (<span class="code-chip">end</span> 日期游标)</td>
+              <td>恒定 <strong>不复权 (none)</strong><br>隐藏复权切换按钮</td>
+              <td>分时: 东财 <span class="code-chip">trends2</span><br><strong>push2his → push2delay</strong> 粘性主备域；无分笔</td>
+              <td>按指数交易所当地时间 (HSI=HKT, NDX/SPX=ET)</td>
+              <td>点位 2 位<br>量额视指数提供</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-etf">ETF</span><br><strong>场内 ETF / LOF</strong></td>
+              <td><span class="code-chip">SH/SZ:etf:510300</span><br>沪前缀 <span class="code-chip">50/51/52/53/56/58</span><br>深前缀 <span class="code-chip">15/16</span></td>
+              <td>股票入口: 腾讯 <span class="code-chip">sh510300</span><br>基金页: 新浪场内行情 + 东财净值双口径</td>
+              <td><strong>自选股票入口</strong>: 走 A 股主 K 线链<br><strong>基金页入口</strong>: <span class="code-chip">sina → eastmoney → tencent → 东财真实净值直读</span></td>
+              <td>股票入口: <span class="code-chip">tdx-mac → eastmoney → tdx</span><br>基金页: 按条数拉取</td>
+              <td>默认 <strong>不复权 (none)</strong><br>且<strong>隐藏复权切换</strong></td>
+              <td>同 A 股标准分时与全量分笔 (有五档盘口)</td>
+              <td><span class="code-chip">Asia/Shanghai</span><br>09:15–11:30<br>13:00–15:00</td>
+              <td>价 <strong>3 位小数</strong> (¥)<br>量: 手(100份)<br>额: 元</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-fund">基金</span><br><strong>场外开放式基金</strong></td>
+              <td><span class="code-chip">CN:fund:110011</span><br>6 位纯数字非场内前缀，搜索走 <span class="code-chip">FundSearchAPI.ashx</span></td>
+              <td>公布净值: <span class="code-chip">/f10/lsjz</span><br>盘中估值 3 级链:<br><span class="code-chip">fundgz → sina fu_ → fundmobapi</span></td>
+              <td>1. 东财 <span class="code-chip">/f10/lsjz</span><br>2. <span class="code-chip">pingzhongdata/{code}.js</span><br>支持日 / 周(合成) / 月(合成)</td>
+              <td>按 <span class="code-chip">startDate/endDate</span> 或 <span class="code-chip">pageIndex</span> 分页</td>
+              <td>仅净值序列（单位净值 / 累计净值），无股票复权概念</td>
+              <td>无分时成交与分笔（仅盘中估值点）</td>
+              <td>交易日 15:00 截单<br>净值 T 日晚间公布</td>
+              <td>净值 <strong>4 位小数</strong><br>无成交量/成交额</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Interactive Routing Simulator -->
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">2. 交互式路由与降级推演器</span>
+        <span class="card-sub">选择市场、入口、周期、复权并注入上游故障，实时验证每一跳路由与 UI 口径规则</span>
+      </div>
+      <div class="card-body">
+        <div class="sim-grid">
+          <div class="sim-form">
+            <div class="form-group">
+              <label for="simMarket">标的品类</label>
+              <select id="simMarket">
+                <option value="CN">沪深 A 股 (002241.SZ)</option>
+                <option value="BJ">北交所 (830799.BJ)</option>
+                <option value="HK" selected>港股主板 (00700.HK · cat=31)</option>
+                <option value="US">美股 (AAPL.US · cat=74)</option>
+                <option value="CSI">中证指数 (930599.CSI · cat=62)</option>
+                <option value="GLOBAL">海外指数 (100.NDX)</option>
+                <option value="ETF_STOCK">场内 ETF · 股票主图入口 (510300.SH)</option>
+                <option value="ETF_FUND">场内 ETF · 基金页入口 (510300)</option>
+                <option value="FUND">场外开放式基金 (110011)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="simOp">业务入口</label>
+              <select id="simOp">
+                <option value="kline_init" selected>主 K 线首屏</option>
+                <option value="kline_page">主 K 线向左翻页 (before)</option>
+                <option value="timeshare_today">当日分时图</option>
+                <option value="timeshare_hist">历史分时图 (tradeDate)</option>
+                <option value="ticks_today">当日全量分笔</option>
+                <option value="ticks_hist">历史全量分笔</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="simPeriod">周期 (klt)</label>
+              <select id="simPeriod">
+                <option value="101" selected>101 · 日K</option>
+                <option value="102">102 · 周K</option>
+                <option value="103">103 · 月K</option>
+                <option value="60">60 · 60分钟</option>
+                <option value="15">15 · 15分钟</option>
+                <option value="10">10 · 10分钟 (1分×10聚合)</option>
+                <option value="120">120 · 120分钟 (60分×2聚合)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="simAdjust">请求复权</label>
+              <select id="simAdjust">
+                <option value="none" selected>none · 不复权</option>
+                <option value="qfq">qfq · 前复权</option>
+                <option value="hfq">hfq · 后复权</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>故障注入（模拟真实网络波动）</label>
+              <div class="fault-checks">
+                <label class="fault-check"><input type="checkbox" id="fltMac" checked /> 通达信 MAC / MAC Ex 超时 (5s)</label>
+                <label class="fault-check"><input type="checkbox" id="fltEm" checked /> 东方财富 WAF 断连 / HTTP 403 / EOF</label>
+                <label class="fault-check"><input type="checkbox" id="fltSina" /> 新浪财经空响应 / 限流</label>
+                <label class="fault-check"><input type="checkbox" id="fltTx" /> 腾讯财经失败</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="sim-output" id="simOutput"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3 Critical Legacy Traps & Fixes -->
+    <div class="three-col">
+      <div class="callout danger">
+        <h4>防坑 1 · 场内基金兜底重入修复（Spec §3 硬性要求）</h4>
+        <p>
+          <strong>旧版缺陷</strong>：<span class="code-chip">GetFundKLineWithFallback</span> 在新浪/东财/腾讯全失败后调用 <span class="code-chip">getOffExchangeFundKLine → GetFundHistoryNetValue</span>，而后者判断 <span class="code-chip">IsOnExchangeFund</span> 后又调回 <span class="code-chip">GetFundKLine</span>，形成死循环。<br><br>
+          <strong>Phase 3 修复</strong>：拆分为 <span class="code-chip">fetch_official_nav_direct()</span>（仅直读 <span class="code-chip">/f10/lsjz → pingzhongdata</span>，严禁按前缀回跳场内 K 线），兜底返回时显式标记 <span class="code-chip">synthetic: true</span> 与 <span class="code-chip">source: "eastmoney-nav(净值合成)"</span>。
+        </p>
+      </div>
+      <div class="callout warn">
+        <h4>防坑 2 · 港股 / 海外指数严禁落入 MAC 主站</h4>
+        <p>
+          <strong>实测陷阱</strong>：通达信 <span class="code-chip">MACSymbolBars</span> 会忽略港股 <span class="code-chip">market=3</span>，把 5 位 <span class="code-chip">02202.HK</span>（万科企业）错当 6 位 <span class="code-chip">002202.SZ</span>（金风科技）返回<strong>非空错误数据</strong>；把 <span class="code-chip">100.DJIA</span> 落入默认 <span class="code-chip">MarketSH</span> 同样返回错数据。<br><br>
+          <strong>Phase 3 守卫</strong>：路由层强类型枚举 <span class="code-chip">Market::{SH, SZ, BJ, HK, US, CSI, Global}</span>，在编译期隔离 <span class="code-chip">MACSymbolBars</span>（仅 SH/SZ/BJ）与 <span class="code-chip">ExKLine2</span>（仅 HK/US/CSI），<span class="code-chip">Global</span> 仅直连东财。
+        </p>
+      </div>
+      <div class="callout ok">
+        <h4>防坑 3 · Yahoo 兜底与复权口径边界</h4>
+        <p>
+          <strong>硬性前提</strong>：Yahoo <span class="code-chip">/v8/finance/chart</span> 仅返回不复权日线。<span class="code-chip">supports_yahoo_fallback()</span> 必须同时满足：<br>
+          1. 仅 <span class="code-chip">HK</span>（4位去前导零补齐如 <span class="code-chip">0700.HK</span>）或 <span class="code-chip">US</span>（如 <span class="code-chip">AAPL</span>）；<span class="code-chip">.CSI</span> 与 <span class="code-chip">100.*</span> 禁用；<br>
+          2. 仅日线 <span class="code-chip">klt == "101"</span>；<br>
+          3. 仅请求 <span class="code-chip">adjust ∈ {"", "none"}</span>，绝不在用户要求 <span class="code-chip">qfq/hfq</span> 时静默顶替！
+        </p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== TAB 3: STATE MACHINE, CACHE & TIMEZONE ==================== -->
+<section id="tab-state" class="tab-panel">
+  <div class="doc-container">
+    <div class="section-intro">
+      <div>
+        <h2>状态机演进、5 分钟分笔缓存与跨时区监控</h2>
+        <p>
+          在 Phase 2「单一归属 <span class="code-chip">selectionSeq</span> + 请求态/已加载态分离」的基础上，扩展多周期游标、分时分笔双态模型、SQLite v3 缓存表，以及覆盖沪深北/港/美夏令时的后台报价与预警时钟。
+        </p>
+      </div>
+      <div class="kpi-strip">
+        <div class="kpi-box"><div class="k">分页兼容校验</div><div class="v num">5 维全一致</div></div>
+        <div class="kpi-box"><div class="k">分笔缓存 TTL</div><div class="v num">300s (可强刷)</div></div>
+        <div class="kpi-box"><div class="k">SQLite 迁移</div><div class="v num">v2 → v3</div></div>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <!-- State Model Diff -->
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">1. 前端状态分层（Phase 2 → Phase 3 增量演进）</span>
+          <span class="tag tag-ok">保留单一 selectionSeq 归属</span>
+        </div>
+        <div class="card-body">
+<pre class="code-block"><span class="cm">// 1) 标的选择 + 视图模式（统一归属 selectionSeq，切股/切周期/切分时均递增或独立 reqSeq）</span>
+<span class="kw">type</span> <span class="ty">ActiveSelection</span> = {
+  selectionSeq: <span class="ty">number</span>;
+  instrument: <span class="ty">Instrument</span>;        <span class="cm">// { market: SH|SZ|BJ|HK|US|CSI|GLOBAL, kind: stock|index|etf|fund, symbol }</span>
+  chartView: <span class="st">"kline"</span> | <span class="st">"timeshare"</span>;
+};
+
+<span class="cm">// 2) 多周期 K 线状态（Phase 2 DailyBar 泛化为 KlineBar，支持日期 + 分钟时间戳）</span>
+<span class="kw">type</span> <span class="ty">KlineViewState</span> = {
+  requestedPeriod: <span class="ty">PeriodCode</span>;   <span class="cm">// "1"|"5"|"15"|"30"|"60"|"101"|"102"|"103"|"104"|"106"</span>
+  requestedAdjust: <span class="ty">Adjust</span>;       <span class="cm">// 分钟线/ETF/海外指数自动锁定 "none"</span>
+  bars: <span class="ty">KlineBar</span>[];              <span class="cm">// barKey: "YYYY-MM-DD" 或 "YYYY-MM-DD HH:mm"</span>
+  loaded: <span class="ty">LoadedSeriesMeta</span> | <span class="kw">null</span>; <span class="cm">// + timezone, volumeUnit ("lot"|"share"), priceDecimals, synthetic</span>
+  <span class="cm">// 分页硬约束升级：5 维全一致才允许前置合并</span>
+  <span class="cm">// (instrumentKey, period, source, actualAdjust, synthetic)</span>
+  nextBeforeCursor: <span class="ty">string</span> | <span class="kw">null</span>; <span class="cm">// 日/周/月: YYYY-MM-DD；分钟线: YYYYMMDDHHmmss</span>
+};
+
+<span class="cm">// 3) 分时 + 分笔独立状态（与 K 线隔离，切换回 K 线不丢已加载历史）</span>
+<span class="kw">type</span> <span class="ty">TimeshareViewState</span> = {
+  mode: <span class="st">"today"</span> | <span class="st">"history"</span> | <span class="st">"multi3"</span> | <span class="st">"multi5"</span>;
+  tradeDate: <span class="ty">string</span>;             <span class="cm">// 默认最近交易日，非交易日自动跳过</span>
+  points: <span class="ty">MinutePoint</span>[];         <span class="cm">// { time, price, avgPrice, volume, amount }</span>
+  summary: <span class="ty">TimeshareSummary</span> | <span class="kw">null</span>;
+  ticks: <span class="ty">TickRecord</span>[];           <span class="cm">// 底层严格由早到晚升序；UI 表格渲染时倒序</span>
+  bucketStats: <span class="ty">TickBucketStats</span> | <span class="kw">null</span>; <span class="cm">// 全量分笔计算大/中/小单 + 净流入序列</span>
+  cacheMeta: { hit: <span class="ty">boolean</span>; fetchedAt: <span class="ty">number</span>; ttlSec: <span class="ty">300</span> } | <span class="kw">null</span>;
+};
+
+<span class="cm">// 4) 基金独立状态（严禁混用公布净值、盘中估值与场内成交价）</span>
+<span class="kw">type</span> <span class="ty">FundQuoteSnapshot</span> = {
+  code: <span class="ty">string</span>; isOnExchange: <span class="ty">boolean</span>;
+  officialNav:  { nav: <span class="ty">number</span>; accNav: <span class="ty">number</span>; growthPct: <span class="ty">number</span>; asOfDate: <span class="ty">string</span>; source: <span class="ty">string</span> } | <span class="kw">null</span>;
+  estimatedNav: { nav: <span class="ty">number</span>; growthPct: <span class="ty">number</span>; asOfTime: <span class="ty">string</span>; source: <span class="ty">string</span> } | <span class="kw">null</span>;
+  exchangeQuote:{ price: <span class="ty">number</span>; changePct: <span class="ty">number</span>; asOfTime: <span class="ty">string</span>; source: <span class="ty">string</span> } | <span class="kw">null</span>;
+};</pre>
+        </div>
+      </div>
+
+      <!-- SQLite Migration 003 -->
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">2. SQLite 迁移设计（<span class="mono">003_phase3_market_expansion.sql</span>）</span>
+          <span class="tag tag-ok">watchlist / price_alerts 零破坏升级</span>
+        </div>
+        <div class="card-body">
+          <p style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;line-height:1.55;">
+            Phase 0/2 已使用复合唯一键 <span class="code-chip">(market, kind, symbol)</span> 持久化自选与预警，Phase 3 插入 <span class="code-chip">BJ/HK/US/CSI/GLOBAL</span> 与 <span class="code-chip">index/etf</span> 无需改造旧表结构；仅新增分笔缓存、基金自选与节假日缓存 3 组表：
+          </p>
+<pre class="code-block"><span class="cm">-- 1) 分笔全量缓存（对齐旧版 5 分钟 TTL，强刷直取覆盖写入）</span>
+<span class="kw">CREATE TABLE</span> tick_cache_meta (
+  instrument_key TEXT <span class="kw">NOT NULL</span>,    <span class="cm">-- e.g. "SZ:stock:002241" / "HK:stock:00700"</span>
+  trade_date     TEXT <span class="kw">NOT NULL</span>,    <span class="cm">-- "YYYY-MM-DD"</span>
+  source         TEXT <span class="kw">NOT NULL</span>,    <span class="cm">-- "tdx-std" | "tdx-mac" | "tdx-mac-ex"</span>
+  row_count      INTEGER <span class="kw">NOT NULL</span>,
+  fetched_at     INTEGER <span class="kw">NOT NULL</span>, <span class="cm">-- Unix 秒，now - fetched_at &lt; 300 视为命中</span>
+  <span class="kw">PRIMARY KEY</span> (instrument_key, trade_date)
+);
+
+<span class="kw">CREATE TABLE</span> tick_cache_rows (
+  instrument_key TEXT <span class="kw">NOT NULL</span>,
+  trade_date     TEXT <span class="kw">NOT NULL</span>,
+  seq            INTEGER <span class="kw">NOT NULL</span>, <span class="cm">-- 严格按「从早到晚」递增序号</span>
+  trade_time     TEXT <span class="kw">NOT NULL</span>,    <span class="cm">-- "HH:MM" / "HH:MM:SS"</span>
+  price          REAL <span class="kw">NOT NULL</span>,
+  vol            INTEGER <span class="kw">NOT NULL</span>, <span class="cm">-- A股=手 / 港美=股（原样留存）</span>
+  trade_num      INTEGER <span class="kw">NOT NULL DEFAULT</span> 0,
+  side           INTEGER <span class="kw">NOT NULL</span>, <span class="cm">-- 0=买 1=卖 2=中性</span>
+  <span class="kw">PRIMARY KEY</span> (instrument_key, trade_date, seq)
+);
+
+<span class="cm">-- 2) 基金自选（独立于股票自选，支持软删除）</span>
+<span class="kw">CREATE TABLE</span> followed_funds (
+  id         INTEGER <span class="kw">PRIMARY KEY AUTOINCREMENT</span>,
+  code       TEXT <span class="kw">NOT NULL</span>,
+  name       TEXT <span class="kw">NOT NULL</span>,
+  fund_type  TEXT <span class="kw">NOT NULL DEFAULT</span> <span class="st">''</span>,
+  is_on_exchange INTEGER <span class="kw">NOT NULL DEFAULT</span> 0,
+  sort_order INTEGER <span class="kw">NOT NULL DEFAULT</span> 0,
+  added_at   TEXT <span class="kw">NOT NULL DEFAULT CURRENT_TIMESTAMP</span>,
+  removed_at TEXT
+);
+<span class="kw">CREATE UNIQUE INDEX</span> followed_funds_active <span class="kw">ON</span> followed_funds(code) <span class="kw">WHERE</span> removed_at <span class="kw">IS NULL</span>;
+
+<span class="cm">-- 3) 跨市场交易日/节假日缓存（避免重复探测 timor.tech / 100.HSI / 美股日历）</span>
+<span class="kw">CREATE TABLE</span> market_calendar_cache (
+  market      TEXT <span class="kw">NOT NULL</span>,       <span class="cm">-- "CN" | "HK" | "US"</span>
+  trade_date  TEXT <span class="kw">NOT NULL</span>,
+  is_trading  INTEGER <span class="kw">NOT NULL</span>,
+  expires_at  INTEGER <span class="kw">NOT NULL</span>,
+  <span class="kw">PRIMARY KEY</span> (market, trade_date)
+);
+
+<span class="kw">PRAGMA</span> user_version = 3;</pre>
+        </div>
+      </div>
+    </div>
+
+    <!-- Multi-Market Session & Background Monitor Matrix -->
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">3. 后台批量报价分流与多市场交易时段 / 预警时钟规则</span>
+        <span class="card-sub">monitor.rs 从单一腾讯批取演进为「按市场并发分流 + 各自时区判定」</span>
+      </div>
+      <div class="card-body">
+        <div class="three-col">
+          <div class="callout">
+            <h4>① 批量报价并发分流（每 5 秒）</h4>
+            <p>
+              收集 <span class="code-chip">自选 ∪ 启用预警标的</span> 后按市场拆组并发执行，互不阻塞：<br>
+              • <strong>组 A（腾讯批取）</strong>：<span class="code-chip">sh*</span> / <span class="code-chip">sz*</span> / <span class="code-chip">bj*</span> / <span class="code-chip">r_hk*</span> → 一次 HTTP 请求 <span class="code-chip">qt.gtimg.cn</span>（GB18030 解码，港股走 <span class="code-chip">ParseTxHK</span> 字段偏移）；<br>
+              • <strong>组 B（新浪批取）</strong>：<span class="code-chip">gb_*</span>（美股）→ 一次 HTTP 请求 <span class="code-chip">hq.sinajs.cn</span>（GB18030，解析常规价 <span class="code-chip">[1]</span> + 盘前盘后 <span class="code-chip">[21]/[22]</span> + 昨收 <span class="code-chip">[26]</span>）；<br>
+              • <strong>组 C（海外指数）</strong>：按需走腾讯 <span class="code-chip">indexRankDetail2</span> 或东财 <span class="code-chip">trends2</span>，单组失败只记 <span class="code-chip">partialError</span>，保留其余市场有效报价。
+            </p>
+          </div>
+          <div class="callout">
+            <h4>② 交易时段、午休与美股夏令时（DST）</h4>
+            <p>
+              引入 <span class="code-chip">chrono-tz</span>，每条预警按标的所属市场独立判定：<br>
+              • <strong>CN（沪/深/北）</strong>：<span class="code-chip">Asia/Shanghai</span> 09:15–11:30、13:00–15:00，午休 11:30–13:00 拦截；<br>
+              • <strong>HK（港股）</strong>：<span class="code-chip">Asia/Hong_Kong</span> 09:00–12:00、13:00–16:10（含竞价），午休 12:00–13:00 拦截；<br>
+              • <strong>US（美股）</strong>：<span class="code-chip">America/New_York</span> 自动处理 EST/EDT 切换；常规盘 09:30–16:00，盘前 04:00–09:30 与盘后 16:00–20:00 显式标注并在报价条展示扩展价。<br>
+              <em>预警冷却跨日重置按「标的交易所交易日」而非本机日期判定。</em>
+            </p>
+          </div>
+          <div class="callout">
+            <h4>③ 切周期 / 分时分笔边缘态规则</h4>
+            <p>
+              • <strong>分钟线翻页游标</strong>：日/周/月用 <span class="code-chip">previousCalendarDate</span>，分钟线用首根时间戳减 1 分钟（<span class="code-chip">YYYYMMDDHHmmss</span>），避免跨日同日漏截；<br>
+              • <strong>MAC 分钟线深取上限</strong>：8,000 根上限，到达最早或不足时返回 <span class="code-chip">hasMore=false</span> 置灰按钮，不误触发降级混源；<br>
+              • <strong>分笔全量统计与渲染分离</strong>：适配层先将 TDX「最新→最旧」反转为严格「从早到晚」，在 Rust 或纯函数层基于全量（上限 50,000 笔）计算大/中/小单分档与净流入曲线，仅 UI 明细表倒序分页展示；<br>
+              • <strong>5 分钟缓存策略</strong>：普通打开优先命中 <span class="code-chip">tick_cache_meta</span>，点击「强刷直取」传 <span class="code-chip">skipCache=true</span> 直取上游并原子覆盖缓存。
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== TAB 4: RUST ARCHITECTURE & IPC ==================== -->
+<section id="tab-arch" class="tab-panel">
+  <div class="doc-container">
+    <div class="section-intro">
+      <div>
+        <h2>Rust 后端模块架构与 Tauri IPC 契约</h2>
+        <p>
+          延续 Phase 2「请求发起、协议解析、路由决策与 Tauri 命令严格分层」原则：所有协议解析函数保持纯输入/输出，支持 100% 离线样本回放（<span class="code-chip">cargo test</span>）。左侧绿边为 Phase 3 <strong>新增模块</strong>，蓝边为 <strong>既有模块扩展</strong>。
+        </p>
+      </div>
+      <div class="kpi-strip">
+        <div class="kpi-box"><div class="k">新增 Rust 模块</div><div class="v num">6 个</div></div>
+        <div class="kpi-box"><div class="k">扩展既有模块</div><div class="v num">7 个</div></div>
+        <div class="kpi-box"><div class="k">新增 Tauri 命令</div><div class="v num">9 个</div></div>
+      </div>
+    </div>
+
+    <!-- Layered Architecture -->
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">1. 分层模块蓝图（<span class="mono">src-tauri/src/</span>）</span>
+        <div style="display:flex;gap:10px;font-size:11.5px;">
+          <span class="tag tag-ok">绿边：Phase 3 新增</span>
+          <span class="tag tag-sz">蓝边：Phase 2 扩展</span>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="arch-layers">
+          <div class="arch-layer">
+            <div class="arch-layer-head"><span>Layer 1 · React + TypeScript UI (src/)</span><span>Lightweight Charts v5 · 零直接网络请求</span></div>
+            <div class="arch-boxes">
+              <div class="arch-box ext"><div class="arch-box-title">App.tsx / QuotesStore</div><div class="arch-box-desc">模式切换(行情/基金)、市场过滤、联合搜索防撞、美股盘前盘后条、快捷指数覆盖态</div></div>
+              <div class="arch-box ext"><div class="arch-box-title">KlineChart.tsx / kline.ts</div><div class="arch-box-desc">从 DailyKline 泛化为 10 周期多精度 K 线，动态复权可见性、时间戳游标与 5 维混源拦截</div></div>
+              <div class="arch-box new"><div class="arch-box-title">TimesharePanel.tsx</div><div class="arch-box-desc">分时均价图(单日/3日/5日/历史)、午休压缩轴、净流入副图、分档统计与倒序分笔表</div></div>
+              <div class="arch-box new"><div class="arch-box-title">FundWorkbench.tsx</div><div class="arch-box-desc">基金自选、排行榜、公布净值/盘中估值/场内价三栏隔离、日/周/月净值曲线与合成标识</div></div>
+            </div>
+          </div>
+
+          <div class="arch-layer">
+            <div class="arch-layer-head"><span>Layer 2 · Tauri IPC Commands & Domain Routers</span><span>commands.rs + 4 个核心路由器</span></div>
+            <div class="arch-boxes">
+              <div class="arch-box ext"><div class="arch-box-title">instrument.rs</div><div class="arch-box-desc">统一索引：SH/SZ/BJ + HK(4k+) + US(10k+) + 沪深/中证/海外指数 + ETF 前缀判定 + 同号冲突测试</div></div>
+              <div class="arch-box ext"><div class="arch-box-title">kline_router.rs</div><div class="arch-box-desc">按 Market 分派降级链（CN/BJ 5级、HK/US 3级含 Yahoo 守卫、CSI 2级、Global 直连东财）、客户端聚合 10m/120m/半年</div></div>
+              <div class="arch-box new"><div class="arch-box-title">timeshare.rs & ticks.rs</div><div class="arch-box-desc">当日/历史分时路由、全量分笔升序归一、大中小单分档与净流入计算、SQLite 5 分钟缓存与强刷直取</div></div>
+              <div class="arch-box new"><div class="arch-box-title">fund.rs & fund_kline.rs</div><div class="arch-box-desc">基金搜索/排行、3 级估值链、场内 K 线 + 非重入净值直读兜底、周/月净值合成</div></div>
+              <div class="arch-box ext"><div class="arch-box-title">monitor.rs & alerts.rs</div><div class="arch-box-desc">腾讯(沪深北港) + 新浪(美)并发批取、CN/HK/US 独立时区/午休/DST 与节假日缓存</div></div>
+            </div>
+          </div>
+
+          <div class="arch-layer">
+            <div class="arch-layer-head"><span>Layer 3 · Protocol & Upstream Adapters（纯解析可离线回放）</span><span>TCP 二进制 + HTTP/GB18030/JSON</span></div>
+            <div class="arch-boxes">
+              <div class="arch-box ext"><div class="arch-box-title">tdx_mac.rs</div><div class="arch-box-desc">MAC 主站 0x122e 多周期(0..11) + MACTickCharts + MACTransactions 分页(1000/页)</div></div>
+              <div class="arch-box new"><div class="arch-box-title">tdx_mac_ex.rs</div><div class="arch-box-desc">MAC Ex 扩展协议：ExKLine2(31/48/74/62)、ExTickChart 历史分时、ExHistoryTransaction</div></div>
+              <div class="arch-box ext"><div class="arch-box-title">tdx_std.rs</div><div class="arch-box-desc">标准协议多周期、GetMinuteTimeData、StockHistoryTickChart、StockFullTransaction、HistoryFullWithTrans</div></div>
+              <div class="arch-box ext"><div class="arch-box-title">eastmoney.rs</div><div class="arch-box-desc">多市场 secid (0/1/128/105-107/90/100)、多周期 klt、trends2 (push2his↔push2delay 粘性切域)</div></div>
+              <div class="arch-box new"><div class="arch-box-title">sina_quote.rs</div><div class="arch-box-desc">新浪美股 gb_* 批量实时报价（含盘前/盘后 [21]/[22]）、基金估值 fu_*</div></div>
+              <div class="arch-box new"><div class="arch-box-title">yahoo.rs</div><div class="arch-box-desc">Yahoo /v8/finance/chart 港美不复权日线兜底（含 0700.HK 规范化与时区对齐）</div></div>
+              <div class="arch-box ext"><div class="arch-box-title">tencent.rs</div><div class="arch-box-desc">扩展 bj* 与 r_hk* 实时批取解析、简版分时 minute/query & UsMinute/query、全球指数排行</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tauri IPC Contract Table -->
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">2. Tauri IPC 命令与事件契约（Phase 3 增量）</span>
+        <span class="card-sub">保持既有命令向后兼容，新增命令统一返回结构化元数据（来源 / 实际复权 / 单位 / 缓存命中）</span>
+      </div>
+      <div class="data-table-wrap">
+        <table class="spec-table" style="min-width:900px;">
+          <thead>
+            <tr>
+              <th>命令 / 事件名</th>
+              <th>状态</th>
+              <th>入参签名</th>
+              <th>返回结构要点</th>
+              <th>关键行为约束</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="code-chip">search_instruments</span></td>
+              <td><span class="tag tag-sz">扩展</span></td>
+              <td><span class="mono">query, markets?, kinds?, limit</span></td>
+              <td><span class="mono">Vec&lt;Instrument&gt;</span>（含 market/kind/currency/decimals）</td>
+              <td>全市场本地检索 + 场内 ETF 在线补充；支持 <span class="code-chip">000001</span> 同时返回深股与上证指数</td>
+            </tr>
+            <tr>
+              <td><span class="code-chip">quote_batch</span></td>
+              <td><span class="tag tag-sz">扩展</span></td>
+              <td><span class="mono">keys: Vec&lt;InstrumentKey&gt;</span></td>
+              <td><span class="mono">Vec&lt;Quote&gt;</span>（新增 <span class="code-chip">currency, volumeUnit, timezone, extendedQuote?</span>）</td>
+              <td>内部并发路由腾讯(SH/SZ/BJ/HK) + 新浪(US) + 全球指数，局部失败不拖垮整批</td>
+            </tr>
+            <tr>
+              <td><span class="code-chip">kline_page</span></td>
+              <td><span class="tag tag-ok">新增</span></td>
+              <td><span class="mono">key, period, adjust, limit, before?, source?</span></td>
+              <td><span class="mono">KLinePage</span>（含 <span class="code-chip">barTimeFormat, volumeUnit, priceDecimals, synthetic, nextBeforeCursor</span>）</td>
+              <td>替代旧 <span class="code-chip">daily_kline</span>（保留兼容别名），按市场执行精确降级链与 10m/120m 聚合</td>
+            </tr>
+            <tr>
+              <td><span class="code-chip">timeshare_series</span></td>
+              <td><span class="tag tag-ok">新增</span></td>
+              <td><span class="mono">key, tradeDate?, days? (1|3|5)</span></td>
+              <td><span class="mono">TimeshareBundle</span>（points, preClose, summary, sessionSlots, source, timezone）</td>
+              <td>A股标准协议、港美 MAC/ExTickChart、海外指数 <span class="code-chip">trends2</span> 粘性切域；多日模式跳过非交易日</td>
+            </tr>
+            <tr>
+              <td><span class="code-chip">tick_transactions</span></td>
+              <td><span class="tag tag-ok">新增</span></td>
+              <td><span class="mono">key, tradeDate?, skipCache: bool</span></td>
+              <td><span class="mono">TickBundle</span>（升序 ticks, bucketStats, netInflowSeries, cacheMeta, volumeUnit）</td>
+              <td>默认 5 分钟 SQLite 缓存，强刷跳过缓存；A股每页 500/600、港美每页 1000，上限 50,000 笔</td>
+            </tr>
+            <tr>
+              <td><span class="code-chip">search_funds</span> / <span class="code-chip">fund_ranking</span></td>
+              <td><span class="tag tag-ok">新增</span></td>
+              <td><span class="mono">query</span> / <span class="mono">marketType(kf|fb), fundType, sort, page</span></td>
+              <td><span class="mono">Vec&lt;FundSearchItem&gt;</span> / <span class="mono">FundRankingResult</span></td>
+              <td>对接东财 <span class="code-chip">FundSearchAPI.ashx</span> 与 <span class="code-chip">rankhandler.aspx</span></td>
+            </tr>
+            <tr>
+              <td><span class="code-chip">fund_quote_snapshot</span></td>
+              <td><span class="tag tag-ok">新增</span></td>
+              <td><span class="mono">code: String</span></td>
+              <td><span class="mono">FundQuoteSnapshot</span>（officialNav / estimatedNav / exchangeQuote 独立字段）</td>
+              <td>估值严格走 <span class="code-chip">fundgz → sina fu_ → fundmobapi</span>，每项独立带 source 与有效时间</td>
+            </tr>
+            <tr>
+              <td><span class="code-chip">fund_kline</span> / <span class="code-chip">fund_history_nav</span></td>
+              <td><span class="tag tag-ok">新增</span></td>
+              <td><span class="mono">code, period(101|102|103), limit</span></td>
+              <td><span class="mono">FundSeriesResult</span>（含 <span class="code-chip">synthetic: bool, source</span>）</td>
+              <td>场内失败时直读 <span class="code-chip">fetch_official_nav_direct</span>，严禁重入；周/月净值合成明确标示</td>
+            </tr>
+            <tr>
+              <td><span class="code-chip">follow_fund</span> / <span class="code-chip">unfollow_fund</span></td>
+              <td><span class="tag tag-ok">新增</span></td>
+              <td><span class="mono">code, name?, isOnExchange?</span></td>
+              <td><span class="mono">Vec&lt;FollowedFund&gt;</span></td>
+              <td>写入 SQLite <span class="code-chip">followed_funds</span>，保留软删除语义</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== TAB 5: DELIVERY PLAN & ACCEPTANCE ==================== -->
+<section id="tab-plan" class="tab-panel">
+  <div class="doc-container">
+    <div class="section-intro">
+      <div>
+        <h2>Phase 3 分批交付顺序与验收基线</h2>
+        <p>
+          按 <span class="code-chip">GO-STOCK-REWRITE-SPEC.md</span> §6「每接入一个旧来源，先对照基准样本，再接入用户入口」，将 Phase 3 拆为 4 个垂直可验收子阶段（3A → 3B → 3C → 3D），每次合并均保持离线回放绿灯与 Windows 安装包可构建。
+        </p>
+      </div>
+      <div class="kpi-strip">
+        <div class="kpi-box"><div class="k">子阶段</div><div class="v num">3A · 3B · 3C · 3D</div></div>
+        <div class="kpi-box"><div class="k">新增离线样本</div><div class="v num">12+ 组</div></div>
+        <div class="kpi-box"><div class="k">验收进度</div><div class="v num" id="checkProgressText">0 / 10</div></div>
+      </div>
+    </div>
+
+    <div class="milestone-grid">
+      <div class="milestone-card">
+        <div class="ms-head">
+          <span class="ms-badge">Phase 3A</span>
+          <span class="tag tag-sz">多市场索引 + 实时报价 + 时区会话</span>
+        </div>
+        <h3 style="font-size:14px;">北交所、港美股、指数与场内 ETF 寻址及报价</h3>
+        <ul class="ms-list">
+          <li>内嵌旧仓库 <span class="code-chip">stock_basic</span>(含 BJ)、<span class="code-chip">stock_base_info_hk</span>、<span class="code-chip">stock_base_info_us</span> 及指数/ETF 映射表；升级 <span class="code-chip">instrument.rs</span> 复合身份与同号冲突测试（<span class="code-chip">000001.SZ</span> vs <span class="code-chip">000001.SH</span>、<span class="code-chip">02202.HK</span> vs <span class="code-chip">002202.SZ</span>）。</li>
+          <li>扩展 <span class="code-chip">tencent.rs</span> 支持 <span class="code-chip">bj*</span> 与 <span class="code-chip">r_hk*</span>；新增 <span class="code-chip">sina_quote.rs</span> 解析美股 <span class="code-chip">gb_*</span> 常规价与盘前/盘后价。</li>
+          <li>接入 <span class="code-chip">chrono-tz</span>，为 <span class="code-chip">monitor.rs</span> 与 <span class="code-chip">alerts.rs</span> 补齐 CN/HK/US 交易时段、午休、美股夏令时及节假日缓存表。</li>
+          <li>前端自选栏增加市场过滤与品类角标，报价头部支持 HKD/USD/点位精度、美股盘前盘后条与非 A 股五档能力降级。</li>
+        </ul>
+      </div>
+
+      <div class="milestone-card">
+        <div class="ms-head">
+          <span class="ms-badge">Phase 3B</span>
+          <span class="tag tag-ok">多周期 K 线 + MAC Ex + Yahoo 兜底</span>
+        </div>
+        <h3 style="font-size:14px;">10 周期切换、跨市场 K 线路由与分钟线分页</h3>
+        <ul class="ms-list">
+          <li>扩展 <span class="code-chip">tdx_mac.rs</span> / <span class="code-chip">tdx_std.rs</span> / <span class="code-chip">eastmoney.rs</span> 支持 <span class="code-chip">1/5/15/30/60/101/102/103/104/106</span> 及 10m/120m/半年客户端聚合。</li>
+          <li>新增 <span class="code-chip">tdx_mac_ex.rs</span> 实现 <span class="code-chip">ExKLine2</span>（港主板 31 / 创业板 48 / 美 74 / 中证 62），新增 <span class="code-chip">yahoo.rs</span> 严格守卫港美不复权日线。</li>
+          <li>升级 <span class="code-chip">kline_router.rs</span>：海外指数 <span class="code-chip">100.*</span> 跳过 MAC 直连东财，港美中证跳过 sina/tencent/tdx，分钟线使用时间戳游标分页与 5 维混源拦截。</li>
+          <li>前端图表升级为多周期工具栏、动态精度（ETF 3 位 / 股票 2 位）、按品类自动隐藏/锁定复权按钮及快捷指数条。</li>
+        </ul>
+      </div>
+
+      <div class="milestone-card">
+        <div class="ms-head">
+          <span class="ms-badge">Phase 3C</span>
+          <span class="tag tag-idx">分时走势 + 全量分笔 + 5 分钟缓存</span>
+        </div>
+        <h3 style="font-size:14px;">当日/历史/多日分时图与全量分笔明细统计</h3>
+        <ul class="ms-list">
+          <li>实现分时路由器 <span class="code-chip">timeshare.rs</span>：A 股当日/历史标准协议、港美 <span class="code-chip">MACTickCharts</span>/<span class="code-chip">ExTickChart</span>、海外指数东财 <span class="code-chip">trends2</span>（<span class="code-chip">push2his↔push2delay</span> 粘性切域）。</li>
+          <li>实现全量分笔 <span class="code-chip">ticks.rs</span>：A 股 <span class="code-chip">StockFullTransaction</span> / <span class="code-chip">HistoryFullWithTrans</span>、港美 <span class="code-chip">MACTransactions</span> 循环分页 / <span class="code-chip">ExHistoryTransaction</span>，底层反转升序，落地 SQLite 5 分钟 TTL 缓存与强刷直取。</li>
+          <li>在适配层完成大/中/小单分档与净流入序列离线计算，并与旧版同样本结果逐笔核对。</li>
+          <li>前端落地分时均价图（含午休压缩与多日切换）+ 右侧可收起分笔倒序表与分档条。</li>
+        </ul>
+      </div>
+
+      <div class="milestone-card">
+        <div class="ms-head">
+          <span class="ms-badge">Phase 3D</span>
+          <span class="tag tag-fund">场内/场外基金 + 估值 + 排行 + 净值合成</span>
+        </div>
+        <h3 style="font-size:14px;">基金独立工作台与非重入净值兜底</h3>
+        <ul class="ms-list">
+          <li>落地 <span class="code-chip">fund.rs</span>：东财搜索 <span class="code-chip">FundSearchAPI.ashx</span>、排行 <span class="code-chip">rankhandler.aspx</span>、盘中估值 3 级链（<span class="code-chip">fundgz → sina fu_ → fundmobapi</span>）、历史净值 <span class="code-chip">/f10/lsjz</span> 与 <span class="code-chip">followed_funds</span> 持久化。</li>
+          <li>落地 <span class="code-chip">fund_kline.rs</span>：场内 <span class="code-chip">sina → eastmoney → tencent → fetch_official_nav_direct</span>（根除旧版重入死循环）；场外 <span class="code-chip">/f10/lsjz → pingzhongdata</span> 与周/月净值合成及合成标识。</li>
+          <li>前端新增顶部「基金」模式，清晰隔离「公布净值 / 盘中估值 / 场内现价」三口径，支持基金排行榜一键关注。</li>
+          <li>完成 Phase 3 全市场真实上游只读抽查报告 + Windows x64 NSIS 安装包终验。</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- Interactive Acceptance Checklist -->
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Phase 3 验收清单（对照 <span class="mono">PHASES.md</span> &amp; <span class="mono">Spec §6</span>，可勾选核验）</span>
+        <span class="card-sub">离线回放 + 坏数据注入 + 真实上游抽查三轨并验</span>
+      </div>
+      <div class="card-body">
+        <div class="check-list" id="acceptanceList"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+(function () {
+  // ==================== SAMPLE DATA ====================
+  const INSTRUMENTS = [
+    {
+      key: "SZ:stock:002241", market: "SZ", kind: "stock", symbol: "002241", tsCode: "002241.SZ",
+      name: "歌尔股份", tag: "深", tagClass: "tag-sz", group: "CN",
+      price: 21.61, prevClose: 21.82, open: 21.80, high: 22.10, low: 21.30,
+      change: -0.21, changePct: -0.96, volume: 550136, amount: 1194571392,
+      currency: "¥", decimals: 2, volUnit: "手", volUnitFull: "手 (100股)",
+      tz: "CST (UTC+8)", sessionLabel: "A股 盘中 · CST", sessionState: "open",
+      quoteSource: "腾讯实时 · sz002241", quoteTime: "14:32:05",
+      hasOrderbook: true, defaultAdjust: "qfq", hideAdjust: false,
+      klinePrimary: "tdx-mac", klinePrimaryLabel: "通达信 MAC",
+      tsSource: "通达信标准 GetMinuteTimeData", tsHistSource: "通达信标准 StockHistoryTickChart",
+      tickSource: "StockFullTransaction (600/页)", hasTicks: true,
+      baseSeed: 22.4, lunchBreak: "11:30 / 13:00"
+    },
+    {
+      key: "BJ:stock:830799", market: "BJ", kind: "stock", symbol: "830799", tsCode: "830799.BJ",
+      name: "艾融软件", tag: "北", tagClass: "tag-bj", group: "CN",
+      price: 54.82, prevClose: 48.10, open: 49.20, high: 56.50, low: 48.80,
+      change: 6.72, changePct: 13.97, volume: 184220, amount: 981204000,
+      currency: "¥", decimals: 2, volUnit: "手", volUnitFull: "手 (100股 · 30%涨跌幅)",
+      tz: "CST (UTC+8)", sessionLabel: "北交所 盘中 · CST", sessionState: "open",
+      quoteSource: "腾讯实时 · bj830799", quoteTime: "14:32:05",
+      hasOrderbook: true, defaultAdjust: "qfq", hideAdjust: false,
+      klinePrimary: "tdx-mac", klinePrimaryLabel: "通达信 MAC (MarketBJ=2)",
+      tsSource: "通达信标准 GetMinuteTimeData (BJ)", tsHistSource: "通达信标准 StockHistoryTickChart (BJ)",
+      tickSource: "StockFullTransaction (MarketBJ)", hasTicks: true,
+      baseSeed: 45.0, lunchBreak: "11:30 / 13:00"
+    },
+    {
+      key: "HK:stock:00700", market: "HK", kind: "stock", symbol: "00700", tsCode: "00700.HK",
+      name: "腾讯控股", tag: "港", tagClass: "tag-hk", group: "HK",
+      price: 412.60, prevClose: 404.20, open: 406.00, high: 415.40, low: 404.80,
+      change: 8.40, changePct: 2.08, volume: 18452100, amount: 7582400000,
+      currency: "HK$", decimals: 2, volUnit: "股", volUnitFull: "股 (港股按股计)",
+      tz: "HKT (UTC+8)", sessionLabel: "港股 午休 12:00-13:00", sessionState: "lunch",
+      quoteSource: "腾讯实时 · r_hk00700", quoteTime: "12:00:00",
+      hasOrderbook: false, defaultAdjust: "none", hideAdjust: false,
+      klinePrimary: "tdx-mac-ex", klinePrimaryLabel: "通达信 MAC Ex (cat=31)",
+      tsSource: "通达信 MAC MACTickCharts", tsHistSource: "通达信 MAC Ex ExTickChart",
+      tickSource: "MACTransactions (1000/页分页)", hasTicks: true,
+      baseSeed: 398.0, lunchBreak: "12:00 / 13:00"
+    },
+    {
+      key: "US:stock:AAPL", market: "US", kind: "stock", symbol: "AAPL", tsCode: "AAPL.US",
+      name: "苹果公司", tag: "美", tagClass: "tag-us", group: "US",
+      price: 229.87, prevClose: 227.55, open: 228.10, high: 230.92, low: 227.40,
+      change: 2.32, changePct: 1.02, volume: 42815600, amount: 9812300000,
+      extHoursText: "盘前 $231.15 (+0.56%) · 08:42 EDT",
+      currency: "$", decimals: 2, volUnit: "股", volUnitFull: "股 (美股按股计)",
+      tz: "EDT (UTC-4 夏令时)", sessionLabel: "美股 盘前 · EDT", sessionState: "pre",
+      quoteSource: "新浪美股 · gb_aapl", quoteTime: "08:42:18 ET",
+      hasOrderbook: false, defaultAdjust: "none", hideAdjust: false,
+      klinePrimary: "tdx-mac-ex", klinePrimaryLabel: "通达信 MAC Ex (cat=74)",
+      tsSource: "通达信 MAC MACTickCharts", tsHistSource: "通达信 MAC Ex ExTickChart",
+      tickSource: "MACTransactions (1000/页分页)", hasTicks: true,
+      baseSeed: 221.0, lunchBreak: null
+    },
+    {
+      key: "SH:etf:510300", market: "SH", kind: "etf", symbol: "510300", tsCode: "510300.SH",
+      name: "沪深300ETF", tag: "ETF", tagClass: "tag-etf", group: "ETF",
+      price: 4.028, prevClose: 3.986, open: 3.995, high: 4.042, low: 3.988,
+      change: 0.042, changePct: 1.05, volume: 12485200, amount: 5012800000,
+      currency: "¥", decimals: 3, volUnit: "手", volUnitFull: "手 (100份 · ETF 3位小数)",
+      tz: "CST (UTC+8)", sessionLabel: "A股 盘中 · CST", sessionState: "open",
+      quoteSource: "腾讯实时 · sh510300", quoteTime: "14:32:05",
+      hasOrderbook: true, defaultAdjust: "none", hideAdjust: true,
+      klinePrimary: "tdx-mac", klinePrimaryLabel: "通达信 MAC (股票主图入口)",
+      tsSource: "通达信标准 GetMinuteTimeData", tsHistSource: "通达信标准 StockHistoryTickChart",
+      tickSource: "StockFullTransaction (600/页)", hasTicks: true,
+      baseSeed: 3.92, lunchBreak: "11:30 / 13:00"
+    },
+    {
+      key: "SH:index:000001", market: "SH", kind: "index", symbol: "000001", tsCode: "000001.SH",
+      name: "上证指数", tag: "指数", tagClass: "tag-idx", group: "IDX",
+      price: 3348.72, prevClose: 3321.15, open: 3324.60, high: 3356.10, low: 3318.40,
+      change: 27.57, changePct: 0.83, volume: 421580000, amount: 512840000000,
+      currency: "", decimals: 2, volUnit: "手", volUnitFull: "手 · 指数点位",
+      tz: "CST (UTC+8)", sessionLabel: "A股 盘中 · CST", sessionState: "open",
+      quoteSource: "腾讯实时 · sh000001", quoteTime: "14:32:05",
+      hasOrderbook: false, defaultAdjust: "none", hideAdjust: true,
+      klinePrimary: "tdx-mac", klinePrimaryLabel: "通达信 MAC (沪市镜像)",
+      tsSource: "通达信标准 GetMinuteTimeData", tsHistSource: "通达信标准 StockHistoryTickChart",
+      tickSource: "指数无逐笔成交", hasTicks: false,
+      baseSeed: 3290.0, lunchBreak: "11:30 / 13:00"
+    },
+    {
+      key: "CSI:index:930599", market: "CSI", kind: "index", symbol: "930599", tsCode: "930599.CSI",
+      name: "中证高端装备", tag: "中证", tagClass: "tag-idx", group: "IDX",
+      price: 4218.54, prevClose: 4165.20, open: 4172.00, high: 4236.80, low: 4168.10,
+      change: 53.34, changePct: 1.28, volume: 82410000, amount: 118420000000,
+      currency: "", decimals: 2, volUnit: "手", volUnitFull: "手 · 中证指数",
+      tz: "CST (UTC+8)", sessionLabel: "A股 盘中 · CST", sessionState: "open",
+      quoteSource: "东财快照 · 90.930599", quoteTime: "14:31:50",
+      hasOrderbook: false, defaultAdjust: "none", hideAdjust: false,
+      klinePrimary: "tdx-mac-ex", klinePrimaryLabel: "通达信 MAC Ex (cat=62)",
+      tsSource: "通达信 MAC Ex ExTickChart", tsHistSource: "通达信 MAC Ex ExTickChart",
+      tickSource: "指数无逐笔成交", hasTicks: false,
+      baseSeed: 4050.0, lunchBreak: "11:30 / 13:00"
+    },
+    {
+      key: "GLOBAL:index:100.NDX", market: "GLOBAL", kind: "index", symbol: "100.NDX", tsCode: "100.NDX",
+      name: "纳斯达克100", tag: "海外", tagClass: "tag-idx", group: "IDX",
+      price: 20842.65, prevClose: 20698.10, open: 20715.40, high: 20890.20, low: 20680.50,
+      change: 144.55, changePct: 0.70, volume: 0, amount: 0,
+      currency: "", decimals: 2, volUnit: "—", volUnitFull: "海外指数点位（直连东财）",
+      tz: "EDT (UTC-4)", sessionLabel: "美股 休市 / 期货盘", sessionState: "closed",
+      quoteSource: "东财 trends2 · 100.NDX", quoteTime: "16:00:00 ET",
+      hasOrderbook: false, defaultAdjust: "none", hideAdjust: true,
+      klinePrimary: "eastmoney", klinePrimaryLabel: "东方财富直连 (100.NDX)",
+      tsSource: "东财 trends2 (push2his)", tsHistSource: "东财 trends2 (仅当日/近5日)",
+      tickSource: "海外指数无分笔明细", hasTicks: false,
+      baseSeed: 20300.0, lunchBreak: null
+    }
+  ];
+
+  // Extra search entries to demonstrate collision guards
+  const SEARCH_EXTRAS = [
+    { tsCode: "000001.SZ", name: "平安银行", tag: "深", tagClass: "tag-sz", note: "与上证指数同号 000001，以 (SZ,stock) 区分", targetKey: "SZ:stock:002241" },
+    { tsCode: "02202.HK", name: "万科企业", tag: "港", tagClass: "tag-hk", note: "守卫: 走 MAC Ex(cat=31)，严禁落入 002202.SZ", targetKey: "HK:stock:00700" },
+    { tsCode: "002202.SZ", name: "金风科技", tag: "深", tagClass: "tag-sz", note: "深市 A 股，与 02202.HK 完全隔离", targetKey: "SZ:stock:002241" },
+    { tsCode: "110011", name: "易方达中小盘混合", tag: "基金", tagClass: "tag-fund", note: "场外开放式基金 · 自动切入基金工作台", fundCode: "110011" }
+  ];
+
+  const FUNDS = [
+    {
+      code: "110011", name: "易方达优质精选混合(QDII)", isOnExchange: false,
+      kindLabel: "场外开放式", kindClass: "tag-fund", fundType: "混合型 · 中高风险",
+      officialNav: 4.8624, accNav: 7.4224, officialGrowth: 1.18, officialDate: "2026-11-26",
+      estNav: 4.9012, estGrowth: 0.80, estTime: "2026-11-27 14:30", estSource: "天天基金 fundgz",
+      exchangePrice: null, exchangeGrowth: null, exchangeTime: null,
+      routeDesc: "东财 /f10/lsjz → pingzhongdata（仅净值序列，无成交量）",
+      history: [
+        { date: "2026-11-26", nav: 4.8624, acc: 7.4224, pct: 1.18, buy: "开放申购", sell: "开放赎回" },
+        { date: "2026-11-25", nav: 4.8057, acc: 7.3657, pct: -0.42, buy: "开放申购", sell: "开放赎回" },
+        { date: "2026-11-24", nav: 4.8260, acc: 7.3860, pct: 0.65, buy: "开放申购", sell: "开放赎回" },
+        { date: "2026-11-21", nav: 4.7948, acc: 7.3548, pct: -0.88, buy: "开放申购", sell: "开放赎回" },
+        { date: "2026-11-20", nav: 4.8374, acc: 7.3974, pct: 1.54, buy: "开放申购", sell: "开放赎回" },
+        { date: "2026-11-19", nav: 4.7640, acc: 7.3240, pct: 0.31, buy: "开放申购", sell: "开放赎回" },
+        { date: "2026-11-18", nav: 4.7493, acc: 7.3093, pct: -0.25, buy: "开放申购", sell: "开放赎回" }
+      ]
+    },
+    {
+      code: "005827", name: "易方达蓝筹精选混合", isOnExchange: false,
+      kindLabel: "场外开放式", kindClass: "tag-fund", fundType: "混合型 · 含港股仓位",
+      officialNav: 1.9420, accNav: 1.9420, officialGrowth: -0.64, officialDate: "2026-11-26",
+      estNav: 1.9585, estGrowth: 0.85, estTime: "2026-11-27 14:29", estSource: "新浪 fu_005827 (降级)",
+      exchangePrice: null, exchangeGrowth: null, exchangeTime: null,
+      routeDesc: "东财 /f10/lsjz → pingzhongdata；估值 fundgz 失败后平滑切至新浪 fu_",
+      history: [
+        { date: "2026-11-26", nav: 1.9420, acc: 1.9420, pct: -0.64, buy: "限大额", sell: "开放赎回" },
+        { date: "2026-11-25", nav: 1.9545, acc: 1.9545, pct: 0.92, buy: "限大额", sell: "开放赎回" },
+        { date: "2026-11-24", nav: 1.9367, acc: 1.9367, pct: 1.35, buy: "限大额", sell: "开放赎回" },
+        { date: "2026-11-21", nav: 1.9109, acc: 1.9109, pct: -1.12, buy: "限大额", sell: "开放赎回" },
+        { date: "2026-11-20", nav: 1.9325, acc: 1.9325, pct: 0.44, buy: "限大额", sell: "开放赎回" }
+      ]
+    },
+    {
+      code: "510300", name: "华泰柏瑞沪深300ETF", isOnExchange: true,
+      kindLabel: "场内 ETF", kindClass: "tag-etf", fundType: "指数型 · 沪市场内交易",
+      officialNav: 4.0215, accNav: 2.1840, officialGrowth: 0.96, officialDate: "2026-11-26",
+      estNav: 4.0268, estGrowth: 1.02, estTime: "2026-11-27 14:31", estSource: "IOPV 估值",
+      exchangePrice: 4.028, exchangeGrowth: 1.05, exchangeTime: "14:32:05 (新浪场内)",
+      routeDesc: "基金页：sina(场内) → eastmoney(场内) → tencent(场内) → 东财真实净值直读(严禁重入)",
+      history: [
+        { date: "2026-11-26", nav: 4.0215, acc: 2.1840, pct: 0.96, buy: "场内交易", sell: "场内交易" },
+        { date: "2026-11-25", nav: 3.9833, acc: 2.1630, pct: -0.31, buy: "场内交易", sell: "场内交易" },
+        { date: "2026-11-24", nav: 3.9957, acc: 2.1698, pct: 0.52, buy: "场内交易", sell: "场内交易" },
+        { date: "2026-11-21", nav: 3.9750, acc: 2.1585, pct: -0.74, buy: "场内交易", sell: "场内交易" }
+      ]
+    }
+  ];
+
+  const FUND_RANKINGS = {
+    kf: [
+      { code: "016858", name: "华夏北交所创新中小企业精选", date: "11-26", nav: 2.3841, rzdf: 3.42, m3: 48.20, y1: 72.15, ytd: 66.84 },
+      { code: "110011", name: "易方达优质精选混合(QDII)", date: "11-26", nav: 4.8624, rzdf: 1.18, m3: 18.65, y1: 24.40, ytd: 21.12 },
+      { code: "005827", name: "易方达蓝筹精选混合", date: "11-26", nav: 1.9420, rzdf: -0.64, m3: 15.10, y1: 19.82, ytd: 16.45 },
+      { code: "001838", name: "国投瑞银国家安全混合", date: "11-26", nav: 1.6720, rzdf: 2.05, m3: 22.90, y1: 31.40, ytd: 27.60 },
+      { code: "161725", name: "招商中证白酒指数(LOF)A", date: "11-26", nav: 0.8914, rzdf: -0.48, m3: 6.12, y1: -4.25, ytd: -2.18 }
+    ],
+    fb: [
+      { code: "513310", name: "华泰柏瑞中韩半导体ETF", date: "11-26", nav: 1.8425, rzdf: 2.86, m3: 31.40, y1: 54.12, ytd: 49.30 },
+      { code: "588000", name: "华夏上证科创板50ETF", date: "11-26", nav: 1.0942, rzdf: 1.74, m3: 29.85, y1: 38.60, ytd: 34.18 },
+      { code: "510300", name: "华泰柏瑞沪深300ETF", date: "11-26", nav: 4.0215, rzdf: 0.96, m3: 14.30, y1: 18.75, ytd: 16.92 },
+      { code: "159915", name: "易方达创业板ETF", date: "11-26", nav: 2.2640, rzdf: 1.42, m3: 24.15, y1: 29.50, ytd: 25.80 }
+    ]
+  };
+
+  // ==================== STATE ====================
+  const state = {
+    tab: "proto",
+    appMode: "market", // "market" | "fund"
+    mktFilter: "ALL",
+    selectedKey: "SZ:stock:002241",
+    quickIndexOverride: null,
+    period: "101", // "timeshare" | "1"|"5"|"15"|"30"|"60"|"101"|"102"|"103"|"104"|"106"
+    adjust: "qfq",
+    tsMode: "today",
+    ticksOpen: true,
+    simScenario: "normal",
+    orderbookOpen: false,
+    forceRefreshed: false,
+    // Fund state
+    fundLeftTab: "follow",
+    selectedFundCode: "110011",
+    fundPeriod: "101",
+    fundNavFallbackSim: false,
+    rankMkt: "kf",
+    rankSort: "jnzf"
+  };
+
+  // ==================== HELPERS ====================
+  function seededRandom(seed) {
+    let x = Math.sin(seed) * 10000;
+    return x - Math.floor(x);
+  }
+  function fmtNum(v, dec = 2) {
+    if (v === null || v === undefined || !Number.isFinite(v)) return "—";
+    return v.toFixed(dec);
+  }
+  function fmtSigned(v, dec = 2, suffix = "") {
+    if (v === null || v === undefined || !Number.isFinite(v)) return "—";
+    return (v > 0 ? "+" : "") + v.toFixed(dec) + suffix;
+  }
+  function fmtVol(v, unit) {
+    if (!v || v <= 0) return "—";
+    if (v >= 1e8) return (v / 1e8).toFixed(2) + "亿" + unit;
+    if (v >= 1e4) return (v / 1e4).toFixed(1) + "万" + unit;
+    return Math.round(v) + unit;
+  }
+  function fmtAmt(v) {
+    if (!v || v <= 0) return "—";
+    if (v >= 1e8) return (v / 1e8).toFixed(2) + "亿";
+    if (v >= 1e4) return (v / 1e4).toFixed(1) + "万";
+    return v.toFixed(0);
+  }
+  function dirCls(v) {
+    if (v > 1e-9) return "up";
+    if (v < -1e-9) return "down";
+    return "flat";
+  }
+  function getActiveInstrument() {
+    if (state.quickIndexOverride) {
+      const found = INSTRUMENTS.find(i => i.tsCode === state.quickIndexOverride);
+      if (found) return found;
+      return {
+        ...INSTRUMENTS.find(i => i.tsCode === "000001.SH"),
+        tsCode: state.quickIndexOverride,
+        symbol: state.quickIndexOverride.split(".")[0],
+        name: state.quickIndexOverride === "399006.SZ" ? "创业板指" :
+              state.quickIndexOverride === "000688.SH" ? "科创50" : "北证50",
+        price: state.quickIndexOverride === "399006.SZ" ? 2218.45 :
+               state.quickIndexOverride === "000688.SH" ? 1024.18 : 1312.60,
+        prevClose: state.quickIndexOverride === "399006.SZ" ? 2189.20 :
+                   state.quickIndexOverride === "000688.SH" ? 1008.40 : 1280.10,
+        change: 29.25, changePct: 1.34
+      };
+    }
+    return INSTRUMENTS.find(i => i.key === state.selectedKey) || INSTRUMENTS[0];
+  }
+  function isDailyLike(p) {
+    return ["101", "102", "103", "104", "106"].includes(p);
+  }
+  function adjustLabel(a) {
+    return a === "qfq" ? "前复权" : a === "hfq" ? "后复权" : "不复权";
+  }
+
+  // ==================== GENERATE REALISTIC SERIES ====================
+  function generateBars(inst, period) {
+    const count = period === "106" ? 18 : period === "104" ? 36 : 72;
+    const bars = [];
+    let seedBase = inst.symbol.split("").reduce((a, c) => a + c.charCodeAt(0), 0) * 17 + Number(period || 1) * 31;
+    let p = inst.baseSeed;
+    const volScale = inst.price * (period === "1" ? 0.003 : period === "5" ? 0.006 : period === "101" ? 0.022 : 0.038);
+    for (let i = 0; i < count; i++) {
+      const r1 = seededRandom(seedBase + i * 3.1) - 0.48;
+      const r2 = seededRandom(seedBase + i * 7.3);
+      const r3 = seededRandom(seedBase + i * 11.7);
+      const open = p;
+      let close = Math.max(inst.price * 0.55, open + r1 * volScale * 1.45);
+      if (i === count - 1) close = inst.price;
+      const hi = Math.max(open, close) + r2 * volScale * 0.65;
+      const lo = Math.min(open, close) - r3 * volScale * 0.65;
+      const vol = Math.max(100, Math.round((inst.volume || 500000) * (0.4 + r2 * 1.1) / 30));
+      let label;
+      if (isDailyLike(period)) {
+        const d = new Date(2026, 10, 27);
+        const stepDays = period === "101" ? 1 : period === "102" ? 7 : period === "103" ? 30 : period === "104" ? 90 : 365;
+        d.setDate(d.getDate() - (count - 1 - i) * stepDays);
+        label = d.toISOString().slice(0, 10);
+      } else {
+        const mins = Number(period);
+        const totalM = 9 * 60 + 30 + (i * mins) % 240;
+        const dayOff = Math.floor((i * mins) / 240);
+        const hh = String(Math.floor(totalM / 60)).padStart(2, "0");
+        const mm = String(totalM % 60).padStart(2, "0");
+        label = `11-${String(23 + dayOff).padStart(2, "0")} ${hh}:${mm}`;
+      }
+      bars.push({ label, open, high: hi, low: lo, close, vol });
+      p = close;
+    }
+    return bars;
+  }
+
+  function generateTimeshare(inst, tsMode) {
+    const days = tsMode === "multi-5" ? 5 : tsMode === "multi-3" ? 3 : 1;
+    const ptsPerDay = inst.market === "US" ? 78 : inst.market === "HK" ? 66 : 60;
+    const total = ptsPerDay * days;
+    const pts = [];
+    let p = inst.open || inst.prevClose;
+    let cumVal = 0, cumVol = 0, netFlow = 0;
+    const seedBase = inst.symbol.split("").reduce((a, c) => a + c.charCodeAt(0), 0) * 13 + days * 97 + (tsMode === "hist-1" ? 53 : 0);
+    for (let i = 0; i < total; i++) {
+      const r = seededRandom(seedBase + i * 2.9) - 0.485;
+      p = Math.max(inst.prevClose * 0.91, Math.min(inst.prevClose * 1.09, p + r * inst.prevClose * 0.0045));
+      if (i === total - 1 && tsMode === "today") p = inst.price;
+      const v = Math.round(50 + seededRandom(seedBase + i * 5.7) * 420);
+      cumVol += v;
+      cumVal += p * v;
+      netFlow += (r >= 0 ? 1 : -1) * v * p * 0.04;
+      const dayIdx = Math.floor(i / ptsPerDay);
+      const slot = i % ptsPerDay;
+      let tLabel = "";
+      if (inst.market === "US") {
+        const m = 9 * 60 + 30 + Math.round(slot * (390 / ptsPerDay));
+        tLabel = `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+      } else if (inst.market === "HK") {
+        const half = Math.floor(ptsPerDay / 2);
+        const m = slot < half ? 9 * 60 + 30 + Math.round(slot * (150 / half)) : 13 * 60 + Math.round((slot - half) * (180 / (ptsPerDay - half)));
+        tLabel = `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+      } else {
+        const half = Math.floor(ptsPerDay / 2);
+        const m = slot < half ? 9 * 60 + 30 + Math.round(slot * (120 / half)) : 13 * 60 + Math.round((slot - half) * (120 / (ptsPerDay - half)));
+        tLabel = `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+      }
+      if (days > 1) {
+        tLabel = `11-${String(27 - days + 1 + dayIdx).padStart(2, "0")} ${tLabel}`;
+      }
+      pts.push({ time: tLabel, price: p, avg: cumVal / cumVol, vol: v, netFlow, dayBreak: slot === 0 && dayIdx > 0, lunch: days === 1 && inst.lunchBreak && slot === Math.floor(ptsPerDay / 2) });
+    }
+    return pts;
+  }
+
+  function generateTicks(inst) {
+    const ticks = [];
+    const seedBase = inst.symbol.split("").reduce((a, c) => a + c.charCodeAt(0), 0) * 19;
+    let p = inst.price;
+    const baseHour = inst.market === "US" ? 15 : inst.market === "HK" ? 11 : 14;
+    const baseMin = inst.market === "HK" ? 59 : 31;
+    for (let i = 0; i < 28; i++) {
+      const r = seededRandom(seedBase + i * 4.3);
+      const side = r > 0.56 ? 0 : r < 0.42 ? 1 : 2; // 0=买 1=卖 2=中
+      const step = (r - 0.5) * inst.price * 0.0025;
+      const tickP = Math.max(0.01, p + step);
+      const vol = inst.market === "HK" || inst.market === "US"
+        ? Math.round((1 + seededRandom(seedBase + i * 9.1) * 45) * 100)
+        : Math.round(4 + seededRandom(seedBase + i * 9.1) * 320);
+      const sec = 58 - (i * 7) % 58;
+      const min = baseMin - Math.floor((i * 7) / 58);
+      ticks.push({
+        time: `${String(baseHour).padStart(2, "0")}:${String(Math.max(0, min)).padStart(2, "0")}:${String(sec).padStart(2, "0")}`,
+        price: tickP, vol, side
+      });
+    }
+    return ticks;
+  }
+
+  // ==================== RENDER CANVAS CHARTS ====================
+  function drawKlineCanvas(canvas, inst, bars) {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.parentElement.getBoundingClientRect();
+    const W = Math.max(320, Math.floor(rect.width));
+    const H = Math.max(220, Math.floor(rect.height));
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, W, H);
+
+    const padL = 12, padR = 66, padT = 16, padB = 24;
+    const volH = Math.floor((H - padT - padB) * 0.24);
+    const gapH = 14;
+    const mainH = H - padT - padB - volH - gapH;
+    const plotW = W - padL - padR;
+
+    const maxP = Math.max(...bars.map(b => b.high));
+    const minP = Math.min(...bars.map(b => b.low));
+    const rangeP = Math.max(0.01, maxP - minP);
+    const maxV = Math.max(...bars.map(b => b.vol), 1);
+
+    const yOf = (val) => padT + (1 - (val - minP) / rangeP) * mainH;
+    const stepX = plotW / (bars.length + 2);
+    const candleW = Math.max(2, Math.min(10, stepX * 0.66));
+
+    // Horizontal grid & price labels
+    ctx.font = '11px "Cascadia Mono", Consolas, monospace';
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    for (let g = 0; g <= 4; g++) {
+      const val = minP + (rangeP * (4 - g)) / 4;
+      const y = padT + (mainH * g) / 4;
+      ctx.strokeStyle = "#eef2f7";
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+      ctx.fillStyle = "#6e8094";
+      ctx.fillText(val.toFixed(inst.decimals), W - padR + 6, y);
+    }
+
+    // Pane separator
+    const sepY = padT + mainH + gapH / 2;
+    ctx.strokeStyle = "#dfe7f0";
+    ctx.beginPath(); ctx.moveTo(padL, sepY); ctx.lineTo(W - padR, sepY); ctx.stroke();
+
+    // Right price axis divider
+    ctx.strokeStyle = "#dce3ec";
+    ctx.beginPath(); ctx.moveTo(W - padR, 0); ctx.lineTo(W - padR, H - padB); ctx.stroke();
+
+    // Candles + Volume
+    const volTop = padT + mainH + gapH;
+    bars.forEach((b, idx) => {
+      const cx = padL + (idx + 0.8) * stepX;
+      const isUp = b.close >= b.open;
+      const col = isUp ? "#dc2e3c" : "#0c9463";
+
+      // Wick
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx, yOf(b.high));
+      ctx.lineTo(cx, yOf(b.low));
+      ctx.stroke();
+
+      // Body
+      const topY = yOf(Math.max(b.open, b.close));
+      const botY = yOf(Math.min(b.open, b.close));
+      ctx.fillStyle = col;
+      ctx.fillRect(cx - candleW / 2, topY, candleW, Math.max(1.5, botY - topY));
+
+      // Volume bar
+      const vh = (b.vol / maxV) * (volH - 6);
+      ctx.fillStyle = isUp ? "rgba(220,46,60,0.45)" : "rgba(12,148,99,0.45)";
+      ctx.fillRect(cx - candleW / 2, volTop + volH - vh, candleW, vh);
+    });
+
+    // MA5 & MA20 overlays
+    [ { n: 5, color: "#d97706" }, { n: 20, color: "#1756a5" } ].forEach(ma => {
+      ctx.strokeStyle = ma.color;
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      let started = false;
+      for (let i = ma.n - 1; i < bars.length; i++) {
+        let s = 0;
+        for (let k = i - ma.n + 1; k <= i; k++) s += bars[k].close;
+        const cx = padL + (i + 0.8) * stepX;
+        const cy = yOf(s / ma.n);
+        if (!started) { ctx.moveTo(cx, cy); started = true; } else ctx.lineTo(cx, cy);
+      }
+      ctx.stroke();
+    });
+
+    // Last price dashed line + axis pill
+    const last = bars[bars.length - 1];
+    const ly = yOf(last.close);
+    ctx.save();
+    ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = last.close >= inst.prevClose ? "#dc2e3c" : "#0c9463";
+    ctx.beginPath(); ctx.moveTo(padL, ly); ctx.lineTo(W - padR, ly); ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = last.close >= inst.prevClose ? "#c82534" : "#077b52";
+    ctx.fillRect(W - padR + 2, ly - 9, padR - 4, 18);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(last.close.toFixed(inst.decimals), W - padR + 6, ly);
+
+    // Volume label
+    ctx.fillStyle = "#728599";
+    ctx.fillText(`成交量(${inst.volUnit})`, padL + 4, volTop + 7);
+
+    // X-axis labels
+    ctx.fillStyle = "#6e8094";
+    ctx.textAlign = "center";
+    const xTicks = 5;
+    for (let t = 0; t < xTicks; t++) {
+      const idx = Math.min(bars.length - 1, Math.round((t / (xTicks - 1)) * (bars.length - 1)));
+      const cx = padL + (idx + 0.8) * stepX;
+      ctx.fillText(bars[idx].label, cx, H - 10);
+    }
+  }
+
+  function drawTimeshareCanvas(canvas, inst, pts) {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.parentElement.getBoundingClientRect();
+    const W = Math.max(320, Math.floor(rect.width));
+    const H = Math.max(220, Math.floor(rect.height));
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, W, H);
+
+    const padL = 12, padR = 64, padT = 16, padB = 22;
+    const totalInner = H - padT - padB;
+    const mainH = Math.floor(totalInner * 0.56);
+    const volH = Math.floor(totalInner * 0.19);
+    const flowH = totalInner - mainH - volH - 22;
+    const plotW = W - padL - padR;
+
+    const pre = inst.prevClose;
+    const maxDev = Math.max(pre * 0.015, ...pts.map(p => Math.abs(p.price - pre)), ...pts.map(p => Math.abs(p.avg - pre)));
+    const topP = pre + maxDev * 1.1;
+    const botP = pre - maxDev * 1.1;
+    const yOf = (v) => padT + (1 - (v - botP) / (topP - botP)) * mainH;
+    const xOf = (i) => padL + (i / Math.max(1, pts.length - 1)) * plotW;
+
+    ctx.font = '11px "Cascadia Mono", Consolas, monospace';
+
+    // Grid & preClose baseline
+    [topP, pre, botP].forEach((val, idx) => {
+      const y = yOf(val);
+      ctx.save();
+      ctx.strokeStyle = idx === 1 ? "#94a3b8" : "#eef2f7";
+      if (idx === 1) ctx.setLineDash([4, 3]);
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = idx === 0 ? "#c82534" : idx === 2 ? "#077b52" : "#54667a";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(val.toFixed(inst.decimals), W - padR + 6, y);
+    });
+
+    // Lunch / Day-break vertical guides
+    pts.forEach((pt, i) => {
+      if (pt.lunch || pt.dayBreak) {
+        const x = xOf(i);
+        ctx.save();
+        ctx.strokeStyle = pt.lunch ? "#cbd5e1" : "#93c5fd";
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, H - padB); ctx.stroke();
+        ctx.restore();
+        if (pt.lunch) {
+          ctx.fillStyle = "#64748b";
+          ctx.textAlign = "center";
+          ctx.fillText(`午休 ${inst.lunchBreak}`, x, padT + 9);
+        }
+      }
+    });
+
+    // Area under price line
+    ctx.beginPath();
+    pts.forEach((pt, i) => {
+      const x = xOf(i), y = yOf(pt.price);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.lineTo(xOf(pts.length - 1), padT + mainH);
+    ctx.lineTo(padL, padT + mainH);
+    ctx.closePath();
+    const grad = ctx.createLinearGradient(0, padT, 0, padT + mainH);
+    grad.addColorStop(0, "rgba(23, 86, 165, 0.16)");
+    grad.addColorStop(1, "rgba(23, 86, 165, 0.01)");
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Price line
+    ctx.strokeStyle = "#1756a5";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    pts.forEach((pt, i) => {
+      const x = xOf(i), y = yOf(pt.price);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    // VWAP average line
+    ctx.strokeStyle = "#d97706";
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    pts.forEach((pt, i) => {
+      const x = xOf(i), y = yOf(pt.avg);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    // Volume sub-pane
+    const volTop = padT + mainH + 10;
+    const maxV = Math.max(...pts.map(p => p.vol), 1);
+    ctx.strokeStyle = "#dfe7f0";
+    ctx.beginPath(); ctx.moveTo(padL, volTop - 4); ctx.lineTo(W - padR, volTop - 4); ctx.stroke();
+    const bw = Math.max(1.5, (plotW / pts.length) * 0.65);
+    pts.forEach((pt, i) => {
+      const prev = i > 0 ? pts[i - 1].price : pre;
+      const h = (pt.vol / maxV) * (volH - 4);
+      ctx.fillStyle = pt.price >= prev ? "rgba(220,46,60,0.55)" : "rgba(12,148,99,0.55)";
+      ctx.fillRect(xOf(i) - bw / 2, volTop + volH - h, bw, h);
+    });
+    ctx.fillStyle = "#728599";
+    ctx.textAlign = "left";
+    ctx.fillText(`分时量(${inst.volUnit})`, padL + 2, volTop + 5);
+
+    // Net Inflow sub-pane (aligned with timeshare X-axis)
+    const flowTop = volTop + volH + 12;
+    ctx.strokeStyle = "#dfe7f0";
+    ctx.beginPath(); ctx.moveTo(padL, flowTop - 5); ctx.lineTo(W - padR, flowTop - 5); ctx.stroke();
+    const maxF = Math.max(10, ...pts.map(p => Math.abs(p.netFlow)));
+    const flowZeroY = flowTop + flowH / 2;
+    ctx.save(); ctx.strokeStyle = "#cbd5e1"; ctx.setLineDash([2, 2]);
+    ctx.beginPath(); ctx.moveTo(padL, flowZeroY); ctx.lineTo(W - padR, flowZeroY); ctx.stroke();
+    ctx.restore();
+
+    if (inst.hasTicks) {
+      ctx.strokeStyle = "#c82534";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      pts.forEach((pt, i) => {
+        const x = xOf(i);
+        const y = flowZeroY - (pt.netFlow / maxF) * (flowH * 0.44);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.fillStyle = "#4c6075";
+      ctx.fillText("全量分笔净流入曲线 (与分时 X 轴对齐)", padL + 2, flowTop + 6);
+    } else {
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText("指数无逐笔方向数据，不绘制分笔净流入曲线", padL + 2, flowTop + 12);
+    }
+
+    // X labels
+    ctx.fillStyle = "#6e8094";
+    ctx.textAlign = "center";
+    const xCount = 5;
+    for (let k = 0; k < xCount; k++) {
+      const idx = Math.min(pts.length - 1, Math.round((k / (xCount - 1)) * (pts.length - 1)));
+      ctx.fillText(pts[idx].time, xOf(idx), H - 8);
+    }
+  }
+
+  function drawFundCanvas(canvas, fund, period) {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.parentElement.getBoundingClientRect();
+    const W = Math.max(300, Math.floor(rect.width));
+    const H = Math.max(200, Math.floor(rect.height));
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, W, H);
+
+    const n = period === "101" ? 60 : period === "102" ? 36 : 24;
+    const seed = Number(fund.code) % 997 + Number(period) * 17;
+    const pts = [];
+    let v = fund.officialNav * 0.88;
+    for (let i = 0; i < n; i++) {
+      const r = seededRandom(seed + i * 3.7) - 0.46;
+      v = Math.max(fund.officialNav * 0.7, v + r * fund.officialNav * 0.018);
+      if (i === n - 1) v = fund.officialNav;
+      pts.push(v);
+    }
+    const padL = 14, padR = 66, padT = 18, padB = 26;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const maxV = Math.max(...pts), minV = Math.min(...pts);
+    const rng = Math.max(0.01, maxV - minV);
+    const yOf = val => padT + (1 - (val - minV) / rng) * plotH;
+    const xOf = idx => padL + (idx / (pts.length - 1)) * plotW;
+
+    ctx.font = '11px "Cascadia Mono", Consolas, monospace';
+    for (let g = 0; g <= 4; g++) {
+      const val = minV + (rng * (4 - g)) / 4;
+      const y = padT + (plotH * g) / 4;
+      ctx.strokeStyle = "#eef2f7";
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+      ctx.fillStyle = "#6e8094"; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+      ctx.fillText(val.toFixed(4), W - padR + 6, y);
+    }
+
+    const isSynth = !fund.isOnExchange || state.fundNavFallbackSim || period !== "101";
+    ctx.beginPath();
+    pts.forEach((val, i) => {
+      const x = xOf(i), y = yOf(val);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.lineTo(xOf(pts.length - 1), padT + plotH);
+    ctx.lineTo(padL, padT + plotH);
+    ctx.closePath();
+    const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+    grad.addColorStop(0, isSynth ? "rgba(217,119,6,0.16)" : "rgba(23,86,165,0.16)");
+    grad.addColorStop(1, "rgba(255,255,255,0.01)");
+    ctx.fillStyle = grad; ctx.fill();
+
+    ctx.strokeStyle = isSynth ? "#b45309" : "#1756a5";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    pts.forEach((val, i) => {
+      const x = xOf(i), y = yOf(val);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    ctx.fillStyle = "#4c6075";
+    ctx.fillText(
+      isSynth ? `净值曲线 (${period === "101" ? "日净值" : period === "102" ? "周净值合成" : "月净值合成"} · 4位小数)` : "场内基金 K 线收盘序列 (sina/东财/腾讯)",
+      padL + 4, padT + 6
+    );
+  }
+
+  // ==================== RENDER PROTOTYPE WORKBENCH ====================
+  function renderWatchlist() {
+    const body = document.getElementById("watchlistBody");
+    const filtered = INSTRUMENTS.filter(i => state.mktFilter === "ALL" || i.group === state.mktFilter);
+    document.getElementById("watchCountBadge").textContent = filtered.length;
+    body.innerHTML = filtered.map(item => {
+      const active = !state.quickIndexOverride && item.key === state.selectedKey;
+      const cls = dirCls(item.change);
+      return `<button type="button" class="watch-row ${active ? "active" : ""}" data-key="${item.key}">
+        <div class="watch-id">
+          <div class="watch-name-row">
+            <span class="watch-name">${item.name}</span>
+          </div>
+          <div class="watch-code-row">
+            <span class="tag ${item.tagClass}" style="font-size:10px;padding:0 4px;line-height:14px;">${item.tag}</span>
+            <span>${item.tsCode}</span>
+          </div>
+        </div>
+        <div class="watch-price num ${cls}">
+          ${item.currency}${fmtNum(item.price, item.decimals)}
+          <span class="watch-sub-val">${item.tz.split(" ")[0]}</span>
+        </div>
+        <div class="watch-pct num ${cls}">${fmtSigned(item.changePct, 2, "%")}</div>
+      </button>`;
+    }).join("");
+  }
+
+  function renderMarketDetail() {
+    const inst = getActiveInstrument();
+    const cls = dirCls(inst.change);
+
+    // Header session pill
+    const sDot = document.getElementById("headerSessionDot");
+    sDot.className = "session-dot " + (inst.sessionState === "open" ? "" : inst.sessionState);
+    document.getElementById("headerSessionText").textContent = inst.sessionLabel;
+
+    // Quote header
+    document.getElementById("qName").textContent = inst.name + (state.quickIndexOverride ? "（快捷指数覆盖）" : "");
+    document.getElementById("qCode").textContent = inst.tsCode;
+    const mTag = document.getElementById("qMarketTag");
+    mTag.textContent = inst.tag;
+    mTag.className = "tag " + inst.tagClass;
+    document.getElementById("qTzTag").textContent = inst.tz;
+
+    const pEl = document.getElementById("qPrice");
+    pEl.textContent = inst.currency + fmtNum(inst.price, inst.decimals);
+    pEl.className = "price-val num " + cls;
+
+    const cEl = document.getElementById("qChange");
+    cEl.textContent = `${fmtSigned(inst.change, inst.decimals)} (${fmtSigned(inst.changePct, 2, "%")})`;
+    cEl.className = "price-chg num " + cls;
+
+    const extEl = document.getElementById("qExtHours");
+    if (inst.extHoursText) {
+      extEl.style.display = "inline-flex";
+      extEl.textContent = inst.extHoursText;
+    } else {
+      extEl.style.display = "none";
+    }
+
+    document.getElementById("qProvText").textContent = `${inst.quoteSource} · ${inst.quoteTime}`;
+
+    const obBtn = document.getElementById("btnOrderbook");
+    obBtn.disabled = !inst.hasOrderbook;
+    obBtn.title = inst.hasOrderbook ? "查看五档盘口" : `${inst.name}当前行情源不含 A 股五档盘口`;
+    if (!inst.hasOrderbook) {
+      state.orderbookOpen = false;
+      document.getElementById("obPopover").classList.remove("open");
+    }
+
+    // Metrics strip
+    document.getElementById("qMetricsItems").innerHTML = `
+      <span class="metric-kv"><span class="k">今开</span><span class="v num">${fmtNum(inst.open, inst.decimals)}</span></span>
+      <span class="metric-kv"><span class="k">最高</span><span class="v num up">${fmtNum(inst.high, inst.decimals)}</span></span>
+      <span class="metric-kv"><span class="k">最低</span><span class="v num down">${fmtNum(inst.low, inst.decimals)}</span></span>
+      <span class="metric-kv"><span class="k">昨收</span><span class="v num">${fmtNum(inst.prevClose, inst.decimals)}</span></span>
+      <span class="metric-kv"><span class="k">成交量</span><span class="v num">${fmtVol(inst.volume, inst.volUnit)}</span></span>
+      <span class="metric-kv"><span class="k">成交额</span><span class="v num">${fmtAmt(inst.amount)}</span></span>
+    `;
+
+    // Quick index buttons
+    document.querySelectorAll("#quickIndexStrip .qi-btn").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.qi === state.quickIndexOverride);
+    });
+
+    // Period & Adjust controls
+    document.querySelectorAll("#periodSeg button").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.period === state.period);
+    });
+
+    const isTS = state.period === "timeshare";
+    const adjustSeg = document.getElementById("adjustSeg");
+    const tsDateSeg = document.getElementById("tsDateSeg");
+    const btnEarlier = document.getElementById("btnLoadEarlier");
+    const btnRefresh = document.getElementById("btnForceRefresh");
+    const btnTicks = document.getElementById("btnToggleTicks");
+    const adjMeta = document.getElementById("chartAdjustMeta");
+
+    if (isTS) {
+      adjustSeg.style.display = "none";
+      adjMeta.style.display = "none";
+      tsDateSeg.style.display = "inline-flex";
+      btnEarlier.style.display = "none";
+      btnRefresh.style.display = "inline-flex";
+      btnTicks.style.display = "inline-flex";
+      btnTicks.classList.toggle("active-pill", state.ticksOpen);
+      document.querySelectorAll("#tsDateSeg button").forEach(b => b.classList.toggle("active", b.dataset.ts === state.tsMode));
+    } else {
+      tsDateSeg.style.display = "none";
+      btnEarlier.style.display = "inline-flex";
+      btnRefresh.style.display = "none";
+      btnTicks.style.display = "none";
+      const showAdjust = isDailyLike(state.period) && !inst.hideAdjust;
+      adjustSeg.style.display = showAdjust ? "inline-flex" : "none";
+      adjMeta.style.display = "inline-flex";
+      document.querySelectorAll("#adjustSeg button").forEach(b => b.classList.toggle("active", b.dataset.adjust === state.adjust));
+    }
+
+    // Source resolution + Failover simulation
+    let srcText = "";
+    let srcClass = "src-pill";
+    let actualAdjust = isDailyLike(state.period) ? (inst.hideAdjust ? "none" : state.adjust) : "none";
+    let noticeText = "";
+    let noticeErr = false;
+    let noticeAction = "";
+
+    if (isTS) {
+      if (inst.market === "GLOBAL" && state.simScenario === "trends_delay") {
+        srcText = "来源：东财 trends2 (push2delay 兜底域)";
+        srcClass = "src-pill warn";
+        noticeText = "push2his 主域限流断连 (EOF)，已粘性切至 push2delay.eastmoney.com 兜底域继续分时拉取。";
+      } else {
+        srcText = "来源：" + (state.tsMode === "today" ? inst.tsSource : inst.tsHistSource);
+        srcClass = "src-pill info";
+        if (state.tsMode !== "today") {
+          noticeText = `历史/多日分时模式：已自动跳过非交易日；底层协议切换至 ${inst.tsHistSource}。`;
+        }
+      }
+    } else {
+      srcText = "来源：" + inst.klinePrimaryLabel;
+      if (state.simScenario === "mac_fallback" && inst.market !== "GLOBAL") {
+        srcText = "来源：东方财富 (降级)";
+        srcClass = "src-pill warn";
+        noticeText = `主源 ${inst.klinePrimaryLabel} 5 秒超时，已按降级链自动切换至东方财富（fqt=${actualAdjust === "qfq" ? "1" : actualAdjust === "hfq" ? "2" : "0"}）。`;
+      } else if (state.simScenario === "yahoo_fallback") {
+        const yahooOk = (inst.market === "HK" || inst.market === "US") && state.period === "101" && actualAdjust === "none";
+        if (yahooOk) {
+          srcText = "来源：Yahoo Finance (不复权日线兜底)";
+          srcClass = "src-pill warn";
+          noticeText = `MAC Ex 与东方财富均不可用；当前满足「港美股 + 日线(101) + 不复权」三项守卫，已命中 Yahoo Finance (${inst.market === "HK" ? "0700.HK" : inst.symbol})。`;
+        } else {
+          srcClass = "src-pill warn";
+          noticeText = `Yahoo 守卫已拦截：Yahoo 仅适用于「港/美股 + 日线(101) + 不复权」，当前（${inst.market} · klt=${state.period} · ${adjustLabel(actualAdjust)}）绝不静默替代！`;
+          noticeErr = true;
+        }
+      } else if (state.simScenario === "page_mismatch") {
+        noticeText = `分页返回来源由「${inst.klinePrimaryLabel}」切至「东方财富」，为避免混源拼接已阻止合并，保留当前图表。`;
+        noticeErr = true;
+        noticeAction = "重新加载同口径序列（切至东方财富）";
+      } else if ((inst.market === "HK" || inst.market === "US" || inst.market === "CSI") && isDailyLike(state.period) && state.adjust !== "none") {
+        actualAdjust = "none";
+        srcClass = "src-pill warn";
+        noticeText = `当前请求「${adjustLabel(state.adjust)}」，但主源 ExKLine2 协议不支持复权参数，实际返回「不复权」（图表展示差异提示；如需真实复权可切东方财富同源重载）。`;
+        noticeAction = "切至东方财富加载" + adjustLabel(state.adjust);
+      }
+    }
+
+    const srcPill = document.getElementById("chartSourcePill");
+    srcPill.textContent = srcText;
+    srcPill.className = srcClass;
+    adjMeta.textContent = isDailyLike(state.period)
+      ? (inst.hideAdjust ? "固定不复权 (ETF/指数)" : `实际：${adjustLabel(actualAdjust)}`)
+      : "分钟周期无复权";
+    adjMeta.className = actualAdjust !== state.adjust && !inst.hideAdjust && isDailyLike(state.period) ? "tag tag-warn" : "tag tag-gray";
+
+    const nBar = document.getElementById("chartNoticeBar");
+    const nAct = document.getElementById("chartNoticeAction");
+    if (noticeText) {
+      nBar.className = "notice-bar visible" + (noticeErr ? " error" : "");
+      document.getElementById("chartNoticeText").textContent = noticeText;
+      if (noticeAction) {
+        nAct.style.display = "inline-flex";
+        nAct.textContent = noticeAction;
+      } else {
+        nAct.style.display = "none";
+      }
+    } else {
+      nBar.className = "notice-bar";
+    }
+
+    // Render Chart or Timeshare + Tick Pane
+    const tickPane = document.getElementById("tickPane");
+    const canvas = document.getElementById("mainChartCanvas");
+    if (isTS) {
+      tickPane.classList.toggle("open", state.ticksOpen);
+      const pts = generateTimeshare(inst, state.tsMode);
+      const lastPt = pts[pts.length - 1];
+      document.getElementById("chartHudBar").innerHTML = `
+        <span><span class="hud-k">时间</span><span class="hud-v">${lastPt.time}</span></span>
+        <span><span class="hud-k">价格</span><span class="hud-v ${cls}">${inst.currency}${fmtNum(lastPt.price, inst.decimals)}</span></span>
+        <span><span class="hud-k">均价(VWAP)</span><span class="hud-v" style="color:#b45309;">${inst.currency}${fmtNum(lastPt.avg, inst.decimals)}</span></span>
+        <span><span class="hud-k">昨收基准</span><span class="hud-v">${fmtNum(inst.prevClose, inst.decimals)}</span></span>
+        <span><span class="hud-k">时区</span><span class="hud-v">${inst.tz}</span></span>
+      `;
+      renderTickPane(inst);
+      requestAnimationFrame(() => drawTimeshareCanvas(canvas, inst, pts));
+      document.getElementById("chartFooterLeft").textContent = `分时协议：${state.tsMode === "today" ? inst.tsSource : inst.tsHistSource} · 单位：${inst.volUnitFull}`;
+      document.getElementById("chartFooterRight").textContent = `分时点数：${pts.length} · ${inst.lunchBreak ? "午休 " + inst.lunchBreak : "连续交易时段"}`;
+    } else {
+      tickPane.classList.remove("open");
+      const bars = generateBars(inst, state.period);
+      const last = bars[bars.length - 1];
+      document.getElementById("chartHudBar").innerHTML = `
+        <span class="tag tag-gray">${last.label}</span>
+        <span><span class="hud-k">开</span><span class="hud-v">${fmtNum(last.open, inst.decimals)}</span></span>
+        <span><span class="hud-k">高</span><span class="hud-v up">${fmtNum(last.high, inst.decimals)}</span></span>
+        <span><span class="hud-k">低</span><span class="hud-v down">${fmtNum(last.low, inst.decimals)}</span></span>
+        <span><span class="hud-k">收</span><span class="hud-v ${cls}">${fmtNum(last.close, inst.decimals)}</span></span>
+        <span><span class="hud-k">量</span><span class="hud-v">${fmtVol(last.vol, inst.volUnit)}</span></span>
+        <span style="color:#d97706;">MA5</span>
+        <span style="color:#1756a5;">MA20</span>
+      `;
+      requestAnimationFrame(() => drawKlineCanvas(canvas, inst, bars));
+      document.getElementById("chartFooterLeft").textContent = `Lightweight Charts v5 · 精度 ${inst.decimals} 位 · 成交量单位：${inst.volUnitFull}`;
+      document.getElementById("chartFooterRight").textContent = `区间：${bars[0].label} → ${last.label} · 共 ${bars.length} 根`;
+    }
+
+    // Orderbook content
+    if (inst.hasOrderbook) {
+      const step = inst.decimals === 3 ? 0.001 : 0.01;
+      const rows = [];
+      for (let i = 5; i >= 1; i--) {
+        rows.push(`<tr><td class="down">卖${i}</td><td class="up">${(inst.price + i * step).toFixed(inst.decimals)}</td><td>${Math.round(80 + i * 47)}</td></tr>`);
+      }
+      rows.push(`<tr style="background:var(--panel-subtle);font-weight:700;"><td colspan="3" style="text-align:center;">现价 ${fmtNum(inst.price, inst.decimals)} · 昨收 ${fmtNum(inst.prevClose, inst.decimals)}</td></tr>`);
+      for (let i = 1; i <= 5; i++) {
+        rows.push(`<tr><td class="up">买${i}</td><td class="down">${(inst.price - i * step).toFixed(inst.decimals)}</td><td>${Math.round(95 + i * 39)}</td></tr>`);
+      }
+      document.getElementById("obTableBody").innerHTML = rows.join("");
+    }
+  }
+
+  function renderTickPane(inst) {
+    const cacheTag = document.getElementById("tickCacheTag");
+    cacheTag.textContent = state.forceRefreshed ? "强刷直取 · 已更新缓存" : "缓存命中 · 5m TTL";
+    cacheTag.className = state.forceRefreshed ? "tag tag-sz" : "tag tag-ok";
+
+    const bucketEl = document.getElementById("tickBucketCard");
+    const wrapEl = document.getElementById("tickTableWrap");
+
+    if (!inst.hasTicks) {
+      bucketEl.innerHTML = `<div style="font-size:11.5px;color:var(--text-muted);">当前品类（${inst.tag}）无逐笔买卖方向数据，仅展示分时走势。</div>`;
+      wrapEl.innerHTML = `<div class="tick-empty">指数类标的（上证 / 中证 / 海外指数）不含分笔成交明细。<br>切换到 A股、北交所、港股、美股或场内 ETF 可查看全量分笔与大中小单统计。</div>`;
+      return;
+    }
+
+    bucketEl.innerHTML = `
+      <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-secondary);">
+        <strong>全量分笔分档（底层升序计算）</strong>
+        <span class="mono">${inst.tickSource.split(" ")[0]}</span>
+      </div>
+      <div class="bucket-row">
+        <span>大单</span>
+        <div class="bucket-bar-track"><div class="bucket-buy" style="width:62%;"></div><div class="bucket-sell" style="width:38%;"></div></div>
+        <span class="mono up" style="text-align:right;">+2,418万</span>
+      </div>
+      <div class="bucket-row">
+        <span>中单</span>
+        <div class="bucket-bar-track"><div class="bucket-buy" style="width:48%;"></div><div class="bucket-sell" style="width:52%;"></div></div>
+        <span class="mono down" style="text-align:right;">-412万</span>
+      </div>
+      <div class="bucket-row">
+        <span>小单</span>
+        <div class="bucket-bar-track"><div class="bucket-buy" style="width:43%;"></div><div class="bucket-sell" style="width:57%;"></div></div>
+        <span class="mono down" style="text-align:right;">-890万</span>
+      </div>
+    `;
+
+    const ticks = generateTicks(inst);
+    wrapEl.innerHTML = `<table class="tick-table mono">
+      <thead><tr><th>时间</th><th>价格</th><th>量(${inst.volUnit})</th><th>方向</th></tr></thead>
+      <tbody>
+        ${ticks.map(t => {
+          const sTxt = t.side === 0 ? "买" : t.side === 1 ? "卖" : "中";
+          const sCls = t.side === 0 ? "up" : t.side === 1 ? "down" : "flat";
+          return `<tr>
+            <td>${t.time}</td>
+            <td class="${dirCls(t.price - inst.prevClose)}">${t.price.toFixed(inst.decimals)}</td>
+            <td>${t.vol}</td>
+            <td class="${sCls}" style="font-weight:700;">${sTxt}</td>
+          </tr>`;
+        }).join("")}
+      </tbody>
+    </table>`;
+  }
+
+  // ==================== FUND WORKBENCH RENDER ====================
+  function renderFundWorkbench() {
+    const body = document.getElementById("fundWatchlistBody");
+    body.innerHTML = FUNDS.map(f => {
+      const active = f.code === state.selectedFundCode && state.fundLeftTab === "follow";
+      const val = f.isOnExchange ? f.exchangePrice : f.officialNav;
+      const dec = f.isOnExchange ? 3 : 4;
+      const pct = f.isOnExchange ? f.exchangeGrowth : f.estGrowth;
+      return `<button type="button" class="watch-row ${active ? "active" : ""}" data-fcode="${f.code}">
+        <div class="watch-id">
+          <div class="watch-name-row"><span class="watch-name">${f.name}</span></div>
+          <div class="watch-code-row">
+            <span class="tag ${f.kindClass}" style="font-size:10px;padding:0 4px;line-height:14px;">${f.isOnExchange ? "场内" : "场外"}</span>
+            <span>${f.code}</span>
+          </div>
+        </div>
+        <div class="watch-price num">${val.toFixed(dec)}<span class="watch-sub-val">${f.isOnExchange ? "场内现价" : "公布净值"}</span></div>
+        <div class="watch-pct num ${dirCls(pct)}">${fmtSigned(pct, 2, "%")}</div>
+      </button>`;
+    }).join("");
+
+    document.getElementById("fundDetailView").style.display = state.fundLeftTab === "follow" ? "flex" : "none";
+    document.getElementById("fundRankView").style.display = state.fundLeftTab === "rank" ? "flex" : "none";
+
+    if (state.fundLeftTab === "rank") {
+      renderFundRanking();
+      return;
+    }
+
+    const fund = FUNDS.find(f => f.code === state.selectedFundCode) || FUNDS[0];
+    document.getElementById("fName").textContent = fund.name;
+    document.getElementById("fCode").textContent = fund.code;
+    const fk = document.getElementById("fKindTag");
+    fk.textContent = fund.kindLabel; fk.className = "tag " + fund.kindClass;
+    document.getElementById("fTypeTag").textContent = fund.fundType;
+    document.getElementById("fProvChip").textContent = fund.isOnExchange ? "场内价 + 公布净值双口径" : "公布净值 + 盘中估值分源";
+
+    const fbBtn = document.getElementById("btnFundNavFallbackSim");
+    fbBtn.style.display = fund.isOnExchange ? "inline-flex" : "none";
+    fbBtn.classList.toggle("active-pill", state.fundNavFallbackSim);
+
+    document.getElementById("fundCardsGrid").innerHTML = `
+      <div class="fund-stat-card">
+        <div class="fund-stat-label"><span>最新公布净值 (DWJZ)</span><span class="tag tag-gray">东财 /f10/lsjz</span></div>
+        <div class="fund-stat-val num">${fund.officialNav.toFixed(4)} <span class="${dirCls(fund.officialGrowth)}" style="font-size:13px;">${fmtSigned(fund.officialGrowth, 2, "%")}</span></div>
+        <div class="fund-stat-foot">有效日期：${fund.officialDate} · 累计净值 ${fund.accNav.toFixed(4)}</div>
+      </div>
+      <div class="fund-stat-card est">
+        <div class="fund-stat-label"><span>盘中实时估值 (GSZ · 仅供参考)</span><span class="tag tag-warn">${fund.estSource}</span></div>
+        <div class="fund-stat-val num">${fund.estNav.toFixed(4)} <span class="${dirCls(fund.estGrowth)}" style="font-size:13px;">${fmtSigned(fund.estGrowth, 2, "%")}</span></div>
+        <div class="fund-stat-foot">估值时间：${fund.estTime}（不覆盖公布净值）</div>
+      </div>
+      <div class="fund-stat-card mkt">
+        <div class="fund-stat-label"><span>${fund.isOnExchange ? "场内二级市场成交价" : "场内成交口径"}</span><span class="tag ${fund.isOnExchange ? "tag-etf" : "tag-gray"}">${fund.isOnExchange ? "新浪场内" : "不适用"}</span></div>
+        <div class="fund-stat-val num">${fund.isOnExchange ? "¥" + fund.exchangePrice.toFixed(3) : "—"} ${fund.isOnExchange ? `<span class="${dirCls(fund.exchangeGrowth)}" style="font-size:13px;">${fmtSigned(fund.exchangeGrowth, 2, "%")}</span>` : ""}</div>
+        <div class="fund-stat-foot">${fund.isOnExchange ? `行情时间：${fund.exchangeTime} · 折溢价率 +0.16%` : "场外基金仅按收盘公布净值申赎，无盘中撮合价"}</div>
+      </div>
+    `;
+
+    const isSynth = !fund.isOnExchange || state.fundNavFallbackSim || state.fundPeriod !== "101";
+    const fPill = document.getElementById("fundChartSrcPill");
+    if (fund.isOnExchange && !state.fundNavFallbackSim) {
+      fPill.textContent = "来源：sina(场内) [降级: 东财→腾讯]";
+      fPill.className = "src-pill";
+    } else if (fund.isOnExchange && state.fundNavFallbackSim) {
+      fPill.textContent = "来源：eastmoney-nav(净值合成兜底 · 无重入)";
+      fPill.className = "src-pill warn";
+    } else {
+      fPill.textContent = "来源：eastmoney(净值) [降级: pingzhongdata]";
+      fPill.className = "src-pill info";
+    }
+
+    document.getElementById("fundSyntheticPill").style.display = isSynth ? "inline-flex" : "none";
+    document.getElementById("fundRouteHint").textContent = fund.routeDesc;
+
+    const fNotice = document.getElementById("fundNoticeBar");
+    if (fund.isOnExchange && state.fundNavFallbackSim) {
+      fNotice.className = "notice-bar visible";
+      document.getElementById("fundNoticeText").textContent = "已模拟场内新浪/东财/腾讯源全部失败：直调 fetch_official_nav_direct(/f10/lsjz) 返回真实公布净值，彻底避免旧版重入死循环。";
+    } else {
+      fNotice.className = "notice-bar";
+    }
+
+    document.querySelectorAll("#fundPeriodSeg button").forEach(b => b.classList.toggle("active", b.dataset.fperiod === state.fundPeriod));
+    document.getElementById("fundHistoryTableWrap").innerHTML = `<table class="tick-table mono">
+      <thead><tr><th>日期</th><th>单位净值</th><th>日增长</th><th>状态</th></tr></thead>
+      <tbody>
+        ${fund.history.map(h => `<tr>
+          <td>${h.date}</td>
+          <td style="font-weight:600;">${h.nav.toFixed(4)}</td>
+          <td class="${dirCls(h.pct)}" style="font-weight:600;">${fmtSigned(h.pct, 2, "%")}</td>
+          <td style="color:var(--text-muted);font-family:var(--font-sans);">${h.buy}</td>
+        </tr>`).join("")}
+      </tbody>
+    </table>`;
+
+    requestAnimationFrame(() => drawFundCanvas(document.getElementById("fundChartCanvas"), fund, state.fundPeriod));
+  }
+
+  function renderFundRanking() {
+    const rows = [...(FUND_RANKINGS[state.rankMkt] || [])];
+    const keyMap = { jnzf: "ytd", "1nzf": "y1", rzdf: "rzdf" };
+    const k = keyMap[state.rankSort] || "ytd";
+    rows.sort((a, b) => b[k] - a[k]);
+    document.getElementById("fundRankTbody").innerHTML = rows.map(r => `
+      <tr>
+        <td class="mono" style="font-weight:600;">${r.code}</td>
+        <td style="font-weight:600;">${r.name}</td>
+        <td class="mono" style="color:var(--text-muted);">${r.date}</td>
+        <td class="mono">${r.nav.toFixed(4)}</td>
+        <td class="mono ${dirCls(r.rzdf)}">${fmtSigned(r.rzdf, 2, "%")}</td>
+        <td class="mono ${dirCls(r.m3)}">${fmtSigned(r.m3, 2, "%")}</td>
+        <td class="mono ${dirCls(r.y1)}">${fmtSigned(r.y1, 2, "%")}</td>
+        <td class="mono ${dirCls(r.ytd)}" style="font-weight:700;">${fmtSigned(r.ytd, 2, "%")}</td>
+        <td><button type="button" class="btn-sm" data-rank-open="${r.code}">查看</button></td>
+      </tr>
+    `).join("");
+  }
+
+  // ==================== SEARCH AUTOCOMPLETE ====================
+  function renderSearchDropdown(q) {
+    const dd = document.getElementById("protoSearchDropdown");
+    const list = document.getElementById("protoSearchList");
+    const trimmed = q.trim().toLowerCase();
+    const hits = [];
+
+    INSTRUMENTS.forEach(i => {
+      if (!trimmed || i.tsCode.toLowerCase().includes(trimmed) || i.symbol.toLowerCase().includes(trimmed) || i.name.toLowerCase().includes(trimmed) || i.tag.includes(trimmed)) {
+        hits.push({ tsCode: i.tsCode, name: i.name, tag: i.tag, tagClass: i.tagClass, note: `${i.tz.split(" ")[0]} · ${i.klinePrimaryLabel}`, targetKey: i.key });
+      }
+    });
+    SEARCH_EXTRAS.forEach(e => {
+      if (!trimmed || e.tsCode.toLowerCase().includes(trimmed) || e.name.toLowerCase().includes(trimmed) || e.note.toLowerCase().includes(trimmed)) {
+        hits.push(e);
+      }
+    });
+
+    if (hits.length === 0) {
+      list.innerHTML = `<div style="padding:14px;text-align:center;color:var(--text-muted);">未匹配到标的（可试试 000001 / 02202 / 00700 / AAPL / 830799 / 110011）</div>`;
+    } else {
+      list.innerHTML = hits.slice(0, 9).map(h => `
+        <button type="button" class="search-item" data-skey="${h.targetKey || ""}" data-sfund="${h.fundCode || ""}">
+          <div class="search-item-main">
+            <span class="tag ${h.tagClass}">${h.tag}</span>
+            <span class="search-item-name">${h.name}</span>
+            <span class="search-item-code">${h.tsCode}</span>
+          </div>
+          <span class="search-item-note">${h.note}</span>
+        </button>
+      `).join("");
+    }
+    dd.classList.add("open");
+  }
+
+  // ==================== TAB 2: ROUTING SIMULATOR ====================
+  function renderRoutingSim() {
+    const mkt = document.getElementById("simMarket").value;
+    const op = document.getElementById("simOp").value;
+    const period = document.getElementById("simPeriod").value;
+    const adjust = document.getElementById("simAdjust").value;
+    const fltMac = document.getElementById("fltMac").checked;
+    const fltEm = document.getElementById("fltEm").checked;
+    const fltSina = document.getElementById("fltSina").checked;
+    const fltTx = document.getElementById("fltTx").checked;
+
+    const hops = [];
+    let verdict = "";
+    let actualAdjust = adjust;
+    let badgeClass = "tag-ok";
+
+    const addHop = (name, status, proto, desc) => hops.push({ name, status, proto, desc });
+
+    if (mkt === "FUND") {
+      if (op.startsWith("timeshare") || op.startsWith("ticks")) {
+        addHop("能力守卫", "skip", "Off-Exchange Fund", "场外开放式基金无盘中撮合分时与逐笔成交，界面仅展示盘中估值（fundgz→sina fu_→fundmobapi）与历史净值。");
+        verdict = "返回能力边界提示（非错误态）";
+        badgeClass = "tag-gray";
+      } else {
+        const effKlt = ["101", "102", "103"].includes(period) ? period : "101";
+        addHop("1. 东方财富历史净值", fltEm ? "fail" : "hit", "api.fund.eastmoney.com/f10/lsjz",
+          fltEm ? "WAF/网络异常 → 降级至 pingzhongdata" : `拉取日净值（4位小数），${effKlt !== "101" ? "本地合成周/月净值并标 synthetic=true" : "直接输出日净值序列"}`);
+        if (fltEm) {
+          addHop("2. 东方财富 pingzhongdata", "hit", "fund.eastmoney.com/pingzhongdata/{code}.js",
+            "正则提取 Data_netWorthTrend（兜底 Data_ACWorthTrend），标示 source=pingzhongdata(净值)");
+        }
+        verdict = fltEm ? "命中 pingzhongdata(净值)" : "命中 eastmoney(净值)";
+      }
+    } else if (mkt === "ETF_FUND") {
+      if (op.startsWith("kline")) {
+        addHop("1. 新浪场内基金 K 线", fltSina ? "fail" : "hit", "sina(场内) · sh510300", fltSina ? "空响应 → 降级东财场内" : "返回场内成交 OHLCV");
+        if (fltSina) addHop("2. 东方财富场内 K 线", fltEm ? "fail" : "hit", "eastmoney(场内) · 1.510300", fltEm ? "HTTP 403 → 降级腾讯场内" : "返回场内 K 线");
+        if (fltSina && fltEm) addHop("3. 腾讯场内 K 线", fltTx ? "fail" : "hit", "tencent(场内) · sh510300", fltTx ? "失败 → 进入非重入净值兜底" : "返回场内 K 线");
+        if (fltSina && fltEm && fltTx) {
+          addHop("4. 东财真实净值直读 (已修复重入)", "hit", "fetch_official_nav_direct(/f10/lsjz → pingzhongdata)",
+            "严禁按 IsOnExchangeFund 回调 GetFundKLine！输出 synthetic=true 与 source=eastmoney-nav(净值合成)");
+          verdict = "命中真实净值兜底（无重入死循环）";
+          badgeClass = "tag-warn";
+        } else {
+          verdict = "命中场内基金 K 线源";
+        }
+      } else {
+        addHop("场内 ETF 分时/分笔", "hit", "tdx-std (同 A 股标准协议)", "场内 ETF 具备真实撮合分时与分笔成交，路由与沪深 A 股一致。");
+        verdict = "命中通达信标准协议";
+      }
+    } else if (op === "timeshare_today" || op === "timeshare_hist") {
+      const isHist = op === "timeshare_hist";
+      if (mkt === "GLOBAL") {
+        addHop("1. 东财 trends2 主域", fltEm ? "fail" : "hit", "push2his.eastmoney.com/api/qt/stock/trends2/get?secid=100.NDX",
+          fltEm ? "主域限流 EOF → 切换兜底域并记录粘性索引" : "直接返回海外指数当日分时");
+        if (fltEm) addHop("2. 东财 trends2 兜底域", "hit", "push2delay.eastmoney.com/api/qt/stock/trends2/get", "接口与字段完全一致，下次轮询直接从 push2delay 起步");
+        verdict = fltEm ? "粘性切至 push2delay" : "命中 push2his trends2";
+      } else if (mkt === "HK" || mkt === "US" || mkt === "CSI") {
+        const proto = isHist ? "tdx-mac-ex · ExTickChart(category, code, YYYYMMDD)" : "tdx-mac · MACTickCharts(market, code, 0, 1)";
+        addHop("1. 通达信 MAC / MAC Ex 分时", fltMac ? "fail" : "hit", proto,
+          fltMac ? "连接超时 → 提示重试（历史分时自带 HH:MM:SS 真实价格，无需 /1000）" : "返回分时价格、VWAP 均价与交易概览");
+        verdict = fltMac ? "主源超时（返回可重试错误）" : `命中 ${isHist ? "ExTickChart" : "MACTickCharts"}`;
+        if (fltMac) badgeClass = "tag-err";
+      } else {
+        const proto = isHist ? "tdx-std · StockHistoryTickChart" : "tdx-std · GetMinuteTimeData";
+        addHop("1. 通达信标准协议分时", "hit", proto, "协议不含时间字段，按 A 股时间轴 09:30-11:30 + 13:00-15:00 生成 240 分钟槽位");
+        verdict = `命中 ${proto}`;
+      }
+    } else if (op === "ticks_today" || op === "ticks_hist") {
+      if (mkt === "GLOBAL" || mkt === "CSI") {
+        addHop("能力守卫", "skip", "Index No Ticks", "指数品类不含逐笔方向明细，直接跳过请求。");
+        verdict = "不适用（指数无逐笔）";
+        badgeClass = "tag-gray";
+      } else {
+        const isHist = op === "ticks_hist";
+        const isEx = mkt === "HK" || mkt === "US";
+        addHop("0. 本地 SQLite 缓存检查", "skip", "tick_cache_meta (TTL=300s)", "未命中或 skipCache=true 时继续向上游拉取全量，成功后异步覆盖缓存");
+        const proto = isEx
+          ? (isHist ? "ExHistoryTransaction (cat+code+date)" : "MACTransactions 循环分页 (1000/页, 上限50,000)")
+          : (isHist ? "StockHistoryFullTransactionWithTrans" : "StockFullTransaction (600/页)");
+        addHop("1. 通达信全量分笔拉取", fltMac && isEx ? "fail" : "hit", proto,
+          "原始返回「最新→最旧」，适配层统一反转为「从早到晚」，按全量算大中小单分档与净流入");
+        verdict = fltMac && isEx ? "MAC 超时（保留上次缓存或报错）" : `命中 ${proto.split(" ")[0]}`;
+        if (fltMac && isEx) badgeClass = "tag-err";
+      }
+    } else {
+      // K-line initial or paged
+      const isPaged = op === "kline_page";
+      const isCN = mkt === "CN" || mkt === "BJ" || mkt === "ETF_STOCK";
+      const isEx = mkt === "HK" || mkt === "US" || mkt === "CSI";
+      const aggHint = period === "10" ? " [客户端由 1分×10 聚合]" : period === "120" ? " [客户端由 60分×2 聚合]" : "";
+
+      if (mkt === "GLOBAL") {
+        addHop("0. MAC 守卫", "skip", "IsGlobalIndexCode(100.*)", "跳过 MACSymbolBars（防止落入 MarketSH 返回错数据）");
+        addHop("1. 东方财富直连", fltEm ? "fail" : "hit", `eastmoney · secid=100.NDX · klt=${period}`, fltEm ? "东财不可用，海外指数无备用源" : "直接返回不复权指数 K 线");
+        actualAdjust = "none";
+        verdict = fltEm ? "全部可用源失败" : "命中东方财富直连";
+        if (fltEm) badgeClass = "tag-err";
+      } else if (isEx) {
+        const cat = mkt === "HK" ? "31(主板)/48(创业板)" : mkt === "US" ? "74" : "62";
+        let resolved = false;
+        addHop("1. 通达信 MAC Ex (ExKLine2)", fltMac ? "fail" : "hit", `tdx-mac-ex · cat=${cat} · klt=${period}${aggHint}`,
+          fltMac ? "5 秒超时 → 降级东方财富" : "ExKLine2 不支持复权参数，实际返回 none" + (adjust !== "none" ? "（UI 展示复权差异条！）" : ""));
+        if (!fltMac) { resolved = true; actualAdjust = "none"; verdict = "命中 tdx-mac-ex"; if (adjust !== "none") badgeClass = "tag-warn"; }
+        if (!resolved) {
+          const sec = mkt === "HK" ? "128.00700" : mkt === "US" ? "105.AAPL" : "90.930599";
+          addHop("2. 东方财富", fltEm ? "fail" : "hit", `eastmoney · secid=${sec} · fqt=${adjust === "qfq" ? 1 : adjust === "hfq" ? 2 : 0}`,
+            fltEm ? "WAF 403/EOF → 检查 Yahoo 守卫" : "完整支持前/后/不复权与日期游标分页");
+          if (!fltEm) { resolved = true; verdict = "命中 eastmoney"; }
+        }
+        if (!resolved) {
+          const yOk = (mkt === "HK" || mkt === "US") && period === "101" && adjust === "none";
+          if (yOk) {
+            addHop("3. Yahoo Finance 兜底", "hit", `query1.finance.yahoo.com/v8/finance/chart/${mkt === "HK" ? "0700.HK" : "AAPL"}`,
+              "满足三项守卫（港美 + 日线 101 + 不复权），支持首屏与 period2 日期分页");
+            resolved = true; actualAdjust = "none"; verdict = "命中 Yahoo Finance 不复权日线兜底"; badgeClass = "tag-warn";
+          } else {
+            addHop("3. Yahoo Finance 守卫拦截", "skip", "supports_yahoo_fallback() == false",
+              mkt === "CSI" ? "中证指数禁止走 Yahoo" : period !== "101" ? `仅日线(101)允许 Yahoo，当前 klt=${period} 跳过` : `当前请求 ${adjustLabel(adjust)}，绝不用不复权 Yahoo 静默替代`);
+            addHop("4. 新浪 / 腾讯 / 通达信标准", "skip", "不支持港美/中证", "链路终止，返回结构化失败原因");
+            verdict = "全部允许源均不可用（安全失败，不混口径）";
+            badgeClass = "tag-err";
+          }
+        }
+      } else if (isCN) {
+        let resolved = false;
+        const mCode = mkt === "BJ" ? "MarketBJ=2" : mkt === "ETF_STOCK" ? "MarketSH=1 (ETF)" : "MarketSZ=0";
+        addHop("1. 通达信 MAC 主站", fltMac ? "fail" : "hit", `tdx-mac · 0x122e · ${mCode} · klt=${period}${aggHint}`,
+          fltMac ? "5 秒超时 → 降级东方财富" : "按实际返回条数(699)推进 start 偏移，完整支持 qfq/hfq/none");
+        if (!fltMac) { resolved = true; verdict = "命中 tdx-mac"; }
+        if (!resolved) {
+          addHop("2. 东方财富", fltEm ? "fail" : "hit", `eastmoney · klt=${period} · fqt=${adjust === "qfq" ? 1 : adjust === "hfq" ? 2 : 0}`,
+            fltEm ? "WAF 断连 → 继续降级" : "返回多周期 K 线（支持 end 游标分页）");
+          if (!fltEm) { resolved = true; verdict = "命中 eastmoney"; }
+        }
+        if (!resolved && !isPaged) {
+          addHop("3. 新浪财经 (仅首屏)", fltSina ? "fail" : "hit", "sina · 固定前复权",
+            fltSina ? "空响应 → 降级腾讯" : "实际返回 qfq" + (adjust !== "qfq" ? "（UI 展示复权差异条，预警/回测不消费）" : ""));
+          if (!fltSina) { resolved = true; actualAdjust = "qfq"; verdict = "命中 sina (固定 qfq)"; if (adjust !== "qfq") badgeClass = "tag-warn"; }
+        } else if (!resolved && isPaged) {
+          addHop("3–4. 新浪 / 腾讯", "skip", "Paged 跳过", "不支持 before 日期游标，分页链跳过新浪与腾讯");
+        }
+        if (!resolved && !isPaged) {
+          addHop("4. 腾讯财经 (仅首屏)", fltTx ? "fail" : "hit", "tencent · 固定前复权",
+            fltTx ? "失败 → 降级通达信标准" : "实际返回 qfq");
+          if (!fltTx) { resolved = true; actualAdjust = "qfq"; verdict = "命中 tencent (固定 qfq)"; if (adjust !== "qfq") badgeClass = "tag-warn"; }
+        }
+        if (!resolved) {
+          addHop("5. 通达信标准协议", "hit", `tdx-std · StockKLine(${mCode})`, "主站 800 条/页翻页兜底，支持 qfq/hfq/none");
+          verdict = "命中 tdx-std 最终兜底";
+          badgeClass = "tag-warn";
+        }
+      }
+    }
+
+    const out = document.getElementById("simOutput");
+    out.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding-bottom:10px;border-bottom:1px solid var(--border-soft);">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <strong style="font-size:13.5px;">推演结论：</strong>
+          <span class="tag ${badgeClass}" style="font-size:12px;padding:2px 8px;">${verdict}</span>
+        </div>
+        <div class="mono" style="font-size:11.5px;color:var(--text-secondary);">
+          requestedAdjust=${adjust} · actualAdjust=${actualAdjust}
+          ${op === "kline_page" ? " · 混源检查: 5维全一致" : ""}
+        </div>
+      </div>
+      <div class="hop-list">
+        ${hops.map(h => `
+          <div class="hop-card ${h.status}">
+            <div>
+              <div class="hop-title">
+                <span>${h.name}</span>
+                <span class="code-chip">${h.proto}</span>
+              </div>
+              <div class="hop-desc">${h.desc}</div>
+            </div>
+            <span class="tag ${h.status === "hit" ? "tag-ok" : h.status === "fail" ? "tag-err" : "tag-gray"}">
+              ${h.status === "hit" ? "HIT ✓" : h.status === "fail" ? "FAIL ✕" : "SKIP ↷"}
+            </span>
+          </div>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  // ==================== TAB 5: ACCEPTANCE CHECKLIST ====================
+  const ACCEPTANCE_ITEMS = [
+    "标的归一与冲突测试：000001.SZ (平安银行) vs 000001.SH (上证指数)、02202.HK (万科企业) 严禁落入 002202.SZ、100.NDX 严禁落入 MarketSH。",
+    "北交所与港美股实时报价回放：腾讯 GB18030 同批解析 sh/sz/bj/r_hk（含港股无五档），新浪 GB18030 解析 gb_aapl 常规价与盘前/盘后价 [21]/[22]。",
+    "多周期 K 线与客户端聚合：1/5/15/30/60/101/102/103/104/106 及 10m(1×10)、120m(60×2) 聚合输出与旧版同样本一致。",
+    "MAC Ex 与 Yahoo 守卫回放：HK(cat=31/48)、US(cat=74)、CSI(cat=62) 正确路由；Yahoo 仅在 (HK|US) && klt==101 && adjust∈{\"\",\"none\"} 触发。",
+    "分钟线时间戳游标与 5 维混源拦截：分页中切源或实际复权变化时阻止合并并弹出同源重载按钮，无重复时间键。",
+    "当日与历史分时回放：A股标准协议 240 槽位时间轴、港美 MACTickCharts/ExTickChart、海外指数 trends2 push2his→push2delay 粘性切域。",
+    "全量分笔与 5 分钟缓存：A股/港美原始倒序在适配层反转为升序，全量分档与净流入与旧版一致；命中 SQLite 300s 缓存与强刷直取均验证。",
+    "场内/场外基金双轨验收：公布净值/盘中估值/场内成交价三口径严格分源展示；场内源全败走 fetch_official_nav_direct 无重入死循环；周/月净值合成带标识。",
+    "跨市场交易时段与夏令时：验证 A股午休、港股 12:00–13:00 午休、美股 EST/EDT 自动切换及按标的交易所交易日跨日重置预警。",
+    "真实上游只读抽查 + Windows x64 安装包验收：覆盖 9 类标的至少各 1 只，分别记录离线回放与真实网络覆盖报告。"
+  ];
+
+  function renderAcceptanceList() {
+    const el = document.getElementById("acceptanceList");
+    el.innerHTML = ACCEPTANCE_ITEMS.map((txt, idx) => `
+      <label class="check-row" id="chkRow-${idx}">
+        <input type="checkbox" data-chk="${idx}" />
+        <span><strong>#${idx + 1}</strong> ${txt}</span>
+      </label>
+    `).join("");
+    el.addEventListener("change", (e) => {
+      if (e.target.matches("input[data-chk]")) {
+        const idx = e.target.dataset.chk;
+        document.getElementById(`chkRow-${idx}`).classList.toggle("checked", e.target.checked);
+        const done = el.querySelectorAll("input:checked").length;
+        document.getElementById("checkProgressText").textContent = `${done} / ${ACCEPTANCE_ITEMS.length}`;
+      }
+    });
+  }
+
+  // ==================== EVENT BINDINGS ====================
+  // Top Design Tabs
+  document.querySelectorAll(".design-tab").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.tab;
+      state.tab = target;
+      document.querySelectorAll(".design-tab").forEach(b => b.classList.toggle("active", b.dataset.tab === target));
+      document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === `tab-${target}`));
+      if (target === "proto") {
+        if (state.appMode === "market") renderMarketDetail(); else renderFundWorkbench();
+      }
+    });
+  });
+
+  // App Mode Switch (Market vs Fund)
+  document.querySelectorAll("#appModeSwitch button").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.appMode = btn.dataset.mode;
+      document.querySelectorAll("#appModeSwitch button").forEach(b => b.classList.toggle("active", b.dataset.mode === state.appMode));
+      document.getElementById("marketWorkbench").style.display = state.appMode === "market" ? "flex" : "none";
+      document.getElementById("fundWorkbench").style.display = state.appMode === "fund" ? "flex" : "none";
+      if (state.appMode === "market") { renderWatchlist(); renderMarketDetail(); }
+      else { renderFundWorkbench(); }
+    });
+  });
+
+  // Watchlist Filter
+  document.getElementById("mktFilterBar").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-filter]");
+    if (!btn) return;
+    state.mktFilter = btn.dataset.filter;
+    document.querySelectorAll("#mktFilterBar button").forEach(b => b.classList.toggle("active", b === btn));
+    renderWatchlist();
+  });
+
+  // Watchlist Click
+  document.getElementById("watchlistBody").addEventListener("click", e => {
+    const row = e.target.closest("button[data-key]");
+    if (!row) return;
+    state.selectedKey = row.dataset.key;
+    state.quickIndexOverride = null;
+    state.forceRefreshed = false;
+    const inst = getActiveInstrument();
+    state.adjust = inst.defaultAdjust;
+    renderWatchlist();
+    renderMarketDetail();
+  });
+
+  // Quick Index Strip
+  document.getElementById("quickIndexStrip").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-qi]");
+    if (!btn) return;
+    state.quickIndexOverride = state.quickIndexOverride === btn.dataset.qi ? null : btn.dataset.qi;
+    renderWatchlist();
+    renderMarketDetail();
+  });
+
+  // Period Switch
+  document.getElementById("periodSeg").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-period]");
+    if (!btn) return;
+    state.period = btn.dataset.period;
+    state.forceRefreshed = false;
+    renderMarketDetail();
+  });
+
+  // Adjust Switch
+  document.getElementById("adjustSeg").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-adjust]");
+    if (!btn) return;
+    state.adjust = btn.dataset.adjust;
+    renderMarketDetail();
+  });
+
+  // Timeshare Date Switch
+  document.getElementById("tsDateSeg").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-ts]");
+    if (!btn) return;
+    state.tsMode = btn.dataset.ts;
+    state.forceRefreshed = false;
+    renderMarketDetail();
+  });
+
+  // Toggle Ticks / Force Refresh / Orderbook
+  document.getElementById("btnToggleTicks").addEventListener("click", () => {
+    state.ticksOpen = !state.ticksOpen;
+    renderMarketDetail();
+  });
+  document.getElementById("btnForceRefresh").addEventListener("click", () => {
+    state.forceRefreshed = true;
+    renderMarketDetail();
+  });
+  document.getElementById("btnOrderbook").addEventListener("click", () => {
+    state.orderbookOpen = !state.orderbookOpen;
+    document.getElementById("obPopover").classList.toggle("open", state.orderbookOpen);
+  });
+  document.getElementById("obCloseBtn").addEventListener("click", () => {
+    state.orderbookOpen = false;
+    document.getElementById("obPopover").classList.remove("open");
+  });
+
+  // Failover Simulation Strip
+  document.getElementById("simScenarioSeg").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-sim]");
+    if (!btn) return;
+    state.simScenario = btn.dataset.sim;
+    document.querySelectorAll("#simScenarioSeg button").forEach(b => {
+      b.classList.remove("active", "warn-active");
+      if (b === btn) b.classList.add(state.simScenario === "normal" ? "active" : "warn-active");
+    });
+    if (state.simScenario === "trends_delay") {
+      state.appMode = "market";
+      state.selectedKey = "GLOBAL:index:100.NDX";
+      state.quickIndexOverride = null;
+      state.period = "timeshare";
+    } else if (state.simScenario === "yahoo_fallback") {
+      state.appMode = "market";
+      state.selectedKey = "HK:stock:00700";
+      state.quickIndexOverride = null;
+      state.period = "101";
+      state.adjust = "none";
+    }
+    document.querySelectorAll("#appModeSwitch button").forEach(b => b.classList.toggle("active", b.dataset.mode === state.appMode));
+    document.getElementById("marketWorkbench").style.display = state.appMode === "market" ? "flex" : "none";
+    document.getElementById("fundWorkbench").style.display = state.appMode === "fund" ? "flex" : "none";
+    renderWatchlist();
+    renderMarketDetail();
+  });
+
+  document.getElementById("chartNoticeAction").addEventListener("click", () => {
+    state.simScenario = "mac_fallback";
+    document.querySelectorAll("#simScenarioSeg button").forEach(b => {
+      b.classList.remove("active", "warn-active");
+      if (b.dataset.sim === "mac_fallback") b.classList.add("warn-active");
+    });
+    renderMarketDetail();
+  });
+
+  // Search box
+  const searchInput = document.getElementById("protoSearchInput");
+  searchInput.addEventListener("focus", () => renderSearchDropdown(searchInput.value));
+  searchInput.addEventListener("input", () => renderSearchDropdown(searchInput.value));
+  document.addEventListener("mousedown", e => {
+    if (!document.getElementById("searchWrap").contains(e.target)) {
+      document.getElementById("protoSearchDropdown").classList.remove("open");
+    }
+  });
+  document.getElementById("protoSearchList").addEventListener("click", e => {
+    const item = e.target.closest("button[data-skey]");
+    if (!item) return;
+    document.getElementById("protoSearchDropdown").classList.remove("open");
+    searchInput.value = "";
+    if (item.dataset.sfund) {
+      state.appMode = "fund";
+      state.fundLeftTab = "follow";
+      state.selectedFundCode = item.dataset.sfund;
+      document.querySelectorAll("#appModeSwitch button").forEach(b => b.classList.toggle("active", b.dataset.mode === "fund"));
+      document.getElementById("marketWorkbench").style.display = "none";
+      document.getElementById("fundWorkbench").style.display = "flex";
+      renderFundWorkbench();
+    } else if (item.dataset.skey) {
+      state.appMode = "market";
+      state.selectedKey = item.dataset.skey;
+      state.quickIndexOverride = null;
+      const inst = getActiveInstrument();
+      state.adjust = inst.defaultAdjust;
+      document.querySelectorAll("#appModeSwitch button").forEach(b => b.classList.toggle("active", b.dataset.mode === "market"));
+      document.getElementById("marketWorkbench").style.display = "flex";
+      document.getElementById("fundWorkbench").style.display = "none";
+      renderWatchlist();
+      renderMarketDetail();
+    }
+  });
+
+  // Fund controls
+  document.getElementById("fundLeftTabSeg").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-ftab]");
+    if (!btn) return;
+    state.fundLeftTab = btn.dataset.ftab;
+    document.querySelectorAll("#fundLeftTabSeg button").forEach(b => b.classList.toggle("active", b === btn));
+    renderFundWorkbench();
+  });
+  document.getElementById("fundWatchlistBody").addEventListener("click", e => {
+    const row = e.target.closest("button[data-fcode]");
+    if (!row) return;
+    state.selectedFundCode = row.dataset.fcode;
+    state.fundLeftTab = "follow";
+    state.fundNavFallbackSim = false;
+    document.querySelectorAll("#fundLeftTabSeg button").forEach(b => b.classList.toggle("active", b.dataset.ftab === "follow"));
+    renderFundWorkbench();
+  });
+  document.getElementById("fundPeriodSeg").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-fperiod]");
+    if (!btn) return;
+    state.fundPeriod = btn.dataset.fperiod;
+    renderFundWorkbench();
+  });
+  document.getElementById("btnFundNavFallbackSim").addEventListener("click", () => {
+    state.fundNavFallbackSim = !state.fundNavFallbackSim;
+    renderFundWorkbench();
+  });
+  document.getElementById("rankMarketSeg").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-rmkt]");
+    if (!btn) return;
+    state.rankMkt = btn.dataset.rmkt;
+    document.querySelectorAll("#rankMarketSeg button").forEach(b => b.classList.toggle("active", b === btn));
+    renderFundRanking();
+  });
+  document.getElementById("rankSortSeg").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-rsort]");
+    if (!btn) return;
+    state.rankSort = btn.dataset.rsort;
+    document.querySelectorAll("#rankSortSeg button").forEach(b => b.classList.toggle("active", b === btn));
+    renderFundRanking();
+  });
+  document.getElementById("fundRankTbody").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-rank-open]");
+    if (!btn) return;
+    const match = FUNDS.find(f => f.code === btn.dataset.rankOpen) || FUNDS[0];
+    state.selectedFundCode = match.code;
+    state.fundLeftTab = "follow";
+    document.querySelectorAll("#fundLeftTabSeg button").forEach(b => b.classList.toggle("active", b.dataset.ftab === "follow"));
+    renderFundWorkbench();
+  });
+
+  // Tab 2 Routing Simulator events
+  ["simMarket", "simOp", "simPeriod", "simAdjust", "fltMac", "fltEm", "fltSina", "fltTx"].forEach(id => {
+    document.getElementById(id).addEventListener("change", renderRoutingSim);
+  });
+
+  // Responsive canvas redraw
+  window.addEventListener("resize", () => {
+    if (state.tab === "proto") {
+      if (state.appMode === "market") renderMarketDetail();
+      else renderFundWorkbench();
+    }
+  });
+
+  // Initial mount
+  renderWatchlist();
+  renderMarketDetail();
+  renderRoutingSim();
+  renderAcceptanceList();
+})();
+</script>
+</body>
+</html>
