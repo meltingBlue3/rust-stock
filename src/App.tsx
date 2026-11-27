@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -87,6 +87,8 @@ import {
   type TimeshareViewState,
 } from "./timeshare.ts";
 import "./App.css";
+
+const FundWorkbench = lazy(() => import("./components/FundWorkbench.tsx"));
 
 const quantityFormat = new Intl.NumberFormat("zh-CN");
 const levelNames = ["一", "二", "三", "四", "五"];
@@ -212,6 +214,9 @@ function OrderBookPopover({
 }
 
 function App() {
+  const [mode, setMode] = useState<"stock" | "fund">("stock");
+  const [fundOpened, setFundOpened] = useState(false);
+  const fundSearchInputRef = useRef<HTMLInputElement>(null);
   const [workspaceReady, setWorkspaceReady] = useState(false);
   const [startupError, setStartupError] = useState("");
   const [startupAttempt, setStartupAttempt] = useState(0);
@@ -802,6 +807,7 @@ function App() {
         "focus-alert-instrument",
         async (event) => {
           const { tsCode, instrumentKey: payloadKey, eventId } = event.payload;
+          setMode("stock");
           setCloseModalOpen(false);
           setAlertModalOpen(false);
 
@@ -873,7 +879,7 @@ function App() {
   // Debounced A-share search autocomplete via Rust `search_instruments`.
   useEffect(() => {
     const trimmed = query.trim();
-    if (!workspaceReady || !trimmed) {
+    if (mode !== "stock" || !workspaceReady || !trimmed) {
       setSearchResults([]);
       setSearchResultsQuery("");
       setSearchHighlight(0);
@@ -905,7 +911,7 @@ function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [query, workspaceReady]);
+  }, [mode, query, workspaceReady]);
 
   // Global "/" & Ctrl+K shortcuts, Escape dismiss, and click-outside handlers.
   useEffect(() => {
@@ -918,8 +924,9 @@ function App() {
         ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k")
       ) {
         event.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
+        const input = mode === "fund" ? fundSearchInputRef.current : searchInputRef.current;
+        input?.focus();
+        input?.select();
       } else if (event.key === "Escape") {
         setOrderbookOpen(false);
         setSearchOpen(false);
@@ -954,7 +961,7 @@ function App() {
       window.removeEventListener("keydown", handleKeyDown);
       document.removeEventListener("mousedown", handlePointerDown);
     };
-  }, [orderbookOpen, searchOpen, closeBusy]);
+  }, [mode, orderbookOpen, searchOpen, closeBusy]);
 
   // Resizable watchlist splitter drag handlers.
   const startWatchlistResize = (event: React.MouseEvent<HTMLDivElement>) => {
@@ -1567,10 +1574,16 @@ function App() {
             <i />
           </span>
           <span className="brand-name">Rust Stock</span>
-          <span className="brand-scope">多市场行情工作台</span>
         </div>
 
-        <div className="search-wrap" ref={searchWrapRef}>
+        <div className="workbench-mode" role="group" aria-label="工作台模式">
+          <button type="button" aria-pressed={mode === "stock"} onClick={() => setMode("stock")}>股票 · 指数 · ETF</button>
+          <button type="button" aria-pressed={mode === "fund"} onClick={() => {
+            setFundOpened(true);
+            setMode("fund");
+          }}>基金</button>
+        </div>
+        {mode === "stock" ? <div className="search-wrap" ref={searchWrapRef}>
           <form
             className="search-form"
             onSubmit={(event) => {
@@ -1695,10 +1708,10 @@ function App() {
               )}
             </div>
           ) : null}
-        </div>
+        </div> : null}
 
-        <div className="header-meta">
-          {activeInstrument ? (
+        <div className={`header-meta ${mode === "fund" ? "fund-header-meta" : ""}`}>
+          {activeInstrument && mode === "stock" ? (
             <span
               className={`header-session-pill ${activeSession?.phase ?? "closed"}`}
               title={activeSession
@@ -1723,6 +1736,7 @@ function App() {
             }`}
             disabled={!activeInstrument}
             onClick={() => {
+              setMode("stock");
               setAlertError("");
               setAlertNotice("");
               setAlertModalOpen(true);
@@ -1741,11 +1755,12 @@ function App() {
           >
             ▾ 隐藏至托盘
           </button>
-          <span className="header-tag mono">{headerStatusText}</span>
+          {mode === "stock" ? <span className="header-tag mono">{headerStatusText}</span> : null}
         </div>
       </header>
 
       {/* Main 2-Column Workbench */}
+      <Activity mode={mode === "stock" ? "visible" : "hidden"}>
       <main className="workbench">
         {/* Left Watchlist Pane */}
         <aside
@@ -2450,6 +2465,15 @@ function App() {
           )}
         </section>
       </main>
+      </Activity>
+
+      {fundOpened ? (
+        <Activity mode={mode === "fund" ? "visible" : "hidden"}>
+          <Suspense fallback={<main className="workbench" role="status">正在打开基金工作台…</main>}>
+            <FundWorkbench searchInput={fundSearchInputRef} />
+          </Suspense>
+        </Activity>
+      ) : null}
 
       {displayInstrument ? (
         <AlertModal

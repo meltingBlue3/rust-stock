@@ -1,0 +1,417 @@
+.fund-workbench {
+  gap: 1px;
+  background: var(--border);
+}
+
+.fund-sidebar {
+  flex: 0 0 240px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-bg);
+}
+
+.fund-side-tools {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  background: var(--panel-subtle);
+  border-bottom: 1px solid var(--border);
+}
+
+.fund-segment {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: stretch;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-subtle);
+}
+
+.fund-segment button {
+  flex: 1;
+  border: 0;
+  border-radius: 4px;
+  padding: 5px 9px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.fund-segment button:hover:not(:disabled) {
+  background: var(--panel-hover);
+}
+
+.fund-segment button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--panel-active);
+  font-weight: 650;
+}
+
+.fund-segment button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.fund-search {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  min-height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel-bg);
+}
+
+.fund-search:focus-within {
+  border-color: var(--accent);
+}
+
+.fund-search input {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 0;
+  color: var(--text);
+  outline: none;
+  border: 0;
+  background: transparent;
+}
+
+.fund-search button, .fund-name-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.fund-search button {
+  min-width: 22px;
+  font-size: 18px;
+}
+
+.fund-list {
+  min-height: 0;
+  overflow: auto;
+}
+
+.fund-list-item {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  padding: 10px 14px;
+  border: 0;
+  border-inline-start: 3px solid transparent;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--panel-bg);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+}
+
+.fund-list-item:hover {
+  background: var(--panel-hover);
+}
+
+.fund-list-item[aria-current="true"] {
+  border-inline-start-color: var(--accent);
+  background: var(--panel-active);
+}
+
+.fund-list-item > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fund-list-item > span, .fund-subline {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.fund-main {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  background: var(--canvas-bg);
+}
+
+.fund-detail, .fund-ranking {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  min-height: 510px;
+  padding: 14px;
+}
+
+.fund-detail-head, .fund-welcome {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+
+.fund-detail-head h1, .fund-welcome h1 {
+  margin: 0;
+  font-size: 20px;
+}
+
+.fund-welcome {
+  align-items: flex-start;
+  justify-content: center;
+  flex-direction: column;
+  margin: 14px;
+}
+
+.fund-welcome p {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.fund-subline, .fund-head-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fund-subline {
+  margin-top: 4px;
+}
+
+.fund-head-actions {
+  justify-content: flex-end;
+}
+
+.fund-head-actions select {
+  padding: 5px 7px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel-bg);
+  color: var(--text);
+}
+
+.fund-follow {
+  white-space: nowrap;
+}
+
+.fund-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.fund-metric {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-bg);
+}
+
+.fund-metric.estimate {
+  border-color: var(--warn-border);
+  background: #fffdf7;
+}
+
+.fund-metric.exchange {
+  border-color: #bfd4ee;
+  background: #f8fbff;
+}
+
+.fund-metric h2, .fund-section-head h2 {
+  margin: 0;
+  font-size: 13px;
+}
+
+.fund-metric-value {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 3px 0;
+}
+
+.fund-metric-value strong {
+  font-size: 24px;
+}
+
+.fund-metric-source, .fund-metric-detail, .fund-section-head > span, .fund-chart-meta {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.fund-detail-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(270px, 31%);
+  flex: 1;
+  min-height: 0;
+  gap: 12px;
+}
+
+.fund-series, .fund-history {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-bg);
+}
+
+.fund-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-height: 40px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.fund-chart-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.fund-synthetic {
+  padding: 2px 5px;
+  border-radius: 4px;
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  font-weight: 650;
+}
+
+.fund-chart {
+  flex: 1;
+  min-height: 0;
+}
+
+.fund-table-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.fund-ranking > .fund-table-scroll {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-bg);
+}
+
+.fund-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.fund-table th {
+  position: sticky;
+  top: 0;
+  background: var(--panel-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.fund-table th, .fund-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.fund-table th:first-child, .fund-table td:first-child,
+.fund-ranking .fund-table th:nth-child(2), .fund-ranking .fund-table td:nth-child(2) {
+  text-align: left;
+}
+
+.fund-table tr:hover td {
+  background: var(--panel-hover);
+}
+
+.fund-name-link:hover {
+  text-decoration: underline;
+}
+
+.fund-pagination {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  background: var(--panel-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.fund-history .fund-pagination {
+  margin-top: auto;
+  border-top: 1px solid var(--border-soft);
+}
+
+.fund-status, .fund-error {
+  margin: 0;
+  padding: 12px 14px;
+  color: var(--text-secondary);
+}
+
+.fund-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1050px) {
+  .fund-sidebar {
+    flex-basis: 200px;
+  }
+}
+
+@media (max-width: 900px) {
+  .fund-detail {
+    height: auto;
+  }
+
+  .fund-detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .fund-series {
+    min-height: 285px;
+  }
+
+  .fund-history {
+    max-height: 340px;
+  }
+}
+
+@media (max-width: 760px) {
+  .fund-workbench {
+    flex-direction: row;
+  }
+
+  .fund-sidebar {
+    flex-basis: 178px;
+  }
+
+  .fund-side-tools, .fund-detail, .fund-ranking {
+    padding: 10px;
+  }
+}

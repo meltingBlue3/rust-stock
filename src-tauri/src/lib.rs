@@ -1,6 +1,8 @@
 pub mod alerts;
 mod commands;
 pub mod eastmoney;
+mod fund;
+mod fund_kline;
 pub mod instrument;
 pub mod kline;
 pub mod kline_router;
@@ -83,6 +85,7 @@ pub fn run() {
             app.manage(commands::AppState {
                 database_path: database_path.clone(),
                 quote_client: quote_client.clone(),
+                fund_client: fund::client()?,
                 kline_router,
                 timeshare_router,
                 tick_router,
@@ -133,6 +136,14 @@ pub fn run() {
             commands::kline_page,
             commands::timeshare_series,
             commands::tick_transactions,
+            commands::search_funds,
+            commands::fund_ranking,
+            commands::fund_quote_snapshot,
+            commands::fund_kline,
+            commands::fund_history_nav,
+            commands::list_followed_funds,
+            commands::follow_fund,
+            commands::unfollow_fund,
             commands::follow_stock,
             commands::unfollow_stock,
             commands::list_alerts,

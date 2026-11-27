@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-**Phase 0、Phase 1（1A/1B）、Phase 2、Phase 3A（多市场标的体系与跨时区预警）、Phase 3B（10 周期多周期 K 线与跨市场历史 K 线）与 Phase 3C（当日/历史/多日分时图、分笔升序归一、大中小单净流入与 SQLite 5 分钟缓存）已完成代码、离线回放测试、前端构建与真实上游只读抽查；下一项推进 Phase 3D（场内/场外基金双轨体系与 Phase 3 终验打包）。**
+**Phase 0、Phase 1、Phase 2 与 Phase 3A–3D 已实现。Phase 3D 完成基金工作台、离线回放与九类标的真实上游只读抽查。安装版验证与上游限制见 [README 验收记录](../README.md#7-phase-3d-基金工作台与-phase-3-上游验收2026-11-28)。**
 
 - **Phase 0**：已有 Windows x64 安装包、`002241.SZ` 的腾讯实时报价、同一份 GB18030 样本的新旧回放，以及 SQLite 自选添加、移除和重启恢复。
 - **Phase 1A**：已在 Rust 实现通达信 MAC（`KMSG_MACSYMBOLBARS = 0x122e`）日 K 协议编码、响应头与 zlib 解压解析、按实际返回条数（699 根）推进 `start` 偏移分页及前复权 / 不复权支持。基于基准提交 `b8535cbb0f876c51f8e2f0b5e24736357de4faef` 与锁定 `gotdx v0.0.0-20261104115407-efb26be10d62`，已完成 `002241.SZ` 最近一页（800 根）与更早一页（400 根）共 1,200 根前复权日 K 的离线逐条对照与真实上游只读抽查。 [验收记录](../README.md#旧版回放和上游检查) · [MAC 日 K 实现](../src-tauri/src/tdx_mac.rs)
@@ -43,7 +43,7 @@
   - 交付安装包：`src-tauri/target/release/bundle/nsis/Rust Stock_0.1.0_x64-setup.exe`（2.94 MiB）。
 - **人工安装版终验清单**：运行上述 NSIS 安装包完成「搜索沪深 A 股 → 加入多只自选 → 查看日 K 与向左翻历史 → 创建价位预警（或测试通知）→ 隐藏至托盘 → 收到 Windows 原生通知 → 点击通知/托盘定位回到目标标的 → 确认退出停止监控」。
 
-### Phase 3 行情扩展（3A / 3B / 3C 已完成，下一步推进 3D）
+### Phase 3 行情扩展（3A–3D）
 
 按 [重写 Spec](GO-STOCK-REWRITE-SPEC.md) 与 [Phase 3 设计规则](design/PHASE3-DESIGN.md)（[交互原型与路由推演器](design/phase3-market-expansion.html)）分 3A–3D 四批推进：
 
@@ -63,6 +63,9 @@
   - 领域路由、资金分档与 SQLite 5 分钟缓存：[timeshare.rs](../src-tauri/src/timeshare.rs)、[ticks.rs](../src-tauri/src/ticks.rs)、[commands.rs](../src-tauri/src/commands.rs)（`timeshare_series` & `tick_transactions`），支持超大/大/中/小单 4 档统计、分钟对齐累计净流入、50,000 笔上限、5 分钟 SQLite 缓存与「⚡ 强刷直取」原子覆盖。
   - 前端分时分笔工作台：[timeshare.ts](../src/timeshare.ts)、[TimesharePanel.tsx](../src/components/TimesharePanel.tsx)、[DailyKlineChart.tsx](../src/components/DailyKlineChart.tsx)、[App.tsx](../src/App.tsx)（切换「分时」保留已加载 K 线状态、当日/历史/3日/5日模式、高分屏 Canvas 三联图含午休与跨日分隔、右侧可折叠分笔与大单筛选表、盘中 10s 自动增量刷新与指数无分笔提示）。
   - 验收详情见 [README Phase 3C 验收记录](../README.md#6-phase-3c-分时图与分笔成交验收2026-11-27)。
-- **Phase 3D（下一项）**：场内/场外基金搜索、估算净值 3 级链、场内非重入净值兜底与独立基金工作台（`followed_funds`），以及 Phase 3 全市场安装版终验。
+- **Phase 3D（基金双轨与终验打包）**：
+  - [基金搜索与报价](../src-tauri/src/fund.rs)接入东方财富基金搜索、开放式与场内排行、`fundgz → sina fu_ → fundmobapi` 估值链和 `followed_funds` 软删除持久化。
+  - [基金趋势路由](../src-tauri/src/fund_kline.rs)依次尝试新浪、东方财富和腾讯场内行情，全部失败后直读公布净值。场外趋势与基金历史净值直读 `/f10/lsjz → pingzhongdata`，按交易日期生成日、ISO 周与月序列。
+  - [基金工作台](../src/components/FundWorkbench.tsx)提供三种报价的来源与有效时间、基金关注、排行榜、单位与累计净值、历史翻页及合成标识。九类标的抽查结果与 Windows 安装记录见 [README](../README.md#7-phase-3d-基金工作台与-phase-3-上游验收2026-11-28)。
 
 阶段验收记录应给出运行命令、固定输入、实际数据源和通过结果。上游异常与离线测试结果分别记录，方便下次接续。

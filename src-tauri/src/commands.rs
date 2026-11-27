@@ -10,6 +10,8 @@ use tokio::sync::{Notify, watch};
 
 use crate::{
     alerts::{self, AlertEvent, AlertRuleType, CreateAlertInput, PriceAlert},
+    fund::{self, Fund, RankingMarket, RankingPage, RankingSort, Snapshot},
+    fund_kline::{self, FundPeriod, FundSeries, HistoryPage},
     instrument::{Instrument, SAMPLE},
     kline::{KlineCutoff, KlinePeriod, resolve_effective_adjust},
     kline_router::KlineRouter,
@@ -24,6 +26,7 @@ use crate::{
 pub(crate) struct AppState {
     pub database_path: PathBuf,
     pub quote_client: reqwest::Client,
+    pub fund_client: reqwest::Client,
     pub kline_router: Arc<KlineRouter>,
     pub timeshare_router: Arc<TimeshareRouter>,
     pub tick_router: Arc<TickRouter>,
@@ -365,6 +368,108 @@ pub(crate) async fn tick_transactions(
             holidays.as_ref(),
         )
         .await
+}
+
+#[tauri::command]
+pub(crate) async fn search_funds(
+    query: String,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<Fund>, String> {
+    fund::search(&state.fund_client, &query, limit.unwrap_or(12)).await
+}
+
+#[tauri::command]
+pub(crate) async fn fund_ranking(
+    market: RankingMarket,
+    sort: RankingSort,
+    ascending: Option<bool>,
+    page: Option<usize>,
+    size: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<RankingPage, String> {
+    fund::ranking(
+        &state.fund_client,
+        market,
+        sort,
+        ascending.unwrap_or(false),
+        page.unwrap_or(1),
+        size.unwrap_or(20),
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn fund_quote_snapshot(
+    code: String,
+    state: State<'_, AppState>,
+) -> Result<Snapshot, String> {
+    fund::snapshot(&state.fund_client, &code).await
+}
+
+#[tauri::command]
+pub(crate) async fn fund_kline(
+    code: String,
+    period: FundPeriod,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<FundSeries, String> {
+    fund_kline::series(&state.fund_client, &code, period, limit.unwrap_or(30)).await
+}
+
+#[tauri::command]
+pub(crate) async fn fund_history_nav(
+    code: String,
+    before: Option<chrono::NaiveDate>,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<HistoryPage, String> {
+    fund_kline::history(&state.fund_client, &code, before, limit.unwrap_or(15)).await
+}
+
+#[tauri::command]
+pub(crate) async fn list_followed_funds(state: State<'_, AppState>) -> Result<Vec<Fund>, String> {
+    with_database(state.database_path.clone(), |connection| {
+        Ok(fund::list(connection)?)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn follow_fund(
+    code: String,
+    name: String,
+    fund_type: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<Fund>, String> {
+    let fund = Fund::new(&code, &name, &fund_type)?;
+    if fund.name.is_empty() {
+        return Err("基金名称不能为空。".into());
+    }
+    with_database(state.database_path.clone(), move |connection| {
+        let transaction = connection.transaction()?;
+        fund::follow(&transaction, &fund)?;
+        let funds = fund::list(&transaction)?;
+        transaction.commit()?;
+        Ok(funds)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn unfollow_fund(
+    code: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<Fund>, String> {
+    let code = fund::validated_code(&code)?.to_owned();
+    with_database(state.database_path.clone(), move |connection| {
+        let transaction = connection.transaction()?;
+        fund::unfollow(&transaction, &code)?;
+        let funds = fund::list(&transaction)?;
+        transaction.commit()?;
+        Ok(funds)
+    })
+    .await
 }
 
 #[tauri::command]

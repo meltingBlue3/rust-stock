@@ -54,6 +54,44 @@ fn build_request(client: &Client, codes_csv: &str, timestamp: u64) -> reqwest::R
         .build()
 }
 
+pub(crate) async fn fetch_fund_record(client: &Client, code: &str) -> Result<Vec<String>, String> {
+    let response = client
+        .get(format!("https://hq.sinajs.cn/list={code}"))
+        .header(header::REFERER, REFERER)
+        .header(header::USER_AGENT, USER_AGENT)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| format!("新浪基金行情请求失败：{}", error.without_url()))?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| error.without_url().to_string())?;
+    parse_fund_record(&bytes, code).ok_or_else(|| "新浪未返回有效的基金行情。".into())
+}
+
+pub(crate) fn parse_fund_record(bytes: &[u8], code: &str) -> Option<Vec<String>> {
+    let text = GB18030.decode_without_bom_handling_and_without_replacement(bytes)?;
+    let (key, value) = text.trim().split_once('=')?;
+    if key.trim_end().strip_prefix("var hq_str_")? != code {
+        return None;
+    }
+    let quoted = value
+        .trim()
+        .trim_end_matches(';')
+        .strip_prefix('"')?
+        .strip_suffix('"')?;
+    if quoted.is_empty() {
+        return None;
+    }
+    Some(
+        quoted
+            .split(',')
+            .map(|field| field.trim().to_owned())
+            .collect(),
+    )
+}
+
 pub async fn fetch(client: &Client, instrument: &Instrument) -> Result<Quote, String> {
     if instrument.market != "US" {
         return Err(SinaQuoteError::UnsupportedMarket.to_string());
