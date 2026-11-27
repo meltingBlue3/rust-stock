@@ -1,0 +1,1518 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Rust Stock Phase 2 原型 · 价位预警与托盘通知链路</title>
+<style>
+  :root {
+    --font-sans: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
+
+    --desktop-bg: radial-gradient(circle at 18% 22%, #1d3a5c 0%, #10233a 46%, #0b1625 100%);
+    --header-bg: #12243a;
+    --header-surface: #1e3550;
+    --header-border: #304b69;
+    --header-text: #f3f7fc;
+    --header-muted: #a6bdd6;
+
+    --canvas-bg: #eef2f7;
+    --panel-bg: #ffffff;
+    --panel-subtle: #f7f9fc;
+    --panel-hover: #f2f6fb;
+    --panel-active: #eaf2fc;
+
+    --border: #d8e1eb;
+    --border-soft: #e8eef4;
+    --text: #152536;
+    --text-secondary: #4c6075;
+    --text-muted: #728599;
+
+    --accent: #1756a5;
+    --accent-hover: #124587;
+    --accent-soft: #edf4fc;
+
+    --up: #c82534;
+    --up-soft: #fdf1f2;
+    --up-border: #f5c2c7;
+    --down: #077b52;
+    --down-soft: #edf9f4;
+    --down-border: #b5e7d3;
+
+    --warn-text: #9a5204;
+    --warn-bg: #fff8eb;
+    --warn-border: #f2cf8d;
+    --warn-dot: #d97706;
+    --ok-text: #0f6b47;
+    --ok-bg: #ecf9f3;
+    --ok-border: #b3e5cf;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    color: var(--text);
+    background: #0d1826;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; border: none; background: none; padding: 0; }
+  button:disabled { cursor: not-allowed; opacity: 0.5; }
+  .num { font-variant-numeric: tabular-nums; }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .up { color: var(--up); }
+  .down { color: var(--down); }
+
+  /* ===== STAGE & TOP PROTOTYPE BAR ===== */
+  .stage {
+    height: 100vh;
+    width: 100vw;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .proto-bar {
+    height: 40px;
+    flex: 0 0 40px;
+    background: #0b1522;
+    border-bottom: 1px solid #1e324a;
+    color: #d6e4f3;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    gap: 12px;
+    z-index: 40;
+  }
+
+  .proto-left, .proto-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .proto-title {
+    font-weight: 700;
+    color: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    white-space: nowrap;
+  }
+  .proto-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #38bdf8;
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.2);
+  }
+
+  .stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: #132235;
+    border: 1px solid #243a54;
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 11.5px;
+  }
+
+  .step-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    color: #8ea8c6;
+    white-space: nowrap;
+  }
+  .step-chip.current {
+    background: #1e4675;
+    color: #ffffff;
+    font-weight: 600;
+  }
+  .step-chip.done {
+    background: #0e4a35;
+    color: #a7f3d0;
+    font-weight: 600;
+  }
+  .step-arrow { color: #476280; }
+
+  .proto-btn {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 5px;
+    border: 1px solid #2d4665;
+    background: #16283e;
+    color: #dce8f6;
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .proto-btn:hover:not(:disabled) {
+    background: #213a58;
+    border-color: #466992;
+  }
+  .proto-btn.primary {
+    background: #b45309;
+    border-color: #d97706;
+    color: #fffbeb;
+    font-weight: 600;
+  }
+  .proto-btn.primary:hover:not(:disabled) {
+    background: #92400e;
+  }
+
+  /* ===== SIMULATED WINDOWS DESKTOP ===== */
+  .desktop-area {
+    flex: 1;
+    min-height: 0;
+    background: var(--desktop-bg);
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 18px 22px 58px;
+    overflow: hidden;
+  }
+
+  /* Empty desktop backdrop card shown when Rust Stock is hidden to tray */
+  .tray-backdrop {
+    position: absolute;
+    inset: 0 0 44px 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    color: #d8e6f5;
+    text-align: center;
+    padding: 24px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.22s ease;
+  }
+  .tray-backdrop.visible {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .tray-backdrop-card {
+    max-width: 500px;
+    background: rgba(15, 29, 46, 0.84);
+    border: 1px solid rgba(125, 166, 214, 0.28);
+    backdrop-filter: blur(10px);
+    border-radius: 12px;
+    padding: 24px 28px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+  }
+  .tray-backdrop-card h2 {
+    margin: 0 0 8px;
+    font-size: 17px;
+    color: #ffffff;
+  }
+  .tray-backdrop-card p {
+    margin: 0 0 16px;
+    font-size: 13px;
+    line-height: 1.65;
+    color: #b4cae2;
+  }
+  .tray-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.16);
+    border: 1px solid rgba(52, 211, 153, 0.38);
+    color: #a7f3d0;
+    font-size: 12px;
+    font-weight: 600;
+    margin-bottom: 14px;
+  }
+  .pulse-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #34d399;
+    animation: pulse 1.6s infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.45; transform: scale(0.8); }
+  }
+  .tray-backdrop-actions {
+    display: flex;
+    justify-content: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  /* ===== RUST STOCK DESKTOP WINDOW ===== */
+  .app-window {
+    width: min(1240px, 100%);
+    height: min(740px, 100%);
+    background: var(--canvas-bg);
+    border-radius: 9px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.12);
+    position: relative;
+    transition: transform 0.24s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.2s ease;
+    transform-origin: bottom right;
+  }
+  .app-window.hidden-to-tray {
+    opacity: 0;
+    transform: translate(32%, 38%) scale(0.22);
+    pointer-events: none;
+  }
+
+  /* Native-like Windows Titlebar */
+  .win-titlebar {
+    height: 30px;
+    flex: 0 0 30px;
+    background: #0d1b2d;
+    color: #b4cae2;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-left: 12px;
+    font-size: 11.5px;
+    user-select: none;
+  }
+  .win-controls {
+    display: flex;
+    align-items: stretch;
+    height: 100%;
+  }
+  .win-ctrl-btn {
+    width: 40px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #c2d4e8;
+    font-size: 13px;
+  }
+  .win-ctrl-btn:hover { background: rgba(255, 255, 255, 0.1); color: #ffffff; }
+  .win-ctrl-btn.close:hover { background: #c42b1c; color: #ffffff; }
+  .win-ctrl-btn.tray-quick {
+    width: auto;
+    padding: 0 10px;
+    gap: 5px;
+    font-size: 11.5px;
+    color: #93c5fd;
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .win-ctrl-btn.tray-quick:hover { background: #1d3c61; color: #ffffff; }
+
+  /* App Header (Matches real Phase 1B workbench) */
+  .app-header {
+    height: 46px;
+    flex: 0 0 46px;
+    background: var(--header-bg);
+    color: var(--header-text);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    gap: 14px;
+    border-bottom: 1px solid #0b1726;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .brand-mark {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    background: #245b9d;
+    display: inline-flex;
+    align-items: flex-end;
+    justify-content: center;
+    gap: 2px;
+    padding: 4px;
+  }
+  .brand-mark i { display: block; width: 3px; border-radius: 1px; background: #eef5ff; }
+  .brand-mark i:nth-child(1) { height: 5px; }
+  .brand-mark i:nth-child(2) { height: 9px; }
+  .brand-mark i:nth-child(3) { height: 12px; }
+  .brand-name { font-size: 14.5px; font-weight: 700; }
+  .brand-scope {
+    font-size: 11.5px;
+    color: #9cb5d0;
+    padding-left: 8px;
+    border-left: 1px solid #2b4462;
+  }
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .header-pill {
+    font-size: 11.5px;
+    color: #c8dcf1;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 4px;
+    padding: 3px 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .header-pill.alert-on {
+    background: rgba(217, 119, 6, 0.22);
+    border-color: rgba(251, 191, 36, 0.45);
+    color: #fde68a;
+  }
+
+  /* Main 2-Column Workbench */
+  .workbench {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    background: var(--canvas-bg);
+  }
+
+  .watchlist-pane {
+    width: 268px;
+    flex: 0 0 268px;
+    background: #ffffff;
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+  }
+  .watchlist-head {
+    height: 38px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--border-soft);
+    font-weight: 700;
+  }
+  .watchlist-cols {
+    height: 26px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 58px 62px;
+    align-items: center;
+    padding: 0 12px;
+    font-size: 11px;
+    color: var(--text-muted);
+    background: var(--panel-subtle);
+    border-bottom: 1px solid var(--border);
+  }
+  .watchlist-cols span:nth-child(2),
+  .watchlist-cols span:nth-child(3) { text-align: right; }
+
+  .watchlist-list { flex: 1; overflow-y: auto; }
+  .watch-row {
+    width: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 58px 62px;
+    align-items: center;
+    gap: 4px;
+    padding: 9px 12px;
+    text-align: left;
+    border-bottom: 1px solid var(--border-soft);
+    border-left: 3px solid transparent;
+  }
+  .watch-row:hover { background: var(--panel-hover); }
+  .watch-row.active { background: var(--panel-active); border-left-color: var(--accent); }
+  .watch-name-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
+  .watch-name { font-weight: 600; font-size: 13px; white-space: nowrap; }
+  .watch-bell {
+    font-size: 10.5px;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    color: var(--warn-text);
+    font-weight: 600;
+    white-space: nowrap;
+    flex: 0 0 auto;
+  }
+  .watch-bell.triggered {
+    background: var(--up-soft);
+    border-color: var(--up-border);
+    color: var(--up);
+  }
+  .watch-code { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
+  .watch-price { text-align: right; font-weight: 650; }
+  .watch-pct {
+    text-align: right;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 2px 4px;
+    border-radius: 4px;
+    justify-self: end;
+    min-width: 56px;
+  }
+  .watch-pct.up { background: var(--up-soft); color: var(--up); }
+  .watch-pct.down { background: var(--down-soft); color: var(--down); }
+
+  .watchlist-foot {
+    padding: 8px 12px;
+    font-size: 11px;
+    color: var(--text-muted);
+    background: var(--panel-subtle);
+    border-top: 1px solid var(--border-soft);
+  }
+
+  /* Detail Panel */
+  .detail-area {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    background: #ffffff;
+    position: relative;
+  }
+
+  .quote-panel {
+    border-bottom: 1px solid var(--border);
+    padding: 10px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .quote-left { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+  .stock-title { font-size: 19px; font-weight: 700; margin: 0; }
+  .stock-code { color: var(--text-secondary); font-size: 12.5px; }
+  .price-big { font-size: 26px; font-weight: 700; line-height: 1; }
+  .change-text { font-size: 13.5px; font-weight: 650; }
+
+  .quote-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .prov-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 9px;
+    border-radius: 5px;
+    background: var(--panel-subtle);
+    border: 1px solid var(--border-soft);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .btn-primary, .btn-secondary, .btn-warn {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 5px;
+    font-size: 12.5px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .btn-primary { background: var(--accent); color: #ffffff; border: 1px solid var(--accent); }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn-secondary { background: #ffffff; color: var(--text); border: 1px solid var(--border); font-weight: 500; }
+  .btn-secondary:hover:not(:disabled) { background: var(--panel-hover); }
+  .btn-warn { background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-border); }
+  .btn-warn:hover:not(:disabled) { background: #fdecc8; }
+
+  /* Triggered Focus Banner (shown after clicking notification to jump back) */
+  .alert-focus-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 16px;
+    background: var(--up-soft);
+    border-bottom: 1px solid var(--up-border);
+    color: var(--up);
+    font-size: 12.5px;
+  }
+  .alert-focus-banner.visible { display: flex; }
+
+  /* Chart area */
+  .chart-toolbar {
+    height: 36px;
+    padding: 0 14px;
+    border-bottom: 1px solid var(--border-soft);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+  }
+  .chart-tb-group { display: flex; align-items: center; gap: 8px; }
+  .pill-blue {
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: var(--accent-soft);
+    border: 1px solid #c3d8f0;
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .pill-gray {
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: var(--panel-subtle);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+  }
+  .pill-alert {
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    color: var(--warn-text);
+    font-weight: 600;
+  }
+  .pill-alert.triggered {
+    background: var(--up-soft);
+    border-color: var(--up-border);
+    color: var(--up);
+  }
+
+  .chart-canvas-wrap {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    background: #ffffff;
+  }
+  #chartSvg { width: 100%; height: 100%; display: block; }
+
+  .chart-footer {
+    height: 28px;
+    padding: 0 14px;
+    background: var(--panel-subtle);
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  /* ===== MODAL: CREATE PRICE ALERT ===== */
+  .modal-scrim {
+    position: absolute;
+    inset: 0;
+    background: rgba(15, 29, 46, 0.36);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 30;
+  }
+  .modal-scrim.open { display: flex; }
+
+  .modal-card {
+    width: 400px;
+    max-width: calc(100% - 24px);
+    background: #ffffff;
+    border-radius: 8px;
+    border: 1px solid #c3d1e0;
+    box-shadow: 0 18px 42px rgba(15, 29, 46, 0.25);
+    overflow: hidden;
+  }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 11px 16px;
+    background: var(--panel-subtle);
+    border-bottom: 1px solid var(--border-soft);
+    font-weight: 700;
+    font-size: 13.5px;
+  }
+  .modal-body {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .field-row {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .field-row label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .field-row input, .field-row select {
+    height: 34px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: #ffffff;
+  }
+  .field-hint { font-size: 11.5px; color: var(--text-muted); }
+  .modal-foot {
+    padding: 10px 16px;
+    background: var(--panel-subtle);
+    border-top: 1px solid var(--border-soft);
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  /* ===== WINDOWS 11 TASKBAR & SYSTEM TRAY ===== */
+  .win-taskbar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 44px;
+    background: rgba(15, 23, 36, 0.92);
+    backdrop-filter: blur(14px);
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    color: #e2ecf8;
+    z-index: 35;
+  }
+
+  .tb-center {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .tb-app-icon {
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    background: rgba(255, 255, 255, 0.1);
+    color: #f1f6fc;
+    font-size: 12px;
+    position: relative;
+  }
+  .tb-app-icon.active::after {
+    content: "";
+    position: absolute;
+    bottom: 2px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 16px;
+    height: 3px;
+    border-radius: 2px;
+    background: #60a5fa;
+  }
+  .tb-app-icon.hidden-app {
+    background: transparent;
+    color: #8ba3be;
+  }
+
+  .tb-tray {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    position: relative;
+  }
+  .tray-icon-btn {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #e6f0fa;
+    font-size: 11.5px;
+    position: relative;
+  }
+  .tray-icon-btn:hover { background: rgba(255, 255, 255, 0.16); }
+  .tray-badge {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #ef4444;
+    display: none;
+    flex: 0 0 auto;
+  }
+  .tray-badge.visible { display: inline-block; }
+
+  .tb-clock {
+    font-size: 11.5px;
+    color: #c5d5e8;
+    text-align: right;
+    line-height: 1.25;
+  }
+
+  /* Tray Context Menu */
+  .tray-menu {
+    position: absolute;
+    right: 12px;
+    bottom: 52px;
+    width: 248px;
+    background: #1a2637;
+    border: 1px solid #324863;
+    border-radius: 8px;
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45);
+    color: #e7f0fa;
+    padding: 6px;
+    display: none;
+    z-index: 45;
+  }
+  .tray-menu.open { display: block; }
+  .tray-menu-head {
+    padding: 6px 8px;
+    font-size: 11.5px;
+    color: #9bb5d1;
+    border-bottom: 1px solid #293c54;
+    margin-bottom: 4px;
+  }
+  .tray-menu-item {
+    width: 100%;
+    text-align: left;
+    padding: 7px 9px;
+    border-radius: 5px;
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: #eef5fc;
+  }
+  .tray-menu-item:hover { background: #273c56; }
+  .tray-menu-item.danger { color: #fca5a5; }
+  .tray-menu-sep { height: 1px; background: #293c54; margin: 4px 0; }
+
+  /* ===== WINDOWS 11 SYSTEM NOTIFICATION TOAST ===== */
+  .win-toast {
+    position: absolute;
+    right: 16px;
+    bottom: 58px;
+    width: 364px;
+    background: #1b2838;
+    border: 1px solid #3c5674;
+    border-radius: 10px;
+    box-shadow: 0 20px 44px rgba(0, 0, 0, 0.48);
+    color: #f4f8ff;
+    padding: 12px 14px;
+    transform: translateX(410px);
+    opacity: 0;
+    transition: transform 0.28s cubic-bezier(0.2, 0.85, 0.25, 1), opacity 0.22s ease;
+    cursor: pointer;
+    z-index: 50;
+  }
+  .win-toast.show {
+    transform: translateX(0);
+    opacity: 1;
+  }
+  .win-toast:hover {
+    border-color: #60a5fa;
+    background: #203146;
+  }
+  .win-toast-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: #9cb8d6;
+    margin-bottom: 6px;
+  }
+  .win-toast-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #ffffff;
+    margin-bottom: 4px;
+  }
+  .win-toast-body {
+    font-size: 12px;
+    line-height: 1.5;
+    color: #d2e2f2;
+    margin-bottom: 10px;
+  }
+  .win-toast-cta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: #7dd3fc;
+    font-weight: 600;
+    padding-top: 8px;
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <!-- External Prototype Walkthrough Bar -->
+  <div class="proto-bar">
+    <div class="proto-left">
+      <span class="proto-title"><span class="proto-dot"></span>Phase 2 新增链路原型</span>
+      <div class="stepper" aria-label="4步链路进度">
+        <span class="step-chip current" id="step1">1. 创建价位预警</span>
+        <span class="step-arrow">→</span>
+        <span class="step-chip" id="step2">2. 隐藏至托盘</span>
+        <span class="step-arrow">→</span>
+        <span class="step-chip" id="step3">3. 收到系统通知</span>
+        <span class="step-arrow">→</span>
+        <span class="step-chip" id="step4">4. 回到目标标的</span>
+      </div>
+    </div>
+    <div class="proto-right">
+      <button type="button" class="proto-btn primary" id="simulateHitBtn" disabled title="创建预警并隐藏至托盘后，模拟盘中行情触及目标价">
+        ⚡ 模拟触价通知
+      </button>
+      <button type="button" class="proto-btn" id="resetFlowBtn">重置演示</button>
+    </div>
+  </div>
+
+  <!-- Simulated Windows Desktop -->
+  <div class="desktop-area">
+    <!-- Backdrop when app is hidden in system tray -->
+    <div class="tray-backdrop" id="trayBackdrop">
+      <div class="tray-backdrop-card">
+        <div class="tray-status-pill">
+          <span class="pulse-dot"></span>
+          <span id="trayBackdropStatus">Rust Stock 已隐藏至系统托盘 · 后台监控运行中</span>
+        </div>
+        <h2>主窗口已收起，价位监控仍在后台运行</h2>
+        <p>
+          此时即使隐藏前停留在「贵州茅台 600519.SH」，后台仍按交易时段轮询全部自选与预警标的。点击下方按钮模拟盘中「歌尔股份」涨破目标价，触发 Windows 系统通知。
+        </p>
+        <div class="tray-backdrop-actions">
+          <button type="button" class="btn-primary" id="backdropSimBtn">⚡ 模拟歌尔股份触及目标价</button>
+          <button type="button" class="btn-secondary" id="backdropRestoreBtn" style="background:#1c314a;color:#e5effa;border-color:#365273;">从托盘恢复主窗口</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Rust Stock Application Window -->
+    <div class="app-window" id="appWindow">
+      <div class="win-titlebar">
+        <span class="mono">Rust Stock — Windows 桌面端（Phase 2 预警与托盘原型）</span>
+        <div class="win-controls">
+          <button type="button" class="win-ctrl-btn tray-quick" id="hideToTrayBtn" title="隐藏主窗口到系统托盘，后台继续监控">
+            ▾ 隐藏至托盘
+          </button>
+          <button type="button" class="win-ctrl-btn" id="minBtn" title="最小化">─</button>
+          <button type="button" class="win-ctrl-btn close" id="closeBtn" title="关闭（弹出隐藏到托盘或退出选择）">×</button>
+        </div>
+      </div>
+
+      <header class="app-header">
+        <div class="brand">
+          <span class="brand-mark"><i></i><i></i><i></i></span>
+          <span class="brand-name">Rust Stock</span>
+          <span class="brand-scope">沪深 A 股看盘工作台</span>
+        </div>
+        <div class="header-right">
+          <span class="header-pill" id="headerAlertSummary">🔔 预警：0 条运行中</span>
+          <span class="header-pill mono">通达信 MAC · 前复权</span>
+        </div>
+      </header>
+
+      <main class="workbench">
+        <aside class="watchlist-pane">
+          <div class="watchlist-head">
+            <span>自选股</span>
+            <span class="mono" style="font-size:12px;color:var(--text-muted);font-weight:500;">2 只</span>
+          </div>
+          <div class="watchlist-cols">
+            <span>名称 / 代码</span>
+            <span>最新价</span>
+            <span>涨跌幅</span>
+          </div>
+          <div class="watchlist-list" id="watchlistList"></div>
+          <div class="watchlist-foot">支持点击切股验证「切走后再由通知跳回」</div>
+        </aside>
+
+        <section class="detail-area">
+          <div class="quote-panel">
+            <div class="quote-left">
+              <div>
+                <h1 class="stock-title" id="stockTitle">歌尔股份</h1>
+                <span class="stock-code mono" id="stockCode">002241.SZ · 深市 A 股</span>
+              </div>
+              <span class="price-big num down" id="stockPrice">21.61</span>
+              <span class="change-text num down" id="stockChange">-0.21 (-0.96%)</span>
+            </div>
+
+            <div class="quote-actions">
+              <span class="prov-chip">
+                <strong>腾讯行情</strong>
+                <span class="mono" id="quoteTime">10:15:02 (北京)</span>
+              </span>
+              <button type="button" class="btn-warn" id="openAlertModalBtn">🔔 创建价位预警</button>
+              <button type="button" class="btn-secondary" id="switchOtherBtn" title="切到贵州茅台后再隐藏至托盘，可验证点击通知精准跳回歌尔股份">
+                切到茅台测试回跳
+              </button>
+            </div>
+          </div>
+
+          <div class="alert-focus-banner" id="alertFocusBanner" role="status">
+            <span id="alertFocusText"></span>
+            <button type="button" class="btn-secondary" id="ackAlertBtn" style="height:24px;font-size:11.5px;">知道了</button>
+          </div>
+
+          <div class="chart-toolbar">
+            <div class="chart-tb-group">
+              <span class="pill-blue">日 K</span>
+              <span class="pill-blue">来源：通达信 MAC</span>
+              <span class="pill-gray">实际：前复权</span>
+              <span class="pill-alert" id="chartAlertBadge" style="display:none;"></span>
+            </div>
+            <div class="chart-tb-group">
+              <span class="mono" style="color:var(--text-muted);" id="selectionTokenReadout">selectionSeq #1</span>
+            </div>
+          </div>
+
+          <div class="chart-canvas-wrap">
+            <svg id="chartSvg" viewBox="0 0 920 430" preserveAspectRatio="none"></svg>
+          </div>
+
+          <div class="chart-footer">
+            <span class="mono" id="footerRange">历史区间：2023-08-09 ~ 2026-11-27（共 800 根） · tdx-mac</span>
+            <span>此原型聚焦 Phase 2 预警与托盘链路 · 基础图表交互见 workbench.html</span>
+          </div>
+
+          <!-- Create Alert Modal -->
+          <div class="modal-scrim" id="alertModal" role="dialog" aria-label="创建价位预警">
+            <div class="modal-card">
+              <div class="modal-head">
+                <span id="alertModalTitle">创建价位预警 · 歌尔股份 (002241.SZ)</span>
+                <button type="button" id="closeAlertModalBtn" style="font-size:16px;color:var(--text-muted);">×</button>
+              </div>
+              <div class="modal-body">
+                <div class="field-row">
+                  <label for="ruleTypeSelect">触发条件</label>
+                  <select id="ruleTypeSelect">
+                    <option value="price_above">股价涨破目标价（现价 ≥ 阈值）</option>
+                    <option value="price_below">股价跌破目标价（现价 ≤ 阈值）</option>
+                  </select>
+                </div>
+                <div class="field-row">
+                  <label for="thresholdInput">目标价（元）</label>
+                  <input id="thresholdInput" class="mono" type="number" step="0.01" value="22.00" />
+                  <span class="field-hint" id="thresholdHint">当前现价 21.61 元；设置为 22.00 元后，涨破即触发桌面通知。</span>
+                </div>
+                <div class="field-row">
+                  <label for="dedupSelect">去重冷却策略</label>
+                  <select id="dedupSelect">
+                    <option value="300">5 分钟冷却去重（与旧版一致）</option>
+                    <option value="once">当日仅提醒一次</option>
+                  </select>
+                </div>
+              </div>
+              <div class="modal-foot">
+                <button type="button" class="btn-secondary" id="cancelAlertBtn">取消</button>
+                <button type="button" class="btn-primary" id="saveAlertBtn">保存并启用监控</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Close Confirmation Modal (Hide to Tray vs Quit) -->
+          <div class="modal-scrim" id="closeModal" role="dialog" aria-label="关闭应用选择">
+            <div class="modal-card" style="width:360px;">
+              <div class="modal-head">
+                <span>关闭 Rust Stock</span>
+                <button type="button" id="cancelCloseModalBtn" style="font-size:16px;color:var(--text-muted);">×</button>
+              </div>
+              <div class="modal-body">
+                <p style="margin:0;line-height:1.6;color:var(--text-secondary);">
+                  隐藏到系统托盘后，后台会继续监控价位预警并发送系统通知；选择退出将停止全部监控任务。
+                </p>
+              </div>
+              <div class="modal-foot">
+                <button type="button" class="btn-secondary" id="confirmQuitBtn" style="color:var(--up);border-color:var(--up-border);">确认退出</button>
+                <button type="button" class="btn-primary" id="confirmHideTrayBtn">隐藏至托盘</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Simulated Windows System Notification Toast -->
+    <div class="win-toast" id="winToast" role="button" tabindex="0" aria-label="点击系统通知回到目标标的">
+      <div class="win-toast-top">
+        <span>🔔 Rust Stock · Windows 系统通知</span>
+        <span class="mono" id="toastTime">10:18:04</span>
+      </div>
+      <div class="win-toast-title" id="toastTitle">价位预警触发：歌尔股份 (002241.SZ)</div>
+      <div class="win-toast-body" id="toastBody">
+        现价 22.08 元（+1.19%）已触及预设目标价 ≥ 22.00 元（来源：腾讯行情 · 已进入 5 分钟冷却去重）。
+      </div>
+      <div class="win-toast-cta">
+        <span>点击通知唤醒主窗口并定位至 002241.SZ</span>
+        <span>打开标的 →</span>
+      </div>
+    </div>
+
+    <!-- Tray Context Menu -->
+    <div class="tray-menu" id="trayMenu">
+      <div class="tray-menu-head" id="trayMenuHead">Rust Stock · 后台运行中</div>
+      <button type="button" class="tray-menu-item" id="trayShowWindowBtn">
+        <span>打开主窗口</span>
+        <span class="mono" style="font-size:11px;color:#8ea8c6;">Show</span>
+      </button>
+      <button type="button" class="tray-menu-item" id="trayJumpAlertBtn" style="display:none;">
+        <span id="trayJumpLabel">⚡ 歌尔股份 触及 22.00</span>
+        <span style="color:#7dd3fc;">定位 →</span>
+      </button>
+      <div class="tray-menu-sep"></div>
+      <button type="button" class="tray-menu-item danger" id="trayQuitBtn">
+        <span>确认退出（停止监控）</span>
+      </button>
+    </div>
+
+    <!-- Simulated Windows Taskbar -->
+    <div class="win-taskbar">
+      <div class="tb-center">
+        <button type="button" class="tb-app-icon active" id="taskbarAppBtn">
+          <span class="brand-mark" style="width:16px;height:16px;padding:3px;"><i></i><i></i><i></i></span>
+          <span>Rust Stock</span>
+        </button>
+      </div>
+      <div class="tb-tray">
+        <button type="button" class="tray-icon-btn" id="trayIconBtn" title="Rust Stock 托盘图标（点击查看菜单）">
+          <span class="brand-mark" style="width:15px;height:15px;padding:2px;"><i></i><i></i><i></i></span>
+          <span id="trayTooltipText">托盘：未隐藏</span>
+          <span class="tray-badge" id="trayBadge"></span>
+        </button>
+        <div class="tb-clock mono">
+          <div id="clockTime">10:15</div>
+          <div style="font-size:10px;color:#8ba3be;">2026/11/27</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const INITIAL_STOCKS = {
+    "002241.SZ": {
+      code: "002241.SZ", name: "歌尔股份", market: "深市 A 股",
+      price: 21.61, prevClose: 21.82, quoteTime: "10:15:02",
+      candles: [
+        [20.9,21.2,20.7,21.05],[21.05,21.35,20.95,21.28],[21.28,21.4,21.0,21.12],[21.12,21.55,21.08,21.48],
+        [21.48,21.65,21.2,21.3],[21.3,21.52,21.1,21.44],[21.44,21.88,21.4,21.75],[21.75,21.95,21.58,21.82],
+        [21.82,21.9,21.42,21.55],[21.55,21.76,21.45,21.68],[21.68,21.86,21.5,21.79],[21.79,21.92,21.6,21.82],
+        [21.82,21.88,21.38,21.61]
+      ]
+    },
+    "600519.SH": {
+      code: "600519.SH", name: "贵州茅台", market: "沪市 A 股",
+      price: 1548.60, prevClose: 1523.80, quoteTime: "10:15:01",
+      candles: [
+        [1510,1525,1504,1518],[1518,1532,1514,1529],[1529,1536,1520,1524],[1524,1540,1519,1535],
+        [1535,1544,1526,1530],[1530,1538,1521,1525],[1525,1542,1520,1539],[1539,1550,1533,1544],
+        [1544,1548,1528,1532],[1532,1541,1525,1536],[1536,1546,1530,1540],[1540,1545,1522,1523.8],
+        [1528,1556,1525.1,1548.6]
+      ]
+    }
+  };
+
+  let stocks;
+  let state;
+
+  function resetState() {
+    stocks = JSON.parse(JSON.stringify(INITIAL_STOCKS));
+    state = {
+      activeCode: "002241.SZ",
+      selectionSeq: 1,
+      hiddenToTray: false,
+      stopped: false,
+      alert: null, // { code, ruleType, threshold, dedup, triggered, triggerPrice, triggerTime, acknowledged }
+      toastVisible: false,
+      trayMenuOpen: false,
+      steps: { s1: false, s2: false, s3: false, s4: false }
+    };
+    renderAll();
+  }
+
+  const $ = (id) => document.getElementById(id);
+
+  function fmtChange(s) {
+    const diff = s.price - s.prevClose;
+    const pct = (diff / s.prevClose) * 100;
+    const cls = diff > 0 ? "up" : diff < 0 ? "down" : "";
+    const sign = diff > 0 ? "+" : "";
+    return {
+      cls,
+      text: `${sign}${diff.toFixed(2)} (${sign}${pct.toFixed(2)}%)`,
+      pctText: `${sign}${pct.toFixed(2)}%`
+    };
+  }
+
+  function renderStepper() {
+    const { s1, s2, s3, s4 } = state.steps;
+    const list = [
+      ["step1", s1, !s1],
+      ["step2", s2, s1 && !s2],
+      ["step3", s3, s2 && !s3],
+      ["step4", s4, s3 && !s4]
+    ];
+    list.forEach(([id, done, current]) => {
+      const node = $(id);
+      node.className = "step-chip" + (done ? " done" : current ? " current" : "");
+    });
+    $("simulateHitBtn").disabled = !state.alert || state.alert.triggered || state.stopped;
+  }
+
+  function renderWatchlist() {
+    $("watchlistList").innerHTML = Object.values(stocks).map((s) => {
+      const ch = fmtChange(s);
+      const active = s.code === state.activeCode ? "active" : "";
+      const hasAlert = state.alert && state.alert.code === s.code;
+      const bell = hasAlert
+        ? `<span class="watch-bell ${state.alert.triggered ? "triggered" : ""}">${state.alert.triggered ? "已触发" : "🔔 1"}</span>`
+        : "";
+      return `
+        <button type="button" class="watch-row ${active}" data-code="${s.code}">
+          <div>
+            <div class="watch-name-row">
+              <span class="watch-name">${s.name}</span>
+              ${bell}
+            </div>
+            <div class="watch-code mono">${s.code}</div>
+          </div>
+          <div class="watch-price num ${ch.cls}">${s.price.toFixed(2)}</div>
+          <div class="watch-pct num ${ch.cls}">${ch.pctText}</div>
+        </button>
+      `;
+    }).join("");
+  }
+
+  function renderChartSvg(s) {
+    const svg = $("chartSvg");
+    const candles = s.candles;
+    let minP = Infinity, maxP = -Infinity;
+    candles.forEach(([o, h, l, c]) => {
+      minP = Math.min(minP, l);
+      maxP = Math.max(maxP, h);
+    });
+    const hasAlert = state.alert && state.alert.code === s.code;
+    if (hasAlert) {
+      minP = Math.min(minP, state.alert.threshold);
+      maxP = Math.max(maxP, state.alert.threshold);
+    }
+    const span = Math.max(0.2, maxP - minP);
+    minP -= span * 0.14;
+    maxP += span * 0.14;
+
+    const W = 920, H = 430, padL = 24, padR = 78, padT = 26, padB = 34;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const yOf = (p) => padT + ((maxP - p) / (maxP - minP)) * plotH;
+    const stepX = plotW / candles.length;
+
+    let grid = "";
+    for (let i = 0; i <= 4; i++) {
+      const p = maxP - ((maxP - minP) * i) / 4;
+      const y = yOf(p);
+      grid += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#eef2f7" stroke-width="1"/>`;
+      grid += `<text x="${W - padR + 8}" y="${y + 4}" fill="#6e8094" font-size="11" font-family="Consolas,monospace">${p.toFixed(2)}</text>`;
+    }
+
+    let bars = "";
+    candles.forEach(([o, h, l, c], idx) => {
+      const cx = padL + stepX * (idx + 0.5);
+      const up = c >= o;
+      const color = up ? "#dc2e3c" : "#0c9463";
+      const yO = yOf(o), yC = yOf(c), yH = yOf(h), yL = yOf(l);
+      const bw = Math.min(26, stepX * 0.56);
+      const top = Math.min(yO, yC);
+      const bh = Math.max(2, Math.abs(yC - yO));
+      bars += `<line x1="${cx}" y1="${yH}" x2="${cx}" y2="${yL}" stroke="${color}" stroke-width="1.5"/>`;
+      bars += `<rect x="${cx - bw / 2}" y="${top}" width="${bw}" height="${bh}" fill="${color}" rx="1"/>`;
+    });
+
+    let alertLine = "";
+    if (hasAlert) {
+      const ay = yOf(state.alert.threshold);
+      const triggered = state.alert.triggered;
+      const lineColor = triggered ? "#c82534" : "#d97706";
+      const op = state.alert.ruleType === "price_above" ? "≥" : "≤";
+      const label = triggered
+        ? `⚡ 已触发 ${op} ${state.alert.threshold.toFixed(2)} (${state.alert.triggerTime})`
+        : `🔔 预警线 ${op} ${state.alert.threshold.toFixed(2)}`;
+      alertLine = `
+        <line x1="${padL}" y1="${ay}" x2="${W - padR}" y2="${ay}" stroke="${lineColor}" stroke-width="1.8" stroke-dasharray="6 4"/>
+        <rect x="${padL + 8}" y="${ay - 22}" width="${triggered ? 210 : 148}" height="20" rx="4" fill="${triggered ? "#fdf1f2" : "#fff8eb"}" stroke="${triggered ? "#f5c2c7" : "#f2cf8d"}"/>
+        <text x="${padL + 16}" y="${ay - 8}" fill="${lineColor}" font-size="11.5" font-weight="600">${label}</text>
+        <rect x="${W - padR + 2}" y="${ay - 9}" width="66" height="18" rx="3" fill="${lineColor}"/>
+        <text x="${W - padR + 8}" y="${ay + 4}" fill="#ffffff" font-size="11" font-family="Consolas,monospace" font-weight="600">${state.alert.threshold.toFixed(2)}</text>
+      `;
+    }
+
+    svg.innerHTML = `
+      <rect width="${W}" height="${H}" fill="#ffffff"/>
+      ${grid}
+      <line x1="${W - padR}" y1="0" x2="${W - padR}" y2="${H - padB}" stroke="#dce3ec"/>
+      <line x1="0" y1="${H - padB}" x2="${W}" y2="${H - padB}" stroke="#dce3ec"/>
+      ${bars}
+      ${alertLine}
+    `;
+  }
+
+  function renderAll() {
+    const s = stocks[state.activeCode];
+    const ch = fmtChange(s);
+
+    $("stockTitle").textContent = s.name;
+    $("stockCode").textContent = `${s.code} · ${s.market}`;
+    $("stockPrice").textContent = s.price.toFixed(2);
+    $("stockPrice").className = `price-big num ${ch.cls}`;
+    $("stockChange").textContent = ch.text;
+    $("stockChange").className = `change-text num ${ch.cls}`;
+    $("quoteTime").textContent = `${s.quoteTime} (北京)`;
+    $("selectionTokenReadout").textContent = `selectionSeq #${state.selectionSeq}`;
+    $("switchOtherBtn").textContent = state.activeCode === "002241.SZ" ? "切到茅台测试回跳" : "切回歌尔股份";
+
+    // Header & chart alert badges
+    const headerAlert = $("headerAlertSummary");
+    if (state.alert) {
+      headerAlert.className = "header-pill alert-on";
+      headerAlert.textContent = state.alert.triggered
+        ? "⚡ 预警：1 条已触发（冷却去重中）"
+        : `🔔 预警：1 条监控中 (${state.alert.code})`;
+    } else {
+      headerAlert.className = "header-pill";
+      headerAlert.textContent = "🔔 预警：0 条运行中";
+    }
+
+    const chartBadge = $("chartAlertBadge");
+    if (state.alert && state.alert.code === s.code) {
+      const op = state.alert.ruleType === "price_above" ? "≥" : "≤";
+      chartBadge.style.display = "inline-flex";
+      chartBadge.className = `pill-alert ${state.alert.triggered ? "triggered" : ""}`;
+      chartBadge.textContent = state.alert.triggered
+        ? `⚡ 预警已触发 (${op} ${state.alert.threshold.toFixed(2)})`
+        : `🔔 预警监控中 (${op} ${state.alert.threshold.toFixed(2)})`;
+    } else {
+      chartBadge.style.display = "none";
+    }
+
+    // Triggered focus banner
+    const banner = $("alertFocusBanner");
+    if (state.alert && state.alert.triggered && state.alert.code === s.code && !state.alert.acknowledged) {
+      const op = state.alert.ruleType === "price_above" ? "≥" : "≤";
+      $("alertFocusText").textContent =
+        `⚡ 已由系统通知定位至 ${s.name}（${s.code}）：${state.alert.triggerTime} 现价 ${state.alert.triggerPrice.toFixed(2)} 元触及目标价 ${op} ${state.alert.threshold.toFixed(2)} 元（冷却去重中）`;
+      banner.classList.add("visible");
+    } else {
+      banner.classList.remove("visible");
+    }
+
+    // Window & tray visibility
+    $("appWindow").classList.toggle("hidden-to-tray", state.hiddenToTray);
+    $("trayBackdrop").classList.toggle("visible", state.hiddenToTray);
+    $("taskbarAppBtn").className = state.hiddenToTray ? "tb-app-icon hidden-app" : "tb-app-icon active";
+    $("trayTooltipText").textContent = state.stopped
+      ? "托盘：已退出"
+      : state.hiddenToTray
+        ? (state.alert ? "托盘：后台监控 1 条预警" : "托盘：后台运行")
+        : (state.alert ? "托盘：监控 1 条预警" : "托盘：运行中");
+    $("trayBadge").classList.toggle("visible", Boolean(state.alert && state.alert.triggered && !state.alert.acknowledged));
+    $("backdropSimBtn").disabled = !state.alert || state.alert.triggered;
+    $("trayBackdropStatus").textContent = state.alert
+      ? `Rust Stock 已隐藏至系统托盘 · 后台监控 ${state.alert.code} 预警中`
+      : "Rust Stock 已隐藏至系统托盘 · 尚未创建价位预警";
+
+    // Tray menu
+    $("trayMenu").classList.toggle("open", state.trayMenuOpen);
+    $("trayMenuHead").textContent = state.alert
+      ? `Rust Stock · 监控 ${state.alert.code} (${state.alert.triggered ? "已触发" : "运行中"})`
+      : "Rust Stock · 后台运行中";
+    if (state.alert && state.alert.triggered) {
+      $("trayJumpAlertBtn").style.display = "flex";
+      $("trayJumpLabel").textContent = `⚡ ${stocks[state.alert.code].name} 触及 ${state.alert.threshold.toFixed(2)}`;
+    } else {
+      $("trayJumpAlertBtn").style.display = "none";
+    }
+
+    // Windows toast
+    $("winToast").classList.toggle("show", state.toastVisible);
+
+    renderWatchlist();
+    renderChartSvg(s);
+    renderStepper();
+  }
+
+  function selectStock(code) {
+    if (!stocks[code]) return;
+    state.activeCode = code;
+    state.selectionSeq += 1;
+    renderAll();
+  }
+
+  function openAlertModal() {
+    const s = stocks[state.activeCode];
+    $("alertModalTitle").textContent = `创建价位预警 · ${s.name} (${s.code})`;
+    const defaultPrice = s.code === "002241.SZ" ? "22.00" : "1560.00";
+    $("thresholdInput").value = defaultPrice;
+    $("thresholdHint").textContent = `当前现价 ${s.price.toFixed(2)} 元；设置为 ${defaultPrice} 元后，触及即通过 Windows 系统通知提醒。`;
+    $("alertModal").classList.add("open");
+  }
+
+  function saveAlert() {
+    const s = stocks[state.activeCode];
+    const threshold = Number($("thresholdInput").value);
+    if (!Number.isFinite(threshold) || threshold <= 0) return;
+    state.alert = {
+      code: s.code,
+      ruleType: $("ruleTypeSelect").value,
+      threshold,
+      dedup: $("dedupSelect").value,
+      triggered: false,
+      triggerPrice: null,
+      triggerTime: null,
+      acknowledged: false
+    };
+    state.steps.s1 = true;
+    $("alertModal").classList.remove("open");
+    renderAll();
+  }
+
+  function hideToTray() {
+    state.hiddenToTray = true;
+    state.trayMenuOpen = false;
+    $("closeModal").classList.remove("open");
+    state.steps.s2 = true;
+    renderAll();
+  }
+
+  function simulatePriceHit() {
+    if (!state.alert || state.alert.triggered) return;
+    const s = stocks[state.alert.code];
+    const isAbove = state.alert.ruleType === "price_above";
+    const hitPrice = isAbove
+      ? Number((state.alert.threshold + 0.08).toFixed(2))
+      : Number(Math.max(0.01, state.alert.threshold - 0.08).toFixed(2));
+    s.price = hitPrice;
+    s.quoteTime = "10:18:04";
+    const last = s.candles[s.candles.length - 1];
+    last[3] = hitPrice;
+    last[1] = Math.max(last[1], hitPrice);
+    last[2] = Math.min(last[2], hitPrice);
+
+    const ch = fmtChange(s);
+    const op = isAbove ? "≥" : "≤";
+    state.alert.triggered = true;
+    state.alert.triggerPrice = hitPrice;
+    state.alert.triggerTime = "10:18:04";
+    state.toastVisible = true;
+    state.steps.s3 = true;
+
+    $("clockTime").textContent = "10:18";
+    $("toastTime").textContent = "10:18:04";
+    $("toastTitle").textContent = `价位预警触发：${s.name} (${s.code})`;
+    $("toastBody").textContent =
+      `现价 ${hitPrice.toFixed(2)} 元（${ch.pctText}）已触及预设目标价 ${op} ${state.alert.threshold.toFixed(2)} 元（来源：腾讯行情 · 已进入去重冷却）。`;
+    renderAll();
+  }
+
+  function jumpFromNotification() {
+    state.toastVisible = false;
+    state.trayMenuOpen = false;
+    state.hiddenToTray = false;
+    if (state.alert) {
+      state.activeCode = state.alert.code;
+      state.selectionSeq += 1;
+      state.steps.s4 = true;
+    }
+    renderAll();
+  }
+
+  // Event bindings
+  $("watchlistList").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-code]");
+    if (btn) selectStock(btn.dataset.code);
+  });
+  $("switchOtherBtn").addEventListener("click", () => {
+    selectStock(state.activeCode === "002241.SZ" ? "600519.SH" : "002241.SZ");
+  });
+
+  $("openAlertModalBtn").addEventListener("click", openAlertModal);
+  $("closeAlertModalBtn").addEventListener("click", () => $("alertModal").classList.remove("open"));
+  $("cancelAlertBtn").addEventListener("click", () => $("alertModal").classList.remove("open"));
+  $("saveAlertBtn").addEventListener("click", saveAlert);
+
+  $("hideToTrayBtn").addEventListener("click", hideToTray);
+  $("minBtn").addEventListener("click", hideToTray);
+  $("closeBtn").addEventListener("click", () => $("closeModal").classList.add("open"));
+  $("cancelCloseModalBtn").addEventListener("click", () => $("closeModal").classList.remove("open"));
+  $("confirmHideTrayBtn").addEventListener("click", hideToTray);
+  $("confirmQuitBtn").addEventListener("click", () => {
+    $("closeModal").classList.remove("open");
+    state.hiddenToTray = true;
+    state.stopped = true;
+    state.toastVisible = false;
+    $("trayBackdropStatus").textContent = "Rust Stock 已确认退出 · 全部后台监控已停止";
+    renderAll();
+  });
+
+  $("simulateHitBtn").addEventListener("click", simulatePriceHit);
+  $("backdropSimBtn").addEventListener("click", simulatePriceHit);
+  $("backdropRestoreBtn").addEventListener("click", () => {
+    state.hiddenToTray = false;
+    renderAll();
+  });
+
+  $("winToast").addEventListener("click", jumpFromNotification);
+  $("winToast").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      jumpFromNotification();
+    }
+  });
+  $("trayJumpAlertBtn").addEventListener("click", jumpFromNotification);
+  $("trayShowWindowBtn").addEventListener("click", () => {
+    state.hiddenToTray = false;
+    state.trayMenuOpen = false;
+    renderAll();
+  });
+  $("trayQuitBtn").addEventListener("click", () => {
+    state.hiddenToTray = true;
+    state.trayMenuOpen = false;
+    state.stopped = true;
+    state.toastVisible = false;
+    renderAll();
+  });
+
+  $("trayIconBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.trayMenuOpen = !state.trayMenuOpen;
+    renderAll();
+  });
+  $("taskbarAppBtn").addEventListener("click", () => {
+    state.hiddenToTray = false;
+    state.stopped = false;
+    renderAll();
+  });
+  document.addEventListener("click", (e) => {
+    if (state.trayMenuOpen && !$("trayMenu").contains(e.target) && !$("trayIconBtn").contains(e.target)) {
+      state.trayMenuOpen = false;
+      renderAll();
+    }
+  });
+
+  $("ackAlertBtn").addEventListener("click", () => {
+    if (state.alert) state.alert.acknowledged = true;
+    renderAll();
+  });
+  $("resetFlowBtn").addEventListener("click", resetState);
+
+  resetState();
+})();
+</script>
+</body>
+</html>
