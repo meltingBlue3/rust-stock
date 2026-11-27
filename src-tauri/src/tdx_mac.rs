@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveDateTime};
 use encoding_rs::GB18030;
 use flate2::read::ZlibDecoder;
 use serde::{Deserialize, Serialize};
@@ -142,7 +142,13 @@ pub struct MacSymbolBarsRequest {
 }
 
 impl MacSymbolBarsRequest {
-    pub fn daily(market: Market, symbol: impl Into<String>, start: u32, count: u16, adjust: Adjust) -> Self {
+    pub fn daily(
+        market: Market,
+        symbol: impl Into<String>,
+        start: u32,
+        count: u16,
+        adjust: Adjust,
+    ) -> Self {
         Self {
             market,
             symbol: symbol.into(),
@@ -249,13 +255,21 @@ pub enum MacError {
     Decompress(String),
     #[error("通达信 MAC 响应数据不完整。")]
     Truncated,
-    #[error("通达信 MAC 返回了错误的标的（期望市场 {expected_market} 代码 {expected_symbol}，实际市场 {actual_market} 代码 {actual_symbol}）。")]
+    #[error(
+        "通达信 MAC 返回了错误的标的（期望市场 {expected_market} 代码 {expected_symbol}，实际市场 {actual_market} 代码 {actual_symbol}）。"
+    )]
     WrongInstrument {
         expected_market: u16,
         expected_symbol: String,
         actual_market: u16,
         actual_symbol: String,
     },
+    #[error("通达信 MAC 返回了不匹配的周期（期望 {expected}，实际 {actual}）。")]
+    WrongPeriod { expected: u16, actual: u8 },
+    #[error("通达信 MAC 返回了不匹配的分页偏移（期望 {expected}，实际 {actual}）。")]
+    WrongOffset { expected: u32, actual: u32 },
+    #[error("通达信 MAC 在偏移 {start} 返回了全量重复的历史分片。")]
+    DuplicatePage { start: u32 },
     #[error("通达信 MAC 返回了异常的 K 线记录。")]
     InvalidRecord,
     #[error("通达信 MAC 未返回该标的的日 K 数据。")]
@@ -357,6 +371,8 @@ pub fn decode_raw_frame(
     frame: &[u8],
     expected_market: Market,
     expected_symbol: &str,
+    expected_period: u16,
+    expected_start: u32,
 ) -> Result<MacSymbolBarsReply, MacError> {
     let header = decode_response_header(frame)?;
     let expected_len = RESPONSE_HEADER_BYTES + usize::from(header.zip_size);
@@ -365,13 +381,21 @@ pub fn decode_raw_frame(
     }
     let body = &frame[RESPONSE_HEADER_BYTES..expected_len];
     let payload = decompress_body(header, body)?;
-    parse_symbol_bars_payload(&payload, expected_market, expected_symbol)
+    parse_symbol_bars_payload(
+        &payload,
+        expected_market,
+        expected_symbol,
+        expected_period,
+        expected_start,
+    )
 }
 
 pub fn parse_symbol_bars_payload(
     data: &[u8],
     expected_market: Market,
     expected_symbol: &str,
+    expected_period: u16,
+    expected_start: u32,
 ) -> Result<MacSymbolBarsReply, MacError> {
     if data.len() < PAYLOAD_HEADER_BYTES {
         return Err(MacError::Truncated);
@@ -382,16 +406,17 @@ pub fn parse_symbol_bars_payload(
     let raw_count = u16::from_le_bytes([data[27], data[28]]);
     let start = u32::from_le_bytes([data[29], data[30], data[31], data[32]]);
 
-    if raw_count > 0 || !code.is_empty() {
-        if market != expected_market.code_u16() || !code.eq_ignore_ascii_case(expected_symbol) {
-            return Err(MacError::WrongInstrument {
-                expected_market: expected_market.code_u16(),
-                expected_symbol: expected_symbol.to_string(),
-                actual_market: market,
-                actual_symbol: code,
-            });
-        }
-    }
+    validate_reply_metadata(
+        market,
+        &code,
+        period,
+        start,
+        raw_count > 0,
+        expected_market,
+        expected_symbol,
+        expected_period,
+        expected_start,
+    )?;
 
     let records_bytes = usize::from(raw_count) * BAR_RECORD_BYTES;
     if PAYLOAD_HEADER_BYTES + records_bytes > data.len() {
@@ -460,22 +485,75 @@ pub fn parse_symbol_bars_payload(
     })
 }
 
-/// Parses daily cutoff date strings (`YYYY-MM-DD`, `YYYYMMDD`, or timestamp forms with date prefix).
+#[allow(clippy::too_many_arguments)]
+fn validate_reply_metadata(
+    actual_market: u16,
+    actual_code: &str,
+    actual_period: u8,
+    actual_start: u32,
+    has_records: bool,
+    expected_market: Market,
+    expected_symbol: &str,
+    expected_period: u16,
+    expected_start: u32,
+) -> Result<(), MacError> {
+    if !has_records && actual_code.is_empty() {
+        return Ok(());
+    }
+    if actual_market != expected_market.code_u16()
+        || !actual_code.eq_ignore_ascii_case(expected_symbol)
+    {
+        return Err(MacError::WrongInstrument {
+            expected_market: expected_market.code_u16(),
+            expected_symbol: expected_symbol.to_string(),
+            actual_market,
+            actual_symbol: actual_code.to_string(),
+        });
+    }
+    if u16::from(actual_period) != expected_period {
+        return Err(MacError::WrongPeriod {
+            expected: expected_period,
+            actual: actual_period,
+        });
+    }
+    if actual_start != expected_start {
+        return Err(MacError::WrongOffset {
+            expected: expected_start,
+            actual: actual_start,
+        });
+    }
+    Ok(())
+}
+
+/// Parses daily cutoff date strings (`YYYY-MM-DD`, `YYYYMMDD`, or timestamp forms)
+/// without slicing across UTF-8 character boundaries.
 pub fn parse_cutoff_date(input: &str) -> Result<NaiveDate, MacError> {
     let trimmed = input.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !trimmed.is_ascii() {
         return Err(MacError::InvalidDate(input.to_string()));
     }
-    if trimmed.len() >= 10
-        && trimmed.as_bytes()[4] == b'-'
-        && trimmed.as_bytes()[7] == b'-'
-    {
-        return NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d")
+    if trimmed.len() == 10 {
+        return NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
             .map_err(|_| MacError::InvalidDate(input.to_string()));
     }
-    if (trimmed.len() == 8 || trimmed.len() == 14) && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return NaiveDate::parse_from_str(&trimmed[..8], "%Y%m%d")
+    if trimmed.len() == 8 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return NaiveDate::parse_from_str(trimmed, "%Y%m%d")
             .map_err(|_| MacError::InvalidDate(input.to_string()));
+    }
+    if trimmed.len() == 14 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return NaiveDateTime::parse_from_str(trimmed, "%Y%m%d%H%M%S")
+            .map(|dt| dt.date())
+            .map_err(|_| MacError::InvalidDate(input.to_string()));
+    }
+    for format in [
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, format) {
+            return Ok(dt.date());
+        }
     }
     Err(MacError::InvalidDate(input.to_string()))
 }
@@ -507,7 +585,13 @@ where
         .map_err(|error| MacError::Io(error.to_string()))?;
 
     let payload = decompress_body(header, &body)?;
-    parse_symbol_bars_payload(&payload, request.market, &request.symbol)
+    parse_symbol_bars_payload(
+        &payload,
+        request.market,
+        &request.symbol,
+        request.period,
+        request.start,
+    )
 }
 
 /// Paginates daily MAC bars backwards from newest (`start = 0`), advancing `start` by each
@@ -539,6 +623,17 @@ where
 
     loop {
         let reply = fetch_chunk(offset, MAC_REQUEST_PAGE_SIZE).await?;
+        validate_reply_metadata(
+            reply.market,
+            &reply.code,
+            reply.period,
+            reply.start,
+            !reply.bars.is_empty(),
+            market,
+            symbol.trim(),
+            KLINE_TYPE_DAILY,
+            offset,
+        )?;
         if name.is_empty() && !reply.name.is_empty() {
             name = reply.name;
         }
@@ -561,8 +656,7 @@ where
             }
         }
         if added == 0 {
-            server_exhausted = true;
-            break;
+            return Err(MacError::DuplicatePage { start: offset });
         }
 
         offset = offset.saturating_add(page_len as u32);
@@ -613,8 +707,12 @@ where
     }
     fill_volume_ratio(&mut bars);
 
-    let oldest_date = selected_indices.first().map(|&idx| all_sorted[idx].trading_date);
-    let latest_date = selected_indices.last().map(|&idx| all_sorted[idx].trading_date);
+    let oldest_date = selected_indices
+        .first()
+        .map(|&idx| all_sorted[idx].trading_date);
+    let latest_date = selected_indices
+        .last()
+        .map(|&idx| all_sorted[idx].trading_date);
     let next_before_date = if has_more {
         oldest_date
             .and_then(|date| date.pred_opt())
@@ -703,30 +801,107 @@ async fn fetch_daily_kline_inner(
         return Err(MacError::Connect("未配置通达信 MAC 主站地址。".into()));
     }
 
-    let fut = async {
-        let mut candidates = probe_reachable_hosts(&config.hosts, config.probe_timeout).await;
-        if candidates.is_empty() {
-            candidates = config.hosts.iter().take(3).cloned().collect();
+    let deadline = Instant::now() + config.request_timeout;
+    let candidates = if config.hosts.len() == 1 {
+        config.hosts.clone()
+    } else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(MacError::Timeout);
         }
-
-        let mut last_error: Option<MacError> = None;
-        for addr in candidates {
-            match fetch_daily_from_host(&addr, market, symbol, limit, before, adjust, config.io_timeout).await {
-                Ok(page) => return Ok(page),
-                Err(error) => {
-                    last_error = Some(error);
-                }
-            }
+        let probe_budget = config
+            .probe_timeout
+            .min(remaining / 3)
+            .max(Duration::from_millis(1));
+        let probed = probe_reachable_hosts(&config.hosts, probe_budget).await;
+        if probed.is_empty() {
+            config.hosts.iter().take(3).cloned().collect()
+        } else {
+            probed
         }
-        Err(last_error.unwrap_or_else(|| MacError::Connect("无可用的通达信 MAC 主站。".into())))
     };
 
-    timeout(config.request_timeout, fut)
-        .await
-        .map_err(|_| MacError::Timeout)?
+    fetch_daily_from_candidates_with(
+        &candidates,
+        market,
+        symbol,
+        limit,
+        before,
+        adjust,
+        deadline,
+        config.io_timeout,
+        async |addr| {
+            let stream = TcpStream::connect(addr)
+                .await
+                .map_err(|error| MacError::Connect(format!("{addr}: {error}")))?;
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
+        },
+    )
+    .await
 }
 
-async fn fetch_daily_from_host(
+#[allow(clippy::too_many_arguments)]
+async fn fetch_daily_from_candidates_with<C, S>(
+    candidates: &[String],
+    market: Market,
+    symbol: &str,
+    limit: usize,
+    before: Option<NaiveDate>,
+    adjust: Adjust,
+    deadline: Instant,
+    io_timeout: Duration,
+    mut connect: C,
+) -> Result<DailyKLinePage, MacError>
+where
+    C: AsyncFnMut(&str) -> Result<S, MacError>,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut last_error: Option<MacError> = None;
+    let total_candidates = candidates.len();
+
+    for (idx, addr) in candidates.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_error.unwrap_or(MacError::Timeout));
+        }
+        let remaining_hosts = (total_candidates - idx) as u32;
+        let host_budget = (remaining / remaining_hosts)
+            .min(io_timeout)
+            .max(Duration::from_millis(1));
+
+        let attempt = async {
+            let mut stream = connect(addr).await?;
+            fetch_daily_from_stream(
+                &mut stream,
+                addr,
+                market,
+                symbol,
+                limit,
+                before,
+                adjust,
+                host_budget,
+            )
+            .await
+        };
+
+        match timeout(host_budget, attempt).await {
+            Ok(Ok(page)) => return Ok(page),
+            Ok(Err(error)) => {
+                last_error = Some(error);
+            }
+            Err(_) => {
+                last_error = Some(MacError::Timeout);
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| MacError::Connect("无可用的通达信 MAC 主站。".into())))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_daily_from_stream<S>(
+    stream: &mut S,
     addr: &str,
     market: Market,
     symbol: &str,
@@ -734,13 +909,10 @@ async fn fetch_daily_from_host(
     before: Option<NaiveDate>,
     adjust: Adjust,
     io_timeout: Duration,
-) -> Result<DailyKLinePage, MacError> {
-    let mut stream = timeout(io_timeout, TcpStream::connect(addr))
-        .await
-        .map_err(|_| MacError::Timeout)?
-        .map_err(|error| MacError::Connect(format!("{addr}: {error}")))?;
-    let _ = stream.set_nodelay(true);
-
+) -> Result<DailyKLinePage, MacError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let symbol_owned = symbol.trim().to_string();
     paginate_daily_bars(
         market,
@@ -750,8 +922,9 @@ async fn fetch_daily_from_host(
         before,
         Some(addr.to_string()),
         async |start, count| {
-            let req = MacSymbolBarsRequest::daily(market, symbol_owned.clone(), start, count, adjust);
-            timeout(io_timeout, exchange_symbol_bars(&mut stream, &req))
+            let req =
+                MacSymbolBarsRequest::daily(market, symbol_owned.clone(), start, count, adjust);
+            timeout(io_timeout, exchange_symbol_bars(stream, &req))
                 .await
                 .map_err(|_| MacError::Timeout)?
         },
@@ -945,12 +1118,42 @@ mod tests {
 
     fn assert_bar_matches_legacy(bar: &DailyBar, legacy: &LegacyKLineRow, check_changes: bool) {
         assert_eq!(bar.trading_date, legacy.day, "date mismatch");
-        assert_eq!(format!("{:.2}", bar.open), legacy.open, "open mismatch on {}", legacy.day);
-        assert_eq!(format!("{:.2}", bar.close), legacy.close, "close mismatch on {}", legacy.day);
-        assert_eq!(format!("{:.2}", bar.high), legacy.high, "high mismatch on {}", legacy.day);
-        assert_eq!(format!("{:.2}", bar.low), legacy.low, "low mismatch on {}", legacy.day);
-        assert_eq!(format!("{:.0}", bar.volume), legacy.volume, "volume mismatch on {}", legacy.day);
-        assert_eq!(format!("{:.2}", bar.amount), legacy.amount, "amount mismatch on {}", legacy.day);
+        assert_eq!(
+            format!("{:.2}", bar.open),
+            legacy.open,
+            "open mismatch on {}",
+            legacy.day
+        );
+        assert_eq!(
+            format!("{:.2}", bar.close),
+            legacy.close,
+            "close mismatch on {}",
+            legacy.day
+        );
+        assert_eq!(
+            format!("{:.2}", bar.high),
+            legacy.high,
+            "high mismatch on {}",
+            legacy.day
+        );
+        assert_eq!(
+            format!("{:.2}", bar.low),
+            legacy.low,
+            "low mismatch on {}",
+            legacy.day
+        );
+        assert_eq!(
+            format!("{:.0}", bar.volume),
+            legacy.volume,
+            "volume mismatch on {}",
+            legacy.day
+        );
+        assert_eq!(
+            format!("{:.2}", bar.amount),
+            legacy.amount,
+            "amount mismatch on {}",
+            legacy.day
+        );
         assert_eq!(
             format_opt_2(bar.turnover_rate),
             legacy.turnover_rate,
@@ -982,7 +1185,10 @@ mod tests {
     #[test]
     fn encodes_requests_byte_for_byte_with_locked_gotdx() {
         let expected: ExpectedFixture = serde_json::from_str(EXPECTED_JSON).unwrap();
-        assert_eq!(expected.legacy_commit, "b8535cbb0f876c51f8e2f0b5e24736357de4faef");
+        assert_eq!(
+            expected.legacy_commit,
+            "b8535cbb0f876c51f8e2f0b5e24736357de4faef"
+        );
         assert_eq!(expected.gotdx_version, "v0.0.0-20261104115407-efb26be10d62");
 
         let req0 = encode_symbol_bars_request(&MacSymbolBarsRequest::daily(
@@ -1032,7 +1238,8 @@ mod tests {
                 699 => QFQ_START699_FRAME,
                 other => panic!("unexpected MAC start offset {other}"),
             };
-            let result = decode_raw_frame(frame, Market::Sz, SAMPLE.symbol);
+            let result =
+                decode_raw_frame(frame, Market::Sz, SAMPLE.symbol, KLINE_TYPE_DAILY, start);
             async move { result }
         };
 
@@ -1062,7 +1269,10 @@ mod tests {
 
         // Page 2: earlier 400 daily QFQ bars strictly before page 1's earliest date.
         let cutoff = parse_cutoff_date(&expected.page2_before).unwrap();
-        assert_eq!(cutoff, parse_cutoff_date(page1.next_before_date.as_deref().unwrap()).unwrap());
+        assert_eq!(
+            cutoff,
+            parse_cutoff_date(page1.next_before_date.as_deref().unwrap()).unwrap()
+        );
         let page2 = paginate_daily_bars(
             Market::Sz,
             SAMPLE.symbol,
@@ -1120,13 +1330,25 @@ mod tests {
             );
         }
         for bar in &combined {
-            assert!(seen.insert(bar.trading_date.as_str()), "duplicate date {}", bar.trading_date);
+            assert!(
+                seen.insert(bar.trading_date.as_str()),
+                "duplicate date {}",
+                bar.trading_date
+            );
         }
         assert_eq!(seen.len(), 1200);
 
         // Verify chunk boundary continuity (2024-01-04 from start=699 -> 2024-01-05 from start=0).
-        let jan04 = page1.bars.iter().find(|b| b.trading_date == "2024-01-04").unwrap();
-        let jan05 = page1.bars.iter().find(|b| b.trading_date == "2024-01-05").unwrap();
+        let jan04 = page1
+            .bars
+            .iter()
+            .find(|b| b.trading_date == "2024-01-04")
+            .unwrap();
+        let jan05 = page1
+            .bars
+            .iter()
+            .find(|b| b.trading_date == "2024-01-05")
+            .unwrap();
         assert_eq!(jan04.close, 18.77);
         assert_eq!(jan05.close, 18.88);
         assert_eq!(jan05.change_value, Some(0.11));
@@ -1141,14 +1363,32 @@ mod tests {
     #[test]
     fn distinguishes_qfq_from_unadjusted_on_fixed_historical_dates() {
         let expected: ExpectedFixture = serde_json::from_str(EXPECTED_JSON).unwrap();
-        let qfq_chunk = decode_raw_frame(QFQ_START699_FRAME, Market::Sz, SAMPLE.symbol).unwrap();
-        let none_chunk = decode_raw_frame(NONE_START699_FRAME, Market::Sz, SAMPLE.symbol).unwrap();
+        let qfq_chunk = decode_raw_frame(
+            QFQ_START699_FRAME,
+            Market::Sz,
+            SAMPLE.symbol,
+            KLINE_TYPE_DAILY,
+            699,
+        )
+        .unwrap();
+        let none_chunk = decode_raw_frame(
+            NONE_START699_FRAME,
+            Market::Sz,
+            SAMPLE.symbol,
+            KLINE_TYPE_DAILY,
+            699,
+        )
+        .unwrap();
         assert_eq!(qfq_chunk.bars.len(), 699);
         assert_eq!(none_chunk.bars.len(), 699);
 
         let find_close = |reply: &MacSymbolBarsReply, date: &str| {
             let target = NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
-            let bar = reply.bars.iter().find(|b| b.trading_date == target).unwrap();
+            let bar = reply
+                .bars
+                .iter()
+                .find(|b| b.trading_date == target)
+                .unwrap();
             round_ties_even(bar.close, reply.decimal)
         };
 
@@ -1206,7 +1446,14 @@ mod tests {
         let reply = exchange_symbol_bars(&mut client, &req).await.unwrap();
         server_task.await.unwrap();
 
-        let direct = decode_raw_frame(QFQ_START0_FRAME, Market::Sz, SAMPLE.symbol).unwrap();
+        let direct = decode_raw_frame(
+            QFQ_START0_FRAME,
+            Market::Sz,
+            SAMPLE.symbol,
+            KLINE_TYPE_DAILY,
+            0,
+        )
+        .unwrap();
         assert_eq!(reply, direct);
     }
 
@@ -1222,8 +1469,20 @@ mod tests {
             None,
             |start, _| async move {
                 match start {
-                    0 => decode_raw_frame(QFQ_START0_FRAME, Market::Sz, SAMPLE.symbol),
-                    699 => decode_raw_frame(QFQ_START699_FRAME, Market::Sz, SAMPLE.symbol),
+                    0 => decode_raw_frame(
+                        QFQ_START0_FRAME,
+                        Market::Sz,
+                        SAMPLE.symbol,
+                        KLINE_TYPE_DAILY,
+                        0,
+                    ),
+                    699 => decode_raw_frame(
+                        QFQ_START699_FRAME,
+                        Market::Sz,
+                        SAMPLE.symbol,
+                        KLINE_TYPE_DAILY,
+                        699,
+                    ),
                     _ => Ok(MacSymbolBarsReply {
                         market: Market::Sz.code_u16(),
                         code: SAMPLE.symbol.to_string(),
@@ -1266,31 +1525,70 @@ mod tests {
         .unwrap_err();
         assert_eq!(no_data, MacError::NoData);
 
-        // 3. Duplicate-page server terminates without looping forever.
+        // 3. Duplicate-page server (same bars echoed at next offset) returns DuplicatePage error
+        //    rather than falsely marking history as exhausted.
         let mut calls = 0usize;
-        let dup_guard = paginate_daily_bars(
+        let dup_err = paginate_daily_bars(
             Market::Sz,
             SAMPLE.symbol,
             Adjust::Qfq,
             800,
             None,
             None,
-            |_, _| {
+            |start, _| {
                 calls += 1;
-                async move { decode_raw_frame(QFQ_START0_FRAME, Market::Sz, SAMPLE.symbol) }
+                async move {
+                    let mut reply = decode_raw_frame(
+                        QFQ_START0_FRAME,
+                        Market::Sz,
+                        SAMPLE.symbol,
+                        KLINE_TYPE_DAILY,
+                        0,
+                    )?;
+                    reply.start = start;
+                    Ok(reply)
+                }
             },
         )
         .await
-        .unwrap();
+        .unwrap_err();
         assert_eq!(calls, 2);
-        assert_eq!(dup_guard.bars.len(), 699);
-        assert!(!dup_guard.has_more);
+        assert_eq!(dup_err, MacError::DuplicatePage { start: 699 });
 
-        // 4. Wrong method, oversized frame, corrupt zlib, truncated payload, wrong instrument.
+        // 4. Server ignoring start offset (echoing start=0 when offset=699) returns WrongOffset.
+        let wrong_offset_page = paginate_daily_bars(
+            Market::Sz,
+            SAMPLE.symbol,
+            Adjust::Qfq,
+            800,
+            None,
+            None,
+            |_, _| async move {
+                decode_raw_frame(
+                    QFQ_START0_FRAME,
+                    Market::Sz,
+                    SAMPLE.symbol,
+                    KLINE_TYPE_DAILY,
+                    0,
+                )
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            wrong_offset_page,
+            MacError::WrongOffset {
+                expected: 699,
+                actual: 0,
+            }
+        );
+
+        // 5. Wrong method, oversized frame, corrupt zlib, truncated payload, wrong instrument/period/offset.
         let mut bad_method = QFQ_START0_FRAME[..64].to_vec();
         bad_method[10..12].copy_from_slice(&0x0523u16.to_le_bytes());
         assert_eq!(
-            decode_raw_frame(&bad_method, Market::Sz, SAMPLE.symbol).unwrap_err(),
+            decode_raw_frame(&bad_method, Market::Sz, SAMPLE.symbol, KLINE_TYPE_DAILY, 0)
+                .unwrap_err(),
             MacError::WrongMethod {
                 expected: KMSG_MACSYMBOLBARS,
                 actual: 0x0523,
@@ -1310,26 +1608,162 @@ mod tests {
         bad_zlib[14..16].copy_from_slice(&64u16.to_le_bytes());
         bad_zlib.extend_from_slice(&[0xff, 0x00, 0xaa, 0x55]);
         assert!(matches!(
-            decode_raw_frame(&bad_zlib, Market::Sz, SAMPLE.symbol),
+            decode_raw_frame(&bad_zlib, Market::Sz, SAMPLE.symbol, KLINE_TYPE_DAILY, 0),
             Err(MacError::Decompress(_))
         ));
 
         assert_eq!(
-            decode_raw_frame(&QFQ_START0_FRAME[..100], Market::Sz, SAMPLE.symbol).unwrap_err(),
+            decode_raw_frame(
+                &QFQ_START0_FRAME[..100],
+                Market::Sz,
+                SAMPLE.symbol,
+                KLINE_TYPE_DAILY,
+                0
+            )
+            .unwrap_err(),
             MacError::Truncated
         );
 
         assert!(matches!(
-            decode_raw_frame(QFQ_START0_FRAME, Market::Sh, SAMPLE.symbol),
+            decode_raw_frame(
+                QFQ_START0_FRAME,
+                Market::Sh,
+                SAMPLE.symbol,
+                KLINE_TYPE_DAILY,
+                0
+            ),
             Err(MacError::WrongInstrument { .. })
         ));
         assert!(matches!(
-            decode_raw_frame(QFQ_START0_FRAME, Market::Sz, "000001"),
+            decode_raw_frame(QFQ_START0_FRAME, Market::Sz, "000001", KLINE_TYPE_DAILY, 0),
             Err(MacError::WrongInstrument { .. })
         ));
+        assert_eq!(
+            decode_raw_frame(QFQ_START0_FRAME, Market::Sz, SAMPLE.symbol, 5, 0).unwrap_err(),
+            MacError::WrongPeriod {
+                expected: 5,
+                actual: KLINE_TYPE_DAILY as u8,
+            }
+        );
+        assert_eq!(
+            decode_raw_frame(
+                QFQ_START0_FRAME,
+                Market::Sz,
+                SAMPLE.symbol,
+                KLINE_TYPE_DAILY,
+                699
+            )
+            .unwrap_err(),
+            MacError::WrongOffset {
+                expected: 699,
+                actual: 0,
+            }
+        );
+    }
 
-        assert!(matches!(parse_cutoff_date("20231345"), Err(MacError::InvalidDate(_))));
-        assert!(matches!(parse_cutoff_date("bad-date"), Err(MacError::InvalidDate(_))));
+    #[test]
+    fn parses_cutoff_dates_and_rejects_multibyte_or_malformed_inputs_without_panicking() {
+        let aug07 = NaiveDate::from_ymd_opt(2023, 8, 7).unwrap();
+        for valid in [
+            "20230807",
+            "2023-08-07",
+            " 2023-08-07 ",
+            "2023-08-07 15:00",
+            "2023-08-07 15:00:00",
+            "2023-08-07T15:00",
+            "2023-08-07T15:00:00",
+            "20230807150000",
+        ] {
+            assert_eq!(parse_cutoff_date(valid).unwrap(), aug07, "input={valid:?}");
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "20231345",
+            "2023-02-29",
+            "bad-date",
+            "2023-08-07abc",
+            "2023-08-07 25:00",
+            "20230807999999",
+            // Multibyte UTF-8 inputs that previously panicked when sliced at byte index 10.
+            "2023-08-你",
+            "2023-08-0你",
+            "2023-你-07",
+            "2023-08-07日",
+            "中文日期测试",
+        ] {
+            assert!(
+                matches!(parse_cutoff_date(invalid), Err(MacError::InvalidDate(_))),
+                "expected InvalidDate for {invalid:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fails_over_when_first_host_stalls_within_request_timeout() {
+        let stalled_addr = "mock-stalled:7709".to_string();
+        let healthy_addr = "mock-healthy:7709".to_string();
+
+        let (stalled_client, mut stalled_server) = tokio::io::duplex(1024);
+        let stalled_task = tokio::spawn(async move {
+            let mut req = [0u8; REQUEST_FRAME_BYTES];
+            let _ = stalled_server.read_exact(&mut req).await;
+            // Hold the connection open without replying so per-host budget must cut it off.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let (healthy_client, mut healthy_server) = tokio::io::duplex(65_536);
+        let healthy_task = tokio::spawn(async move {
+            for expected_start in [0u32, 699u32] {
+                let mut req = [0u8; REQUEST_FRAME_BYTES];
+                healthy_server.read_exact(&mut req).await.unwrap();
+                let start = u32::from_le_bytes([req[40], req[41], req[42], req[43]]);
+                assert_eq!(start, expected_start);
+                let frame = if start == 0 {
+                    QFQ_START0_FRAME
+                } else {
+                    QFQ_START699_FRAME
+                };
+                healthy_server.write_all(frame).await.unwrap();
+            }
+        });
+
+        let mut streams = std::collections::HashMap::from([
+            (stalled_addr.clone(), stalled_client),
+            (healthy_addr.clone(), healthy_client),
+        ]);
+
+        // Even though io_timeout (8s) exceeds request_timeout (600ms), per-host budgeting caps
+        // the stalled primary host (~300ms) so the healthy secondary host completes in time.
+        let started = Instant::now();
+        let request_timeout = Duration::from_millis(600);
+        let page = fetch_daily_from_candidates_with(
+            &[stalled_addr, healthy_addr.clone()],
+            Market::Sz,
+            SAMPLE.symbol,
+            DEFAULT_INITIAL_LIMIT,
+            None,
+            Adjust::Qfq,
+            started + request_timeout,
+            IO_TIMEOUT,
+            async |addr| {
+                streams
+                    .remove(addr)
+                    .ok_or_else(|| MacError::Connect(format!("missing mock host {addr}")))
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(started.elapsed() < request_timeout + Duration::from_millis(200));
+        assert_eq!(page.host.as_deref(), Some(healthy_addr.as_str()));
+        assert_eq!(page.bars.len(), DEFAULT_INITIAL_LIMIT);
+        assert_eq!(page.oldest_trading_date.as_deref(), Some("2023-08-08"));
+        assert_eq!(page.latest_trading_date.as_deref(), Some("2026-11-26"));
+
+        healthy_task.await.unwrap();
+        stalled_task.abort();
     }
 
     #[tokio::test]
@@ -1395,8 +1829,23 @@ mod tests {
         assert_eq!(page1_none.bars[0].trading_date, page1.bars[0].trading_date);
         assert_ne!(page1_none.bars[0].close, page1.bars[0].close);
 
+        // Verify real upstream end-of-history (prior to 002241.SZ IPO on 2008-05-22).
+        let before_ipo = fetch_daily_kline_before(
+            market,
+            SAMPLE.symbol,
+            DEFAULT_PAGE_LIMIT,
+            "2008-05-01",
+            Adjust::Qfq,
+            &config,
+        )
+        .await
+        .unwrap();
+        assert!(before_ipo.bars.is_empty());
+        assert!(!before_ipo.has_more);
+        assert_eq!(before_ipo.next_before_date, None);
+
         println!(
-            "source={} host={:?} code={} name={}\npage1 ({} bars): {} ~ {} (first={:?}, last={:?})\npage2 ({} bars, before={}): {} ~ {} (first={:?}, last={:?})\nunadjusted first close on {}: {} vs qfq {}",
+            "source={} host={:?} code={} name={}\npage1 ({} bars): {} ~ {} (first={:?}, last={:?})\npage2 ({} bars, before={}): {} ~ {} (first={:?}, last={:?})\nunadjusted first close on {}: {} vs qfq {}\nbefore_ipo (2008-05-01): bars={} has_more={}",
             page1.source,
             page1.host,
             page1.code,
@@ -1415,6 +1864,8 @@ mod tests {
             page1.bars[0].trading_date,
             page1_none.bars[0].close,
             page1.bars[0].close,
+            before_ipo.bars.len(),
+            before_ipo.has_more,
         );
     }
 }
