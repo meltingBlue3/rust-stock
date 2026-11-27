@@ -8,6 +8,7 @@ import {
 } from "./components/AlertModal.tsx";
 import { CloseConfirmModal } from "./components/CloseConfirmModal.tsx";
 import { DailyKlineChart } from "./components/DailyKlineChart.tsx";
+import { TimesharePanel } from "./components/TimesharePanel.tsx";
 import {
   DEFAULT_PAGE_LIMIT,
   applyEarlierKlineSuccess,
@@ -58,6 +59,7 @@ import type {
   Adjust,
   AlertEvent,
   AllMarketSessions,
+  ChartViewMode,
   DailyKLinePage,
   FocusAlertPayload,
   Instrument,
@@ -66,8 +68,24 @@ import type {
   Quote,
   QuotesRefreshErrorPayload,
   QuotesUpdatedPayload,
+  TickBundle,
+  TickTierFilter,
+  TimeshareBundle,
+  TimeshareMode,
   Workspace,
 } from "./types.ts";
+import {
+  applyTicksFailure,
+  applyTicksSuccess,
+  applyTimeshareFailure,
+  applyTimeshareSuccess,
+  beginTicksRequest,
+  beginTimeshareRequest,
+  createEmptyTimeshareState,
+  daysForTimeshareMode,
+  resetTimeshareForStockSwitch,
+  type TimeshareViewState,
+} from "./timeshare.ts";
 import "./App.css";
 
 const quantityFormat = new Intl.NumberFormat("zh-CN");
@@ -240,8 +258,12 @@ function App() {
   const [closeModalOpen, setCloseModalOpen] = useState(false);
   const [closeBusy, setCloseBusy] = useState(false);
 
+  const [chartView, setChartView] = useState<ChartViewMode>("kline");
   const [kline, setKline] = useState<KlineViewState>(() =>
     createEmptyKlineState("qfq"),
+  );
+  const [timeshare, setTimeshare] = useState<TimeshareViewState>(() =>
+    createEmptyTimeshareState(),
   );
   const [watchlistFilter, setWatchlistFilter] =
     useState<WatchlistFilter>("ALL");
@@ -252,14 +274,20 @@ function App() {
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
   const orderbookWrapRef = useRef<HTMLDivElement | null>(null);
 
-  // Unified request ownership: `selectionSeqRef` binds quote and K-line together
+  // Unified request ownership: `selectionSeqRef` binds quote, K-line, and timeshare/ticks together
   // per active stock selection so superseded slow responses can never cross-wire.
   const selectionSeqRef = useRef(0);
   const searchSubmitSeqRef = useRef(0);
   const quoteReqSeqRef = useRef(0);
   const klineReqSeqRef = useRef(0);
+  const timeshareReqSeqRef = useRef(0);
+  const ticksReqSeqRef = useRef(0);
+  const chartViewRef = useRef(chartView);
+  chartViewRef.current = chartView;
   const klineStateRef = useRef(kline);
   klineStateRef.current = kline;
+  const timeshareStateRef = useRef(timeshare);
+  timeshareStateRef.current = timeshare;
   const activeCodeRef = useRef("");
   const activeKeyRef = useRef("");
   const watchlistRef = useRef(watchlist);
@@ -401,6 +429,108 @@ function App() {
     [],
   );
 
+  const loadTimeshareAndTicks = useCallback(
+    async (
+      input: string,
+      mode: TimeshareMode,
+      tradeDate: string,
+      selectionId: number,
+      options?: {
+        skipCache?: boolean;
+        incremental?: boolean;
+        preCloseHint?: number | null;
+      },
+    ) => {
+      const tsReqId = ++timeshareReqSeqRef.current;
+      const tickReqId = ++ticksReqSeqRef.current;
+      const isTsCurrent = () =>
+        selectionSeqRef.current === selectionId &&
+        timeshareReqSeqRef.current === tsReqId;
+      const isTickCurrent = () =>
+        selectionSeqRef.current === selectionId &&
+        ticksReqSeqRef.current === tickReqId;
+
+      const skipCache = Boolean(options?.skipCache);
+      const incremental = Boolean(options?.incremental);
+      const days = daysForTimeshareMode(mode);
+      const reqDate = mode === "history" && tradeDate ? tradeDate : null;
+
+      setTimeshare((prev) =>
+        beginTicksRequest(
+          beginTimeshareRequest(prev, mode, tradeDate, incremental),
+          incremental,
+        ),
+      );
+
+      const fetchTicks = async (explicitDates?: string[] | null) => {
+        try {
+          const tickBundle = await invoke<TickBundle>("tick_transactions", {
+            input,
+            tradeDate: reqDate,
+            days,
+            skipCache,
+            explicitDates:
+              explicitDates && explicitDates.length > 0 ? explicitDates : null,
+          });
+          if (!isTickCurrent()) return;
+          setTimeshare((prev) => applyTicksSuccess(prev, tickBundle));
+        } catch (error) {
+          if (!isTickCurrent()) return;
+          setTimeshare((prev) => applyTicksFailure(prev, String(error)));
+        }
+      };
+
+      if (days === 1) {
+        // Single day: fetch timeshare and ticks concurrently for faster load
+        const tsPromise = invoke<TimeshareBundle>("timeshare_series", {
+          input,
+          tradeDate: reqDate,
+          days,
+          preClose:
+            options?.preCloseHint && options.preCloseHint > 0
+              ? options.preCloseHint
+              : null,
+        })
+          .then((bundle) => {
+            if (!isTsCurrent()) return;
+            setTimeshare((prev) =>
+              applyTimeshareSuccess(prev, bundle, nowTimeString(), incremental),
+            );
+          })
+          .catch((error) => {
+            if (!isTsCurrent()) return;
+            setTimeshare((prev) => applyTimeshareFailure(prev, String(error)));
+          });
+
+        await Promise.all([tsPromise, fetchTicks(null)]);
+        return;
+      }
+
+      // Multi-day (3d / 5d): fetch timeshare first so ticks align to the exact trading dates returned
+      try {
+        const bundle = await invoke<TimeshareBundle>("timeshare_series", {
+          input,
+          tradeDate: reqDate,
+          days,
+          preClose:
+            options?.preCloseHint && options.preCloseHint > 0
+              ? options.preCloseHint
+              : null,
+        });
+        if (!isTsCurrent()) return;
+        setTimeshare((prev) =>
+          applyTimeshareSuccess(prev, bundle, nowTimeString(), false),
+        );
+        await fetchTicks(bundle.tradeDates);
+      } catch (error) {
+        if (!isTsCurrent()) return;
+        setTimeshare((prev) => applyTimeshareFailure(prev, String(error)));
+        await fetchTicks(null);
+      }
+    },
+    [],
+  );
+
   const selectInstrument = useCallback(
     (target: Instrument, resolvedQuote?: { quote: Quote; startedAt: number }) => {
       const targetKey = instrumentKey(target);
@@ -417,9 +547,7 @@ function App() {
       setSearchOpen(false);
       setSearchError("");
       setQuoteError("");
-      setKline((prev) =>
-        beginStockSwitchKlineRequest(prev, adjust, currentPeriod),
-      );
+      setTimeshare((prev) => resetTimeshareForStockSwitch(prev));
 
       if (resolvedQuote) {
         setQuotesStore((prev) =>
@@ -434,15 +562,26 @@ function App() {
       } else {
         void loadQuote(targetKey, selectionId);
       }
-      void loadInitialKline(
-        targetKey,
-        targetCode,
-        currentPeriod,
-        adjust,
-        selectionId,
-      );
+
+      if (chartViewRef.current === "timeshare") {
+        setKline(() => createEmptyKlineState(adjust, currentPeriod));
+        void loadTimeshareAndTicks(targetKey, "today", "", selectionId, {
+          preCloseHint: resolvedQuote?.quote.previousClose ?? null,
+        });
+      } else {
+        setKline((prev) =>
+          beginStockSwitchKlineRequest(prev, adjust, currentPeriod),
+        );
+        void loadInitialKline(
+          targetKey,
+          targetCode,
+          currentPeriod,
+          adjust,
+          selectionId,
+        );
+      }
     },
-    [loadQuote, loadInitialKline],
+    [loadQuote, loadInitialKline, loadTimeshareAndTicks],
   );
 
   const loadEarlierKline = useCallback(async (origin: "drag" | "button") => {
@@ -1079,6 +1218,115 @@ function App() {
     );
   }
 
+  function handleSwitchToTimeshare() {
+    if (!displayInstrument || !activeKey) return;
+    // Preserve loaded K-line state untouched when switching to `分时`.
+    setChartView("timeshare");
+    const ts = timeshareStateRef.current;
+    if (ts.bundle?.instrumentKey !== activeKey && !ts.loadingTimeshare) {
+      void loadTimeshareAndTicks(
+        activeKey,
+        ts.mode,
+        ts.tradeDate,
+        selectionSeqRef.current,
+        { preCloseHint: quote?.previousClose ?? null },
+      );
+    }
+  }
+
+  function handleSelectKlinePeriodFromTimeshare(nextPeriod: PeriodCode) {
+    if (!displayInstrument || !activeKey || !code) return;
+    setChartView("kline");
+    const curKline = klineStateRef.current;
+    // Reuse preserved K-line state immediately if same instrument and period!
+    if (
+      curKline.loaded?.instrumentKey === activeKey &&
+      curKline.requestedPeriod === nextPeriod &&
+      curKline.bars.length > 0
+    ) {
+      return;
+    }
+    const prevWasMinute = isMinutePeriod(curKline.requestedPeriod);
+    const nextAdjust: Adjust = instrumentHidesAdjust(displayInstrument, nextPeriod)
+      ? "none"
+      : prevWasMinute || !curKline.loaded
+        ? instrumentDefaultAdjust(displayInstrument)
+        : curKline.requestedAdjust;
+    void loadInitialKline(
+      activeKey,
+      code,
+      nextPeriod,
+      nextAdjust,
+      selectionSeqRef.current,
+    );
+  }
+
+  function handleTimeshareModeChange(mode: TimeshareMode, tradeDate = "") {
+    if (!activeKey) return;
+    void loadTimeshareAndTicks(
+      activeKey,
+      mode,
+      tradeDate,
+      selectionSeqRef.current,
+      { preCloseHint: mode === "today" ? (quote?.previousClose ?? null) : null },
+    );
+  }
+
+  function handleTimeshareRefresh(skipCache: boolean) {
+    if (!activeKey) return;
+    const ts = timeshareStateRef.current;
+    void loadTimeshareAndTicks(
+      activeKey,
+      ts.mode,
+      ts.tradeDate,
+      selectionSeqRef.current,
+      {
+        skipCache,
+        incremental: !skipCache && ts.mode === "today",
+        preCloseHint: ts.mode === "today" ? (quote?.previousClose ?? null) : null,
+      },
+    );
+  }
+
+  // Intraday auto-refresh timer (10s) for today's timeshare & live ticks during active market sessions.
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      chartView !== "timeshare" ||
+      !timeshare.autoRefresh ||
+      timeshare.mode !== "today" ||
+      !activeKey ||
+      !activeSession?.isTrading
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const ts = timeshareStateRef.current;
+      if (ts.loadingTimeshare || ts.loadingTicks) return;
+      void loadTimeshareAndTicks(
+        activeKeyRef.current,
+        "today",
+        "",
+        selectionSeqRef.current,
+        {
+          skipCache: true,
+          incremental: true,
+          preCloseHint: quote?.previousClose ?? null,
+        },
+      );
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [
+    workspaceReady,
+    chartView,
+    timeshare.autoRefresh,
+    timeshare.mode,
+    activeKey,
+    activeSession?.isTrading,
+    quote?.previousClose,
+    loadTimeshareAndTicks,
+  ]);
+
   function handleToggleQuickIndex(targetIndex: Instrument) {
     const targetKey = instrumentKey(targetIndex);
     const currentPeriod = klineStateRef.current.requestedPeriod;
@@ -1092,17 +1340,23 @@ function App() {
       setQuickIndexOverride(null);
       setOrderbookOpen(false);
       setQuoteError("");
-      setKline((prev) =>
-        beginStockSwitchKlineRequest(prev, returnAdjust, currentPeriod),
-      );
+      setTimeshare((prev) => resetTimeshareForStockSwitch(prev));
       void loadQuote(returnKey, selectionId);
-      void loadInitialKline(
-        returnKey,
-        returnCode,
-        currentPeriod,
-        returnAdjust,
-        selectionId,
-      );
+      if (chartViewRef.current === "timeshare") {
+        setKline(() => createEmptyKlineState(returnAdjust, currentPeriod));
+        void loadTimeshareAndTicks(returnKey, "today", "", selectionId);
+      } else {
+        setKline((prev) =>
+          beginStockSwitchKlineRequest(prev, returnAdjust, currentPeriod),
+        );
+        void loadInitialKline(
+          returnKey,
+          returnCode,
+          currentPeriod,
+          returnAdjust,
+          selectionId,
+        );
+      }
       return;
     }
 
@@ -1111,17 +1365,23 @@ function App() {
     setQuickIndexOverride(targetIndex);
     setOrderbookOpen(false);
     setQuoteError("");
-    setKline((prev) =>
-      beginStockSwitchKlineRequest(prev, "none", currentPeriod),
-    );
+    setTimeshare((prev) => resetTimeshareForStockSwitch(prev));
     void loadQuote(targetKey, selectionId);
-    void loadInitialKline(
-      targetKey,
-      targetCode,
-      currentPeriod,
-      "none",
-      selectionId,
-    );
+    if (chartViewRef.current === "timeshare") {
+      setKline(() => createEmptyKlineState("none", currentPeriod));
+      void loadTimeshareAndTicks(targetKey, "today", "", selectionId);
+    } else {
+      setKline((prev) =>
+        beginStockSwitchKlineRequest(prev, "none", currentPeriod),
+      );
+      void loadInitialKline(
+        targetKey,
+        targetCode,
+        currentPeriod,
+        "none",
+        selectionId,
+      );
+    }
   }
 
   async function handleCreateAlert(payload: CreateAlertPayload) {
@@ -1281,11 +1541,18 @@ function App() {
 
   const staleErrorText = activeQuoteEntry?.staleError ?? (quote ? quoteError : "");
 
-  const headerStatusText = kline.loaded
-    ? `${formatPeriodLabel(kline.loaded.period)} · ${kline.loaded.sourceLabel} · ${formatAdjustLabel(kline.loaded.actualAdjust)}`
-    : kline.loadingInitial
-      ? `${formatPeriodLabel(kline.requestedPeriod)} · 加载中…`
-      : `${formatPeriodLabel(kline.requestedPeriod)} · 未加载`;
+  const headerStatusText =
+    chartView === "timeshare"
+      ? timeshare.bundle
+        ? `分时 · ${timeshare.bundle.sourceLabel}${timeshare.bundle.isMultiDay ? ` · ${timeshare.bundle.tradeDates.length}日` : ""}`
+        : timeshare.loadingTimeshare
+          ? "分时 · 加载中…"
+          : "分时 · 未加载"
+      : kline.loaded
+        ? `${formatPeriodLabel(kline.loaded.period)} · ${kline.loaded.sourceLabel} · ${formatAdjustLabel(kline.loaded.actualAdjust)}`
+        : kline.loadingInitial
+          ? `${formatPeriodLabel(kline.requestedPeriod)} · 加载中…`
+          : `${formatPeriodLabel(kline.requestedPeriod)} · 未加载`;
 
   return (
     <div className="app-shell">
@@ -2024,78 +2291,134 @@ function App() {
                 ) : null}
               </div>
 
-              {/* Multi-Period K-Line Chart Region */}
-              <DailyKlineChart
-                code={code}
-                activeKey={activeKey}
-                currency={activeCurrency}
-                priceDecimals={activeDecimals}
-                hideAdjust={hideAdjust}
-                quickIndexReturnLabel={
-                  quickIndexOverride && activeInstrument
-                    ? activeInstrument.name
-                    : null
-                }
-                bars={kline.bars}
-                loaded={kline.loaded}
-                updateMeta={kline.updateMeta}
-                requestedPeriod={kline.requestedPeriod}
-                requestedAdjust={kline.requestedAdjust}
-                loadingInitial={kline.loadingInitial}
-                loadingMore={kline.loadingMore}
-                initialError={kline.initialError}
-                pageError={kline.pageError}
-                pageErrorRequiresReload={kline.pageErrorRequiresReload}
-                pageErrorReloadSource={kline.pageErrorReloadSource}
-                pageErrorReloadSourceLabel={kline.pageErrorReloadSourceLabel}
-                pageFeedback={kline.pageFeedback}
-                alerts={activeAlertsForInstrument}
-                recentEvents={recentEvents}
-                onPeriodChange={handlePeriodChange}
-                onAdjustChange={handleAdjustChange}
-                onExitQuickIndex={
-                  quickIndexOverride
-                    ? () => handleToggleQuickIndex(quickIndexOverride)
-                    : undefined
-                }
-                onReload={() => {
-                  const pin = kline.loaded?.pinnedSource ?? undefined;
-                  const period = kline.requestedPeriod;
-                  void loadInitialKline(
-                    activeKey,
-                    code,
-                    period,
-                    kline.requestedAdjust,
-                    selectionSeqRef.current,
-                    pin,
-                    pin
-                      ? Math.max(defaultLimitForPeriod(period), kline.bars.length)
-                      : undefined,
-                  );
-                }}
-                onReloadWithSource={(source) => {
-                  const period = kline.requestedPeriod;
-                  const targetLimit = computeSourceSwitchReloadLimit(
-                    klineStateRef.current.bars.length,
-                    defaultLimitForPeriod(period),
-                  );
-                  void loadInitialKline(
-                    activeKey,
-                    code,
-                    period,
-                    kline.requestedAdjust,
-                    selectionSeqRef.current,
-                    source,
-                    targetLimit,
-                  );
-                }}
-                onLoadEarlier={(origin) => void loadEarlierKline(origin)}
-                onOpenAlerts={() => {
-                  setAlertError("");
-                  setAlertNotice("");
-                  setAlertModalOpen(true);
-                }}
-              />
+              {/* Multi-Period K-Line or Timeshare + Tick-by-Tick Region */}
+              {chartView === "timeshare" ? (
+                <TimesharePanel
+                  code={code}
+                  currency={activeCurrency}
+                  priceDecimals={activeDecimals}
+                  quickIndexReturnLabel={
+                    quickIndexOverride && activeInstrument
+                      ? activeInstrument.name
+                      : null
+                  }
+                  state={timeshare}
+                  activeAlertCount={activeEnabledAlertsCount}
+                  hasTriggeredAlert={unackEventsByKey.has(activeKey)}
+                  onSelectKlinePeriod={handleSelectKlinePeriodFromTimeshare}
+                  onModeChange={handleTimeshareModeChange}
+                  onForceRefresh={() => handleTimeshareRefresh(true)}
+                  onRefresh={() => handleTimeshareRefresh(false)}
+                  onToggleAutoRefresh={() =>
+                    setTimeshare((prev) => ({
+                      ...prev,
+                      autoRefresh: !prev.autoRefresh,
+                    }))
+                  }
+                  onToggleTickPane={() =>
+                    setTimeshare((prev) => ({
+                      ...prev,
+                      tickPaneOpen: !prev.tickPaneOpen,
+                    }))
+                  }
+                  onTierFilterChange={(tier: TickTierFilter) =>
+                    setTimeshare((prev) => ({
+                      ...prev,
+                      tierFilter: tier,
+                      tickPage: 1,
+                    }))
+                  }
+                  onTickPageChange={(page: number) =>
+                    setTimeshare((prev) => ({
+                      ...prev,
+                      tickPage: page,
+                    }))
+                  }
+                  onOpenAlerts={() => {
+                    setAlertError("");
+                    setAlertNotice("");
+                    setAlertModalOpen(true);
+                  }}
+                  onExitQuickIndex={
+                    quickIndexOverride
+                      ? () => handleToggleQuickIndex(quickIndexOverride)
+                      : undefined
+                  }
+                />
+              ) : (
+                <DailyKlineChart
+                  code={code}
+                  activeKey={activeKey}
+                  currency={activeCurrency}
+                  priceDecimals={activeDecimals}
+                  hideAdjust={hideAdjust}
+                  quickIndexReturnLabel={
+                    quickIndexOverride && activeInstrument
+                      ? activeInstrument.name
+                      : null
+                  }
+                  bars={kline.bars}
+                  loaded={kline.loaded}
+                  updateMeta={kline.updateMeta}
+                  requestedPeriod={kline.requestedPeriod}
+                  requestedAdjust={kline.requestedAdjust}
+                  loadingInitial={kline.loadingInitial}
+                  loadingMore={kline.loadingMore}
+                  initialError={kline.initialError}
+                  pageError={kline.pageError}
+                  pageErrorRequiresReload={kline.pageErrorRequiresReload}
+                  pageErrorReloadSource={kline.pageErrorReloadSource}
+                  pageErrorReloadSourceLabel={kline.pageErrorReloadSourceLabel}
+                  pageFeedback={kline.pageFeedback}
+                  alerts={activeAlertsForInstrument}
+                  recentEvents={recentEvents}
+                  onPeriodChange={handlePeriodChange}
+                  onAdjustChange={handleAdjustChange}
+                  onSwitchToTimeshare={handleSwitchToTimeshare}
+                  onExitQuickIndex={
+                    quickIndexOverride
+                      ? () => handleToggleQuickIndex(quickIndexOverride)
+                      : undefined
+                  }
+                  onReload={() => {
+                    const pin = kline.loaded?.pinnedSource ?? undefined;
+                    const period = kline.requestedPeriod;
+                    void loadInitialKline(
+                      activeKey,
+                      code,
+                      period,
+                      kline.requestedAdjust,
+                      selectionSeqRef.current,
+                      pin,
+                      pin
+                        ? Math.max(defaultLimitForPeriod(period), kline.bars.length)
+                        : undefined,
+                    );
+                  }}
+                  onReloadWithSource={(source) => {
+                    const period = kline.requestedPeriod;
+                    const targetLimit = computeSourceSwitchReloadLimit(
+                      klineStateRef.current.bars.length,
+                      defaultLimitForPeriod(period),
+                    );
+                    void loadInitialKline(
+                      activeKey,
+                      code,
+                      period,
+                      kline.requestedAdjust,
+                      selectionSeqRef.current,
+                      source,
+                      targetLimit,
+                    );
+                  }}
+                  onLoadEarlier={(origin) => void loadEarlierKline(origin)}
+                  onOpenAlerts={() => {
+                    setAlertError("");
+                    setAlertNotice("");
+                    setAlertModalOpen(true);
+                  }}
+                />
+              )}
             </div>
           ) : (
             <div className="startup-panel">

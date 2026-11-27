@@ -1,5 +1,7 @@
 use std::{
     collections::BTreeMap,
+    future::Future,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -21,6 +23,11 @@ pub const SOURCE_ID: &str = "eastmoney";
 pub const SOURCE_LABEL: &str = "东方财富";
 
 const ENDPOINT: &str = "https://push2his.eastmoney.com/api/qt/stock/kline/get";
+pub const TRENDS2_HOSTS: [&str; 2] = [
+    "https://push2his.eastmoney.com",
+    "https://push2delay.eastmoney.com",
+];
+static TRENDS2_HOST_IDX: AtomicUsize = AtomicUsize::new(0);
 const REFERER: &str = "https://quote.eastmoney.com";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -461,6 +468,252 @@ fn parse_raw_kline_row(line: &str, period: KlinePeriod) -> Option<EastMoneyRawRo
     ))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trends2Point {
+    pub date: String,
+    pub time: String,
+    pub price: f64,
+    pub avg: f64,
+    pub volume: u64,
+    pub amount: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trends2Reply {
+    pub code: String,
+    pub name: String,
+    pub pre_close: f64,
+    pub points: Vec<Trends2Point>,
+}
+
+#[derive(Deserialize)]
+struct Trends2Response {
+    #[serde(default)]
+    rc: i64,
+    #[serde(default)]
+    code: i64,
+    data: Option<Trends2Data>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Trends2Data {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    market: u16,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    pre_close: Option<f64>,
+    #[serde(default)]
+    pre_price: Option<f64>,
+    #[serde(default)]
+    trends: Vec<String>,
+}
+
+pub fn build_trends2_url(host: &str, secid: &str, ndays: u8, timestamp_ms: u128) -> String {
+    let base = host.trim_end_matches('/');
+    let clamped_days = ndays.clamp(1, 5);
+    format!(
+        "{base}/api/qt/stock/trends2/get?secid={secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58&iscr=0&ndays={clamped_days}&_={timestamp_ms}"
+    )
+}
+
+pub fn parse_trends2_response(
+    bytes: &[u8],
+    instrument: &Instrument,
+    expected_secid: &str,
+) -> Result<Trends2Reply, EastMoneyError> {
+    let trimmed = bytes.trim_ascii();
+    if trimmed.is_empty() {
+        return Err(EastMoneyError::Decode("分时响应为空".into()));
+    }
+    if trimmed.starts_with(b"<") {
+        return Err(EastMoneyError::Decode(
+            "分时响应为 HTML 页面而非 JSON".into(),
+        ));
+    }
+    let parsed: Trends2Response =
+        serde_json::from_slice(trimmed).map_err(|e| EastMoneyError::Decode(e.to_string()))?;
+    if parsed.rc != 0 || parsed.code != 0 {
+        return Err(EastMoneyError::ApiError {
+            rc: parsed.rc,
+            code: parsed.code,
+        });
+    }
+    let Some(data) = parsed.data else {
+        return Err(EastMoneyError::NoData);
+    };
+    if data.code.trim().is_empty() {
+        return Err(EastMoneyError::NoData);
+    }
+    let actual = format!("{}.{}", data.market, data.code.trim());
+    if !actual.eq_ignore_ascii_case(expected_secid) {
+        return Err(EastMoneyError::WrongInstrument {
+            expected: expected_secid.to_string(),
+            actual,
+        });
+    }
+
+    let pre_close = data
+        .pre_close
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| data.pre_price.filter(|v| v.is_finite() && *v > 0.0))
+        .unwrap_or(0.0);
+
+    let mut points = Vec::with_capacity(data.trends.len());
+    for line in &data.trends {
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        if parts.len() < 8 {
+            continue;
+        }
+        let Some((date_part, time_part)) = parts[0].split_once(' ') else {
+            continue;
+        };
+        let Some(price) = parse_opt_f64(parts[2]).filter(|v| *v > 0.0) else {
+            continue;
+        };
+        let volume = parse_opt_f64(parts[5]).unwrap_or(0.0).max(0.0).round() as u64;
+        let amount = parse_opt_f64(parts[6]).unwrap_or(0.0).max(0.0);
+        let avg = parse_opt_f64(parts[7])
+            .filter(|v| *v > 0.0)
+            .unwrap_or(price);
+
+        points.push(Trends2Point {
+            date: date_part.to_string(),
+            time: time_part.chars().take(5).collect(),
+            price,
+            avg,
+            volume,
+            amount,
+        });
+    }
+    if points.is_empty() {
+        return Err(EastMoneyError::NoData);
+    }
+
+    let name = if data.name.trim().is_empty() {
+        instrument.name.to_string()
+    } else {
+        data.name.trim().to_string()
+    };
+
+    Ok(Trends2Reply {
+        code: instrument.ts_code(),
+        name,
+        pre_close,
+        points,
+    })
+}
+
+/// Sticky host failover for EastMoney `trends2` (`push2his` <-> `push2delay`, up to 2 attempts per host).
+/// On success, persists the winning host index into `host_idx` so subsequent calls stick to the working host.
+pub async fn fetch_trends2_bytes_with<F, Fut>(
+    hosts: &[&str],
+    host_idx: &AtomicUsize,
+    secid: &str,
+    ndays: u8,
+    mut fetch_url: F,
+) -> Result<(Vec<u8>, String), EastMoneyError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, EastMoneyError>>,
+{
+    if hosts.is_empty() {
+        return Err(EastMoneyError::Network("未配置东方财富分时主机。".into()));
+    }
+    let start_idx = host_idx.load(Ordering::Relaxed) % hosts.len();
+    let mut last_err: Option<EastMoneyError> = None;
+
+    for offset in 0..hosts.len() {
+        let idx = (start_idx + offset) % hosts.len();
+        let host = hosts[idx];
+        for _attempt in 0..2 {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let url = build_trends2_url(host, secid, ndays, ts);
+            match fetch_url(url).await {
+                Ok(bytes) => {
+                    host_idx.store(idx, Ordering::Relaxed);
+                    let host_label = host
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .to_string();
+                    return Ok((bytes, host_label));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or(EastMoneyError::NoData))
+}
+
+pub async fn fetch_trends2(
+    client: &Client,
+    instrument: &Instrument,
+    ndays: u8,
+) -> Result<(Trends2Reply, String), EastMoneyError> {
+    let candidates = instrument.eastmoney_secid_candidates();
+    let mut last_err: Option<EastMoneyError> = None;
+
+    for secid in candidates {
+        let fetch_res =
+            fetch_trends2_bytes_with(&TRENDS2_HOSTS, &TRENDS2_HOST_IDX, &secid, ndays, |url| {
+                let client = client.clone();
+                async move {
+                    let resp = client
+                        .get(&url)
+                        .header(header::USER_AGENT, USER_AGENT)
+                        .header(header::ACCEPT, "*/*")
+                        .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
+                        .header(header::REFERER, REFERER)
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            if e.is_timeout() {
+                                EastMoneyError::Timeout
+                            } else {
+                                EastMoneyError::Network(e.to_string())
+                            }
+                        })?;
+                    if !resp.status().is_success() {
+                        return Err(EastMoneyError::HttpStatus(resp.status().as_u16()));
+                    }
+                    resp.bytes()
+                        .await
+                        .map(|b| b.to_vec())
+                        .map_err(|e| EastMoneyError::Network(e.to_string()))
+                }
+            })
+            .await;
+
+        let (bytes, host) = match fetch_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+
+        match parse_trends2_response(&bytes, instrument, &secid) {
+            Ok(reply) => return Ok((reply, host)),
+            Err(err @ EastMoneyError::NoData) => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(last_err.unwrap_or(EastMoneyError::NoData))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,6 +946,60 @@ mod tests {
             earlier.bars.last().unwrap().volume + first.bars[0].volume,
             2000.0
         );
+    }
+
+    #[tokio::test]
+    async fn parses_trends2_fixture_and_sticks_to_failover_host_after_push2his_failure() {
+        const TRENDS2_NDX: &[u8] = include_bytes!("../tests/fixtures/eastmoney-trends2-ndx.json");
+        let ndx = Instrument::lookup("100.NDX").unwrap();
+
+        let parsed = parse_trends2_response(TRENDS2_NDX, &ndx, "100.NDX").unwrap();
+        assert_eq!(parsed.code, "100.NDX");
+        assert_eq!(parsed.name, "纳斯达克100");
+        assert!((parsed.pre_close - 26214.17).abs() < 1e-2);
+        assert_eq!(parsed.points.len(), 5);
+        assert_eq!(parsed.points[0].date, "2026-11-25");
+        assert_eq!(parsed.points[0].time, "09:30");
+        assert!((parsed.points[4].price - 26046.90).abs() < 1e-2);
+
+        // Sticky failover: push2his fails twice -> switches to push2delay -> persists index 1.
+        let host_idx = AtomicUsize::new(0);
+        let mut called_urls = Vec::new();
+        let (bytes, host) =
+            fetch_trends2_bytes_with(&TRENDS2_HOSTS, &host_idx, "100.NDX", 1, |url| {
+                called_urls.push(url.clone());
+                async move {
+                    if url.starts_with("https://push2his.eastmoney.com") {
+                        Err(EastMoneyError::Network("connection reset by WAF".into()))
+                    } else {
+                        Ok(TRENDS2_NDX.to_vec())
+                    }
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(host, "push2delay.eastmoney.com");
+        assert_eq!(host_idx.load(Ordering::Relaxed), 1);
+        assert_eq!(called_urls.len(), 3); // 2 retries on push2his + 1 success on push2delay
+        assert!(called_urls[0].starts_with("https://push2his.eastmoney.com"));
+        assert!(called_urls[1].starts_with("https://push2his.eastmoney.com"));
+        assert!(called_urls[2].starts_with("https://push2delay.eastmoney.com"));
+        assert_eq!(bytes, TRENDS2_NDX);
+
+        // Second call starts DIRECTLY on push2delay without touching push2his!
+        let mut second_urls = Vec::new();
+        let (_bytes2, host2) =
+            fetch_trends2_bytes_with(&TRENDS2_HOSTS, &host_idx, "100.NDX", 3, |url| {
+                second_urls.push(url.clone());
+                async move { Ok(TRENDS2_NDX.to_vec()) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(host2, "push2delay.eastmoney.com");
+        assert_eq!(second_urls.len(), 1);
+        assert!(second_urls[0].starts_with("https://push2delay.eastmoney.com"));
+        assert!(second_urls[0].contains("ndays=3"));
     }
 
     #[tokio::test]

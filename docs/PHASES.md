@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-**Phase 0、Phase 1（1A/1B）、Phase 2、Phase 3A（多市场标的体系与跨时区预警）与 Phase 3B（10 周期多周期 K 线、通达信 MAC Ex / Yahoo 跨市场历史 K 线与 5 维混源保护）已完成代码、离线回放测试、前端构建与真实上游只读抽查；下一项推进 Phase 3C（分时图 + 全量分笔成交）。**
+**Phase 0、Phase 1（1A/1B）、Phase 2、Phase 3A（多市场标的体系与跨时区预警）、Phase 3B（10 周期多周期 K 线与跨市场历史 K 线）与 Phase 3C（当日/历史/多日分时图、全量分笔升序归一、大中小单净流入与 SQLite 5 分钟缓存）已完成代码、离线回放测试、前端构建与真实上游只读抽查；下一项推进 Phase 3D（场内/场外基金双轨体系与 Phase 3 终验打包）。**
 
 - **Phase 0**：已有 Windows x64 安装包、`002241.SZ` 的腾讯实时报价、同一份 GB18030 样本的新旧回放，以及 SQLite 自选添加、移除和重启恢复。
 - **Phase 1A**：已在 Rust 实现通达信 MAC（`KMSG_MACSYMBOLBARS = 0x122e`）日 K 协议编码、响应头与 zlib 解压解析、按实际返回条数（699 根）推进 `start` 偏移分页及前复权 / 不复权支持。基于基准提交 `b8535cbb0f876c51f8e2f0b5e24736357de4faef` 与锁定 `gotdx v0.0.0-20261104115407-efb26be10d62`，已完成 `002241.SZ` 最近一页（800 根）与更早一页（400 根）共 1,200 根前复权日 K 的离线逐条对照与真实上游只读抽查。 [验收记录](../README.md#旧版回放和上游检查) · [MAC 日 K 实现](../src-tauri/src/tdx_mac.rs)
@@ -12,6 +12,7 @@
 - **Phase 2（沪深 A 股可用版）**：已落地全量 5,151 只沪深 A 股索引与代码/名称/拼音实时联想搜索（`search_instruments`）、腾讯批量实时报价（`quote_batch`）与 5 秒后台推送、主 K 线首屏 5 级与分页 3 级降级路由、SQLite v2 迁移（`002_alerts.sql`）与价位预警引擎、系统托盘与窗口关闭确认及 Windows 原生通知点击回跳，并产出 Windows x64 NSIS 安装包。 [设计规则](design/PHASE2-DESIGN.md) · [K 线路由](../src-tauri/src/kline_router.rs) · [价位预警](../src-tauri/src/alerts.rs) · [后台监控](../src-tauri/src/monitor.rs) · [托盘与通知](../src-tauri/src/tray.rs)
 - **Phase 3A（多市场标的体系、北/港/美/指数/ETF 实时行情与跨时区预警）**：已从旧版基线 `b8535cbb0f876c51f8e2f0b5e24736357de4faef` 提取并内嵌 24,423 条多市场静态种子（沪深 5,151 + 北交所 267 + 港股 4,420 + 美股 14,500 + 沪深北/中证/海外指数与场内 ETF 85，含有效前缀动态兜底与 `(market, kind, symbol)` 复合主键防碰撞）、扩展腾讯 `bj*` / `r_hk*` / 指数 / 3 位小数 ETF 与全球指数适配器、新增新浪美股 `gb_*` 含盘前/盘后与美东夏令时转换适配器、完成并发多市场批量路由器与物理 K 线市场隔离守卫（严禁港/美/中证/海外落入 TDX MAC 主链）、新增 SQLite v3 迁移（`003_phase3_market_expansion.sql`）与 `chrono-tz` 跨时区交易时段/节假日缓存，并升级前端多市场筛选栏、徽章、币种精度、美股盘前盘后条、盘口降级与实时交易状态指示灯。44 项 Rust 离线测试、13 项前端离线测试、`cargo fmt/clippy`、`npm run build`、`git diff --check` 及 8/9 真实上游只读抽查（含 `live_sina_us_batch_quote` 与 8 市场并发 `live_multimarket_batch_quote`，仅东财 WAF 断连为已知上游限制）全部通过。 [设计规则](design/PHASE3-DESIGN.md) · [新浪美股适配器](../src-tauri/src/sina_quote.rs) · [多市场索引](../src-tauri/src/instrument.rs) · [验收记录](../README.md#4-phase-3a-多市场标的与实时行情验收2026-11-27)
 - **Phase 3B（10 周期多周期 K 线与跨市场历史 K 线）**：已落地统一周期模型（10 主周期 `1m/5m/15m/30m/60m/day/week/month/quarter/year` + 3 聚合周期 `10m/120m/半年`）与 `kline_page` 命令（保留 `daily_kline` 兼容别名），新增通达信 MAC Ex（`ExLogin 0x2454` + `ExKLine2 0x2489`，port `7727`，699 步长翻页，覆盖港股主板/创业板、美股与中证指数）与 Yahoo Finance 日 K 兜底（严格 3 条件守卫：`HK/US` 个股 + 日 K + 不复权），扩展通达信 MAC / 通达信标准 / 东财 / 新浪 / 腾讯多周期与跨市场能力，升级前端 10 周期选择栏、大盘指数速览条（上证/创业板/科创50/北证50）、Lightweight Charts v5 UTC 墙钟分钟渲染、分钟 `YYYYMMDDHHmmss` 游标翻页、动态复权显隐与 5 维混源保护（`instrumentKey/code, period, source, actualAdjust, synthetic`）。54 项 Rust 离线测试（含 13 份实帧/真实 JSON 样本回放）、15 项前端离线测试、`cargo fmt/clippy`、`npm run build`、`git diff --check` 及 10/11 真实上游只读抽查（含 `live_tdx_mac_ex_hk_us_csi_kline` 与 `live_yahoo_hk_and_us_daily_kline`，仅东财 WAF 断连为已知上游限制）全部通过。 [周期模型](../src-tauri/src/kline.rs) · [通达信 MAC Ex](../src-tauri/src/tdx_mac_ex.rs) · [Yahoo 兜底](../src-tauri/src/yahoo.rs) · [K 线路由](../src-tauri/src/kline_router.rs) · [验收记录](../README.md#5-phase-3b-多周期与跨市场历史-k-线验收2026-11-27)
+- **Phase 3C（当日/历史/多日分时图与全量分笔成交）**：已新增 `timeshare.rs`（当日 / 历史日期 / 3 日 / 5 日分时路由与非交易日自动跳过）与 `ticks.rs`（全量分笔严格升序归一、上限 50,000 笔、4 档超大/大/中/小单与分钟对齐累计净流入、SQLite `tick_cache_meta`/`tick_cache_rows` 5 分钟 TTL 缓存与 `skipCache` 原子覆盖），扩展 `tdx_std.rs`（`0x0537`/`0x0feb`/`0x0fc5`/`0x0fc6`，含 3 位小数 ETF `base_unit=1000`）、`tdx_mac.rs`（`MACTickCharts 0x123e` 与 `MACTransactions 0x122f` 并物理隔离于 `SH/SZ/BJ`，实测验证 MAC 对 `MarketHK=3` 存在错映射至深市 `000700.SZ` 问题）、`tdx_mac_ex.rs`（`0x248b`/`0x248c`/`0x2412` 覆盖港/美/中证分时与港美分笔，含收盘零价前值延续与港股 `vol` 股口径）、`eastmoney.rs`（`trends2` + `push2his ↔ push2delay` 粘性主备切域）、`tencent.rs`（`minute/query` & `UsMinute/query`）与 `yahoo.rs`（海外全局指数 1m 兜底），并通过 `timeshare_series` / `tick_transactions` Tauri 命令接入前端 `TimesharePanel.tsx`（切至「分时」不销毁已加载 K 线、高分屏 Canvas 价格/VWAP/昨收/午休分隔/成交量/4 档净流入三联图、可折叠右侧分笔明细与缓存/强刷直取控制）。70 项 Rust 离线测试（新增 25 份实帧/JSON 样本回放与缓存/分档/切域测试）、20 项前端离线测试、`cargo fmt/clippy`、`npm run build`、`git diff --check` 及 Phase 3C 跨市场真实上游只读抽查（`002241.SZ` 1d/3d + 4,777 笔分笔与 5m 缓存命中、`510300.SH` 3 位小数 ETF + 4,899 笔、`920799.BJ`、`000001.SH` 指数无分笔保护、`00700.HK`、`AAPL.US`、`930599.CSI`、`100.NDX`、`100.HSI`）全部通过。 [分时路由](../src-tauri/src/timeshare.rs) · [全量分笔与缓存](../src-tauri/src/ticks.rs) · [分时前端组件](../src/components/TimesharePanel.tsx) · [验收记录](../README.md#6-phase-3c-分时图与全量分笔成交验收2026-11-27)
 
 建议将各阶段的代码、依赖锁文件、样本和项目文档持续纳入 Git 基线，便于后续定位数据行为变化。
 
@@ -42,7 +43,7 @@
   - 交付安装包：`src-tauri/target/release/bundle/nsis/Rust Stock_0.1.0_x64-setup.exe`（2.94 MiB）。
 - **人工安装版终验清单**：运行上述 NSIS 安装包完成「搜索沪深 A 股 → 加入多只自选 → 查看日 K 与向左翻历史 → 创建价位预警（或测试通知）→ 隐藏至托盘 → 收到 Windows 原生通知 → 点击通知/托盘定位回到目标标的 → 确认退出停止监控」。
 
-### Phase 3 行情扩展（3A / 3B 已完成，下一步推进 3C）
+### Phase 3 行情扩展（3A / 3B / 3C 已完成，下一步推进 3D）
 
 按 [重写 Spec](GO-STOCK-REWRITE-SPEC.md) 与 [Phase 3 设计规则](design/PHASE3-DESIGN.md)（[交互原型与路由推演器](design/phase3-market-expansion.html)）分 3A–3D 四批推进：
 
@@ -57,7 +58,11 @@
   - 跨市场历史 K 线适配器：[tdx_mac_ex.rs](../src-tauri/src/tdx_mac_ex.rs)（`ExLogin 0x2454` + `ExKLine2 0x2489`，港股主板 `31` / 创业板 `48`、美股 `74`、中证指数 `62`）、[yahoo.rs](../src-tauri/src/yahoo.rs)（3 条件守卫日 K 兜底），以及 [tdx_mac.rs](../src-tauri/src/tdx_mac.rs)、[tdx_std.rs](../src-tauri/src/tdx_std.rs)、[eastmoney.rs](../src-tauri/src/eastmoney.rs)、[sina_kline.rs](../src-tauri/src/sina_kline.rs)、[tencent_kline.rs](../src-tauri/src/tencent_kline.rs) 的多周期/跨市场扩展。
   - 前端多周期与混源保护：[kline.ts](../src/kline.ts)、[DailyKlineChart.tsx](../src/components/DailyKlineChart.tsx)、[App.tsx](../src/App.tsx)、[quotes.ts](../src/quotes.ts)（10 周期选择栏、大盘指数速览条、UTC 墙钟分钟渲染、动态复权显隐、`tdx-mac-ex` 复权降级提示条与 5 维混源保护）。
   - 验收详情见 [README Phase 3B 验收记录](../README.md#5-phase-3b-多周期与跨市场历史-k-线验收2026-11-27)。
-- **Phase 3C（下一项）**：分时图 + 全量分笔成交（`tick_cache_meta` / `tick_cache_rows`）及盘中增量合并。
-- **Phase 3D**：场外基金搜索、估算净值与持仓收益独立工作台（`followed_funds`）。
+- **Phase 3C（已完成验收）**：
+  - 分时与分笔协议扩展：[tdx_std.rs](../src-tauri/src/tdx_std.rs)（`0x0537` 当日分时、`0x0feb` 历史分时、`0x0fc5`/`0x0fc6` 600 笔/页全量分笔）、[tdx_mac.rs](../src-tauri/src/tdx_mac.rs)（仅限 `SH/SZ/BJ` 的 `MACTickCharts 0x123e` 多日分时与 `MACTransactions 0x122f` 秒级分笔）、[tdx_mac_ex.rs](../src-tauri/src/tdx_mac_ex.rs)（港/美/中证 `0x248b`/`0x248c` 分时与 `0x2412` 港美分笔）、[eastmoney.rs](../src-tauri/src/eastmoney.rs)（`trends2` + `push2his ↔ push2delay` 粘性切域）、[tencent.rs](../src-tauri/src/tencent.rs)（`minute/query` & `UsMinute/query`）与 [yahoo.rs](../src-tauri/src/yahoo.rs)（海外指数 1m 兜底）。
+  - 领域路由、资金分档与 SQLite 5 分钟缓存：[timeshare.rs](../src-tauri/src/timeshare.rs)、[ticks.rs](../src-tauri/src/ticks.rs)、[commands.rs](../src-tauri/src/commands.rs)（`timeshare_series` & `tick_transactions`），支持超大/大/中/小单 4 档统计、分钟对齐累计净流入、50,000 笔上限、5 分钟 SQLite 缓存与「⚡ 强刷直取」原子覆盖。
+  - 前端分时分笔工作台：[timeshare.ts](../src/timeshare.ts)、[TimesharePanel.tsx](../src/components/TimesharePanel.tsx)、[DailyKlineChart.tsx](../src/components/DailyKlineChart.tsx)、[App.tsx](../src/App.tsx)（切换「分时」保留已加载 K 线状态、当日/历史/3日/5日模式、高分屏 Canvas 三联图含午休与跨日分隔、右侧可折叠分笔与大单筛选表、盘中 10s 自动增量刷新与指数无分笔提示）。
+  - 验收详情见 [README Phase 3C 验收记录](../README.md#6-phase-3c-分时图与全量分笔成交验收2026-11-27)。
+- **Phase 3D（下一项）**：场内/场外基金搜索、估算净值 3 级链、场内非重入净值兜底与独立基金工作台（`followed_funds`），以及 Phase 3 全市场安装版终验。
 
 阶段验收记录应给出运行命令、固定输入、实际数据源和通过结果。上游异常与离线测试结果分别记录，方便下次接续。

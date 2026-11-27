@@ -15,6 +15,8 @@ use crate::{
     kline_router::KlineRouter,
     tdx_mac::{self, Adjust, DailyKLinePage},
     tencent::{self, Quote},
+    ticks::{TickBundle, TickRouter},
+    timeshare::{TimeshareBundle, TimeshareRouter},
     tray,
     watchlist::{self, WatchItem},
 };
@@ -23,6 +25,8 @@ pub(crate) struct AppState {
     pub database_path: PathBuf,
     pub quote_client: reqwest::Client,
     pub kline_router: Arc<KlineRouter>,
+    pub timeshare_router: Arc<TimeshareRouter>,
+    pub tick_router: Arc<TickRouter>,
     pub shutdown_tx: watch::Sender<bool>,
     pub monitor_wake: Arc<Notify>,
     pub allow_exit: Arc<AtomicBool>,
@@ -270,6 +274,66 @@ pub(crate) async fn kline_page(
         &state.kline_router,
     )
     .await
+}
+
+fn parse_optional_trade_date(raw: Option<&str>) -> Result<Option<chrono::NaiveDate>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    tdx_mac::parse_cutoff_date(trimmed)
+        .map(Some)
+        .map_err(|_| format!("无效的交易日期「{trimmed}」，请使用 YYYY-MM-DD 格式。"))
+}
+
+#[tauri::command]
+pub(crate) async fn timeshare_series(
+    input: String,
+    trade_date: Option<String>,
+    days: Option<u8>,
+    pre_close: Option<f64>,
+    state: State<'_, AppState>,
+) -> Result<TimeshareBundle, String> {
+    let instrument = Instrument::lookup(&input)?;
+    let parsed_date = parse_optional_trade_date(trade_date.as_deref())?;
+    let eff_days = days.unwrap_or(1).clamp(1, 5);
+    let hint = pre_close.filter(|v| v.is_finite() && *v > 0.0);
+    state
+        .timeshare_router
+        .fetch(&instrument, parsed_date, eff_days, hint, None)
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn tick_transactions(
+    input: String,
+    trade_date: Option<String>,
+    days: Option<u8>,
+    skip_cache: Option<bool>,
+    explicit_dates: Option<Vec<String>>,
+    state: State<'_, AppState>,
+) -> Result<TickBundle, String> {
+    let instrument = Instrument::lookup(&input)?;
+    let parsed_date = parse_optional_trade_date(trade_date.as_deref())?;
+    let eff_days = days.unwrap_or(1).clamp(1, 5);
+    let parsed_explicit = explicit_dates
+        .map(|list| {
+            list.into_iter()
+                .filter_map(|s| tdx_mac::parse_cutoff_date(&s).ok())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+    state
+        .tick_router
+        .fetch_with_cache(
+            &state.database_path,
+            &instrument,
+            parsed_date,
+            eff_days,
+            skip_cache.unwrap_or(false),
+            parsed_explicit.as_deref(),
+            None,
+        )
+        .await
 }
 
 #[tauri::command]
@@ -667,5 +731,18 @@ mod tests {
             .await
             .unwrap_err();
         assert!(zero_limit.contains("大于 0"));
+
+        // Phase 3C trade_date parsing & index tick guard
+        assert_eq!(parse_optional_trade_date(None).unwrap(), None);
+        assert_eq!(parse_optional_trade_date(Some("  ")).unwrap(), None);
+        assert_eq!(
+            parse_optional_trade_date(Some("2026-11-26"))
+                .unwrap()
+                .unwrap()
+                .format("%Y-%m-%d")
+                .to_string(),
+            "2026-11-26"
+        );
+        assert!(parse_optional_trade_date(Some("invalid")).is_err());
     }
 }

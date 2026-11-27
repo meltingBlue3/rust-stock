@@ -37,8 +37,12 @@ pub const MAC_HOSTS: &[(&str, &str)] = &[
 ];
 
 const KMSG_MACSYMBOLBARS: u16 = 0x122e;
+const KMSG_MACTRANSACTIONS: u16 = 0x122f;
+const KMSG_MACTICKCHARTS: u16 = 0x123e;
 const KLINE_TYPE_DAILY: u16 = 4;
 const MAC_REQUEST_PAGE_SIZE: u16 = 700;
+pub const MAC_TX_PAGE_SIZE: u16 = 1000;
+pub const MAX_FULL_TICKS: usize = 50_000;
 const MAX_DEEP_BARS: usize = 8000;
 const REQUEST_FRAME_BYTES: usize = 58;
 const REQUEST_BODY_BYTES: u16 = 48;
@@ -346,6 +350,13 @@ pub fn encode_symbol_bars_request(
 }
 
 pub fn decode_response_header(bytes: &[u8]) -> Result<ResponseHeader, MacError> {
+    decode_response_header_for(bytes, KMSG_MACSYMBOLBARS)
+}
+
+pub fn decode_response_header_for(
+    bytes: &[u8],
+    expected_method: u16,
+) -> Result<ResponseHeader, MacError> {
     if bytes.len() < RESPONSE_HEADER_BYTES {
         return Err(MacError::Truncated);
     }
@@ -358,9 +369,9 @@ pub fn decode_response_header(bytes: &[u8]) -> Result<ResponseHeader, MacError> 
         zip_size: u16::from_le_bytes([bytes[12], bytes[13]]),
         unzip_size: u16::from_le_bytes([bytes[14], bytes[15]]),
     };
-    if header.method != KMSG_MACSYMBOLBARS {
+    if header.method != expected_method {
         return Err(MacError::WrongMethod {
-            expected: KMSG_MACSYMBOLBARS,
+            expected: expected_method,
             actual: header.method,
         });
     }
@@ -1357,6 +1368,561 @@ pub(crate) fn normalize_zero(value: f64) -> f64 {
     if value == 0.0 { 0.0 } else { value }
 }
 
+/// Request for `MACTickCharts` (`0x123e`, strictly isolated to `SH/SZ/BJ` via `Market`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacTickChartsRequest {
+    pub market: Market,
+    pub symbol: String,
+    pub query_date: u32,
+    pub days: u16,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawMacTickPoint {
+    pub time: String,
+    pub price: f64,
+    pub avg: f64,
+    pub volume: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawMacTickChartDay {
+    pub date: String,
+    pub pre_close: f64,
+    pub points: Vec<RawMacTickPoint>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MacTickChartsReply {
+    pub market: u16,
+    pub code: String,
+    pub name: String,
+    pub decimal: u8,
+    pub pre_close: f64,
+    /// Chronologically ascending trading days (`oldest -> newest`).
+    pub days: Vec<RawMacTickChartDay>,
+}
+
+/// Request for `MACTransactions` (`0x122f`, strictly isolated to `SH/SZ/BJ` via `Market`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacTransactionsRequest {
+    pub market: Market,
+    pub symbol: String,
+    pub query_date: u32,
+    pub start: u32,
+    pub count: u16,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawMacTick {
+    pub time: String,
+    pub price: f64,
+    pub volume: u64,
+    pub trade_num: u32,
+    /// `0 = BUY`, `1 = SELL`, `2 = NEUTRAL`.
+    pub side: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MacTransactionsReply {
+    pub market: u16,
+    pub code: String,
+    pub query_date: u32,
+    pub start: u32,
+    pub total: u32,
+    pub ticks: Vec<RawMacTick>,
+}
+
+/// Encodes `KMSG_MACTICKCHARTS` (`0x123e`, 50B) matching locked `gotdx`.
+pub fn encode_tick_charts_request(req: &MacTickChartsRequest) -> Result<[u8; 50], MacError> {
+    let symbol = req.symbol.trim();
+    if symbol.is_empty() || !symbol.is_ascii() || symbol.len() > 22 {
+        return Err(MacError::InvalidParameter(format!(
+            "标的代码「{}」长度须为 1..=22 字节的 ASCII 字符。",
+            req.symbol
+        )));
+    }
+    let days = if req.days == 0 { 1 } else { req.days.min(5) };
+    let mut frame = [0u8; 50];
+    frame[0] = 0x01;
+    frame[5] = 0x01;
+    frame[6..8].copy_from_slice(&40u16.to_le_bytes());
+    frame[8..10].copy_from_slice(&40u16.to_le_bytes());
+    frame[10..12].copy_from_slice(&KMSG_MACTICKCHARTS.to_le_bytes());
+    frame[12..14].copy_from_slice(&req.market.code_u16().to_le_bytes());
+    frame[14..14 + symbol.len()].copy_from_slice(symbol.as_bytes());
+    frame[36..40].copy_from_slice(&req.query_date.to_le_bytes());
+    frame[40..42].copy_from_slice(&days.to_le_bytes());
+    frame[42..44].copy_from_slice(&1u16.to_le_bytes());
+    Ok(frame)
+}
+
+/// Encodes `KMSG_MACTRANSACTIONS` (`0x122f`, 56B) matching locked `gotdx`.
+pub fn encode_transactions_request(req: &MacTransactionsRequest) -> Result<[u8; 56], MacError> {
+    let symbol = req.symbol.trim();
+    if symbol.is_empty() || !symbol.is_ascii() || symbol.len() > 22 {
+        return Err(MacError::InvalidParameter(format!(
+            "标的代码「{}」长度须为 1..=22 字节的 ASCII 字符。",
+            req.symbol
+        )));
+    }
+    let count = if req.count == 0 {
+        MAC_TX_PAGE_SIZE
+    } else {
+        req.count
+    };
+    let mut frame = [0u8; 56];
+    frame[0] = 0x01;
+    frame[5] = 0x01;
+    frame[6..8].copy_from_slice(&46u16.to_le_bytes());
+    frame[8..10].copy_from_slice(&46u16.to_le_bytes());
+    frame[10..12].copy_from_slice(&KMSG_MACTRANSACTIONS.to_le_bytes());
+    frame[12..14].copy_from_slice(&req.market.code_u16().to_le_bytes());
+    frame[14..14 + symbol.len()].copy_from_slice(symbol.as_bytes());
+    frame[36..40].copy_from_slice(&req.query_date.to_le_bytes());
+    frame[40..44].copy_from_slice(&req.start.to_le_bytes());
+    frame[44..46].copy_from_slice(&count.to_le_bytes());
+    Ok(frame)
+}
+
+fn format_packed_ymd(raw: u32) -> Option<String> {
+    if raw == 0 {
+        return None;
+    }
+    parse_packed_ymd(raw)
+        .ok()
+        .map(|d| d.format("%Y-%m-%d").to_string())
+}
+
+pub fn parse_tick_charts_payload(
+    data: &[u8],
+    expected_market: Market,
+    expected_symbol: &str,
+    requested_days: u16,
+) -> Result<MacTickChartsReply, MacError> {
+    if data.len() < 71 {
+        return Err(MacError::Truncated);
+    }
+    let market = u16::from_le_bytes([data[0], data[1]]);
+    let code = decode_gbk_field(&data[2..24]);
+    let mut dates = [0u32; 5];
+    let mut pre_closes = [0.0f64; 5];
+    for i in 0..5 {
+        dates[i] = read_u32_le(data, 24 + i * 4)?;
+        pre_closes[i] = read_f32_as_f64_le(data, 44 + i * 4)?;
+    }
+    let raw_day_count = u16::from_le_bytes([data[64], data[65]]);
+    let total = u16::from_le_bytes([data[69], data[70]]);
+
+    if (total > 0 || !code.is_empty())
+        && (market != expected_market.code_u16() || !code.eq_ignore_ascii_case(expected_symbol))
+    {
+        return Err(MacError::WrongInstrument {
+            expected_market: expected_market.code_u16(),
+            expected_symbol: expected_symbol.to_string(),
+            actual_market: market,
+            actual_symbol: code,
+        });
+    }
+
+    let mut pos = 71usize;
+    let needed = pos + usize::from(total) * 14;
+    if needed > data.len() {
+        return Err(MacError::Truncated);
+    }
+
+    let mut items: Vec<(u16, RawMacTickPoint)> = Vec::with_capacity(usize::from(total));
+    for _ in 0..total {
+        let minutes = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        let shifted = minutes.saturating_add(1);
+        let hh = (shifted / 60) % 24;
+        let mm = shifted % 60;
+        let price = read_f32_as_f64_le(data, pos + 2)?;
+        let avg = read_f32_as_f64_le(data, pos + 6)?;
+        let vol = u16::from_le_bytes([data[pos + 10], data[pos + 11]]);
+        pos += 14;
+
+        items.push((
+            minutes,
+            RawMacTickPoint {
+                time: format!("{hh:02}:{mm:02}"),
+                price,
+                avg,
+                volume: u64::from(vol),
+            },
+        ));
+    }
+
+    let mut days: Vec<RawMacTickChartDay> = Vec::new();
+    if raw_day_count > 0 && !items.is_empty() {
+        let mut current_day = 0usize;
+        let make_day = |idx: usize| RawMacTickChartDay {
+            date: dates
+                .get(idx)
+                .copied()
+                .and_then(format_packed_ymd)
+                .unwrap_or_default(),
+            pre_close: pre_closes.get(idx).copied().unwrap_or(0.0),
+            points: Vec::new(),
+        };
+        let mut day = make_day(current_day);
+        for (i, (minute, point)) in items.iter().enumerate() {
+            day.points.push(point.clone());
+            if current_day + 1 >= usize::from(raw_day_count) {
+                continue;
+            }
+            if let Some((next_min, _)) = items.get(i + 1)
+                && *next_min <= *minute
+            {
+                days.push(day);
+                current_day += 1;
+                day = make_day(current_day);
+            }
+        }
+        days.push(day);
+    }
+
+    let max_days = usize::from(requested_days.max(1));
+    if days.len() > max_days {
+        days.truncate(max_days);
+    }
+    // Filter out empty placeholder days and normalize to chronological ascending order (oldest -> newest).
+    days.retain(|d| !d.points.is_empty());
+    days.sort_by(|a, b| a.date.cmp(&b.date));
+
+    let (name, decimal, summary_pre_close) = if pos + SUMMARY_BYTES <= data.len() {
+        let name = decode_gbk_field(&data[pos..pos + 44]);
+        let raw_dec = data[pos + 44];
+        let dec = if (1..=6).contains(&raw_dec) {
+            raw_dec
+        } else {
+            2
+        };
+        let pc = read_f32_as_f64_le(data, pos + 64).unwrap_or(0.0);
+        (name, dec, pc)
+    } else {
+        (String::new(), 2, 0.0)
+    };
+
+    let pre_close = days
+        .last()
+        .map(|d| d.pre_close)
+        .filter(|p| *p > 0.0)
+        .unwrap_or(summary_pre_close);
+
+    Ok(MacTickChartsReply {
+        market,
+        code,
+        name,
+        decimal,
+        pre_close,
+        days,
+    })
+}
+
+pub fn decode_raw_tick_charts_frame(
+    frame: &[u8],
+    expected_market: Market,
+    expected_symbol: &str,
+    requested_days: u16,
+) -> Result<MacTickChartsReply, MacError> {
+    let header = decode_response_header_for(frame, KMSG_MACTICKCHARTS)?;
+    let expected_len = RESPONSE_HEADER_BYTES + usize::from(header.zip_size);
+    if frame.len() < expected_len {
+        return Err(MacError::Truncated);
+    }
+    let payload = decompress_body(header, &frame[RESPONSE_HEADER_BYTES..expected_len])?;
+    parse_tick_charts_payload(&payload, expected_market, expected_symbol, requested_days)
+}
+
+pub fn parse_transactions_payload(
+    data: &[u8],
+    expected_market: Market,
+    expected_symbol: &str,
+) -> Result<MacTransactionsReply, MacError> {
+    if data.len() < 39 {
+        return Err(MacError::Truncated);
+    }
+    let market = u16::from_le_bytes([data[0], data[1]]);
+    let code = decode_gbk_field(&data[2..24]);
+    let query_date = read_u32_le(data, 24)?;
+    let count = u16::from_le_bytes([data[29], data[30]]);
+    let start = read_u32_le(data, 31)?;
+    let total = read_u32_le(data, 35)?;
+
+    if (count > 0 || !code.is_empty())
+        && (market != expected_market.code_u16() || !code.eq_ignore_ascii_case(expected_symbol))
+    {
+        return Err(MacError::WrongInstrument {
+            expected_market: expected_market.code_u16(),
+            expected_symbol: expected_symbol.to_string(),
+            actual_market: market,
+            actual_symbol: code,
+        });
+    }
+
+    let mut pos = 39usize;
+    if pos + usize::from(count) * 18 > data.len() {
+        return Err(MacError::Truncated);
+    }
+
+    let mut ticks = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let seconds = read_u32_le(data, pos)?;
+        let price = read_f32_as_f64_le(data, pos + 4)?;
+        let vol = read_u32_le(data, pos + 8)?;
+        let trade_count = read_u32_le(data, pos + 12)?;
+        let raw_side = u16::from_le_bytes([data[pos + 16], data[pos + 17]]);
+        pos += 18;
+
+        let hh = (seconds / 3600) % 24;
+        let mm = (seconds % 3600) / 60;
+        let ss = seconds % 60;
+        let side = match raw_side {
+            0 => 0,
+            1 => 1,
+            _ => 2,
+        };
+        ticks.push(RawMacTick {
+            time: format!("{hh:02}:{mm:02}:{ss:02}"),
+            price,
+            volume: u64::from(vol),
+            trade_num: trade_count,
+            side,
+        });
+    }
+
+    Ok(MacTransactionsReply {
+        market,
+        code,
+        query_date,
+        start,
+        total,
+        ticks,
+    })
+}
+
+pub fn decode_raw_transactions_frame(
+    frame: &[u8],
+    expected_market: Market,
+    expected_symbol: &str,
+) -> Result<MacTransactionsReply, MacError> {
+    let header = decode_response_header_for(frame, KMSG_MACTRANSACTIONS)?;
+    let expected_len = RESPONSE_HEADER_BYTES + usize::from(header.zip_size);
+    if frame.len() < expected_len {
+        return Err(MacError::Truncated);
+    }
+    let payload = decompress_body(header, &frame[RESPONSE_HEADER_BYTES..expected_len])?;
+    parse_transactions_payload(&payload, expected_market, expected_symbol)
+}
+
+async fn exchange_mac_frame<S>(
+    stream: &mut S,
+    request_bytes: &[u8],
+    expected_method: u16,
+) -> Result<Vec<u8>, MacError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    stream
+        .write_all(request_bytes)
+        .await
+        .map_err(|error| MacError::Io(error.to_string()))?;
+    let mut header_bytes = [0u8; RESPONSE_HEADER_BYTES];
+    stream
+        .read_exact(&mut header_bytes)
+        .await
+        .map_err(|error| MacError::Io(error.to_string()))?;
+    let header = decode_response_header_for(&header_bytes, expected_method)?;
+    let mut body = vec![0u8; usize::from(header.zip_size)];
+    stream
+        .read_exact(&mut body)
+        .await
+        .map_err(|error| MacError::Io(error.to_string()))?;
+    decompress_body(header, &body)
+}
+
+async fn run_mac_on_candidates<T, F, Fut>(
+    config: &MacClientConfig,
+    mut op: F,
+) -> Result<(T, String), MacError>
+where
+    F: FnMut(TcpStream, Duration) -> Fut,
+    Fut: Future<Output = Result<T, MacError>>,
+{
+    if config.hosts.is_empty() {
+        return Err(MacError::Connect("未配置通达信 MAC 主站地址。".into()));
+    }
+    let deadline = Instant::now() + config.request_timeout;
+    let candidates = if config.hosts.len() == 1 {
+        config.hosts.clone()
+    } else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(MacError::Timeout);
+        }
+        let probe_budget = config
+            .probe_timeout
+            .min(remaining / 3)
+            .max(Duration::from_millis(1));
+        let probed = probe_reachable_hosts(&config.hosts, probe_budget).await;
+        if probed.is_empty() {
+            config.hosts.iter().take(3).cloned().collect()
+        } else {
+            probed
+        }
+    };
+
+    let total = candidates.len();
+    let mut last_error: Option<MacError> = None;
+    for (idx, addr) in candidates.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_error.unwrap_or(MacError::Timeout));
+        }
+        let remaining_hosts = (total - idx) as u32;
+        let host_budget = (remaining / remaining_hosts)
+            .min(config.io_timeout)
+            .max(Duration::from_millis(1));
+
+        let stream = match timeout(host_budget, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                stream
+            }
+            Ok(Err(e)) => {
+                last_error = Some(MacError::Connect(format!("{addr}: {e}")));
+                continue;
+            }
+            Err(_) => {
+                last_error = Some(MacError::Timeout);
+                continue;
+            }
+        };
+
+        match timeout(host_budget, op(stream, host_budget)).await {
+            Ok(Ok(val)) => return Ok((val, addr.clone())),
+            Ok(Err(err)) => last_error = Some(err),
+            Err(_) => last_error = Some(MacError::Timeout),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| MacError::Connect("无可用的通达信 MAC 主站。".into())))
+}
+
+/// Fetches 1..=5 trading days of timeshare data via `MACTickCharts` (`0x123e`) for `SH/SZ/BJ`.
+pub async fn fetch_tick_charts(
+    market: Market,
+    symbol: &str,
+    query_date: Option<NaiveDate>,
+    days: u16,
+    config: &MacClientConfig,
+) -> Result<(MacTickChartsReply, String), MacError> {
+    let qdate = query_date
+        .and_then(|d| d.format("%Y%m%d").to_string().parse::<u32>().ok())
+        .unwrap_or(0);
+    let req = MacTickChartsRequest {
+        market,
+        symbol: symbol.trim().to_string(),
+        query_date: qdate,
+        days: days.clamp(1, 5),
+    };
+    let req_bytes = encode_tick_charts_request(&req)?;
+    let sym = req.symbol.clone();
+    let req_days = req.days;
+    run_mac_on_candidates(config, |mut stream, budget| {
+        let sym = sym.clone();
+        async move {
+            let payload = timeout(
+                budget,
+                exchange_mac_frame(&mut stream, &req_bytes, KMSG_MACTICKCHARTS),
+            )
+            .await
+            .map_err(|_| MacError::Timeout)??;
+            let reply = parse_tick_charts_payload(&payload, market, &sym, req_days)?;
+            if reply.days.is_empty() {
+                return Err(MacError::NoData);
+            }
+            Ok(reply)
+        }
+    })
+    .await
+}
+
+/// Fetches full-day ticks (second-level timestamps) via `MACTransactions` (`0x122f`) for `SH/SZ/BJ`,
+/// assembling pages in strictly ascending chronological order (`oldest -> newest`).
+pub async fn fetch_full_transactions(
+    market: Market,
+    symbol: &str,
+    query_date: Option<NaiveDate>,
+    config: &MacClientConfig,
+) -> Result<(Vec<RawMacTick>, Option<String>, String), MacError> {
+    let qdate = query_date
+        .and_then(|d| d.format("%Y%m%d").to_string().parse::<u32>().ok())
+        .unwrap_or(0);
+    let sym = symbol.trim().to_string();
+    let mut tx_config = config.clone();
+    tx_config.request_timeout = tx_config.request_timeout.max(Duration::from_secs(18));
+    tx_config.io_timeout = tx_config.io_timeout.max(Duration::from_secs(12));
+
+    let ((ticks, trade_date), host) = run_mac_on_candidates(&tx_config, |mut stream, budget| {
+        let sym = sym.clone();
+        async move {
+            let mut pages: Vec<Vec<RawMacTick>> = Vec::new();
+            let mut start: u32 = 0;
+            let mut total_collected = 0usize;
+            let mut echoed_date: Option<String> = None;
+
+            loop {
+                let req = MacTransactionsRequest {
+                    market,
+                    symbol: sym.clone(),
+                    query_date: qdate,
+                    start,
+                    count: MAC_TX_PAGE_SIZE,
+                };
+                let req_bytes = encode_transactions_request(&req)?;
+                let payload = timeout(
+                    budget,
+                    exchange_mac_frame(&mut stream, &req_bytes, KMSG_MACTRANSACTIONS),
+                )
+                .await
+                .map_err(|_| MacError::Timeout)??;
+                let reply = parse_transactions_payload(&payload, market, &sym)?;
+                if echoed_date.is_none() && reply.query_date != 0 {
+                    echoed_date = format_packed_ymd(reply.query_date);
+                }
+                let page_len = reply.ticks.len();
+                if page_len == 0 {
+                    break;
+                }
+                total_collected += page_len;
+                pages.push(reply.ticks);
+                start = start.saturating_add(page_len as u32);
+                if page_len < usize::from(MAC_TX_PAGE_SIZE)
+                    || (reply.total > 0 && start >= reply.total)
+                    || total_collected >= MAX_FULL_TICKS
+                {
+                    break;
+                }
+            }
+
+            let mut ascending = Vec::with_capacity(total_collected.min(MAX_FULL_TICKS));
+            for page in pages.into_iter().rev() {
+                ascending.extend(page);
+            }
+            if ascending.len() > MAX_FULL_TICKS {
+                let drop_front = ascending.len() - MAX_FULL_TICKS;
+                ascending.drain(0..drop_front);
+            }
+            Ok((ascending, echoed_date))
+        }
+    })
+    .await?;
+
+    Ok((ticks, trade_date, host))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -2291,5 +2857,51 @@ mod tests {
             before_ipo.bars.len(),
             before_ipo.has_more,
         );
+    }
+
+    #[test]
+    fn replays_captured_mac_tick_charts_and_mac_transactions_fixtures() {
+        const TICK_3D: &[u8] =
+            include_bytes!("../tests/fixtures/mac-sz002241-tickcharts-3d.frame.bin");
+        const TX_START0: &[u8] =
+            include_bytes!("../tests/fixtures/mac-sz002241-tx-start0.frame.bin");
+
+        let req_tc = encode_tick_charts_request(&MacTickChartsRequest {
+            market: Market::Sz,
+            symbol: "002241".into(),
+            query_date: 0,
+            days: 3,
+        })
+        .unwrap();
+        assert_eq!(u16::from_le_bytes([req_tc[10], req_tc[11]]), 0x123e);
+        assert_eq!(u16::from_le_bytes([req_tc[40], req_tc[41]]), 3);
+
+        let reply = decode_raw_tick_charts_frame(TICK_3D, Market::Sz, "002241", 3).unwrap();
+        assert_eq!(reply.name, "歌尔股份");
+        assert_eq!(reply.decimal, 2);
+        assert_eq!(reply.days.len(), 3);
+        // Sorted chronologically ascending (oldest -> newest)
+        assert_eq!(reply.days[0].date, "2026-11-25");
+        assert_eq!(reply.days[1].date, "2026-11-26");
+        assert_eq!(reply.days[2].date, "2026-11-27");
+        assert_eq!(reply.days[2].points.len(), 240);
+        assert!((reply.days[2].pre_close - 21.61).abs() < 1e-3);
+        assert_eq!(reply.days[2].points[0].time, "09:31");
+        assert!((reply.days[2].points[0].price - 21.48).abs() < 1e-3);
+
+        // Wrong instrument check rejects symbol mismatch
+        assert!(matches!(
+            decode_raw_tick_charts_frame(TICK_3D, Market::Sh, "600519", 3),
+            Err(MacError::WrongInstrument { .. })
+        ));
+
+        let tx_reply = decode_raw_transactions_frame(TX_START0, Market::Sz, "002241").unwrap();
+        assert_eq!(tx_reply.query_date, 20_261_127);
+        assert_eq!(tx_reply.total, 4777);
+        assert_eq!(tx_reply.ticks.len(), 1000);
+        assert_eq!(tx_reply.ticks.first().unwrap().time, "14:09:36");
+        assert_eq!(tx_reply.ticks.last().unwrap().time, "15:30:00");
+        // After-hours side=5 normalized to Neutral (2)
+        assert_eq!(tx_reply.ticks.last().unwrap().side, 2);
     }
 }

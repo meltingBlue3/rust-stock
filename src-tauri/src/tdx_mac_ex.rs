@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::NaiveDateTime;
+use chrono::{NaiveDate, NaiveDateTime};
 use encoding_rs::GB18030;
 use flate2::read::ZlibDecoder;
 use thiserror::Error;
@@ -59,7 +59,11 @@ pub const EX_HOSTS: &[(&str, &str)] = &[
 ];
 
 const KMSG_EXLOGIN: u16 = 0x2454;
+const KMSG_EXHISTORYTRANSACTION: u16 = 0x2412;
 const KMSG_EXKLINE2: u16 = 0x2489;
+const KMSG_EXTICKCHART: u16 = 0x248b;
+const KMSG_EXHISTORYTICKCHART: u16 = 0x248c;
+const EX_HIST_TX_DEFAULT_COUNT: u16 = 2000;
 
 const EX_LOGIN_FRAME_BYTES: usize = 92;
 const EX_LOGIN_BODY_BYTES: u16 = 82;
@@ -754,6 +758,455 @@ fn read_f32_as_f64_le(data: &[u8], offset: usize) -> Result<f64, MacExError> {
     Ok(value)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawExTickPoint {
+    pub time: String,
+    pub price: f64,
+    pub avg: f64,
+    pub volume: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExTickChartReply {
+    pub category: u8,
+    pub code: String,
+    pub points: Vec<RawExTickPoint>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExHistoryTickChartReply {
+    pub category: u8,
+    pub name: String,
+    pub date: String,
+    pub pre_close: f64,
+    pub points: Vec<RawExTickPoint>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawExHistoryTick {
+    pub time: String,
+    pub price: f64,
+    pub volume: u64,
+    /// `0 = BUY`, `1 = SELL`, `2 = NEUTRAL`.
+    pub side: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExHistoryTransactionReply {
+    pub category: u8,
+    pub name: String,
+    pub date: String,
+    pub pre_close: f64,
+    pub ticks: Vec<RawExHistoryTick>,
+}
+
+fn validate_ex_code(code: &str, max_len: usize) -> Result<&str, MacExError> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() || trimmed.len() > max_len {
+        return Err(MacExError::InvalidParameter(format!(
+            "标的代码「{code}」长度须为 1..={max_len} 字节 ASCII。"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn pack_ex_ymd(date: NaiveDate) -> Result<u32, MacExError> {
+    date.format("%Y%m%d")
+        .to_string()
+        .parse::<u32>()
+        .map_err(|_| MacExError::InvalidParameter(format!("无效日期「{date}」。")))
+}
+
+fn format_ex_ymd(raw: u32) -> String {
+    if raw == 0 {
+        return String::new();
+    }
+    format!(
+        "{:04}-{:02}-{:02}",
+        raw / 10000,
+        (raw % 10000) / 100,
+        raw % 100
+    )
+}
+
+/// Encodes `KMSG_EXTICKCHART` (`0x248b`, 44B) for HK/US/CSI today timeshare.
+pub fn encode_ex_tick_chart_request(category: u8, code: &str) -> Result<[u8; 44], MacExError> {
+    let trimmed = validate_ex_code(code, 23)?;
+    let mut frame = [0u8; 44];
+    frame[0] = 0x01;
+    frame[5] = 0x01;
+    frame[6..8].copy_from_slice(&34u16.to_le_bytes());
+    frame[8..10].copy_from_slice(&34u16.to_le_bytes());
+    frame[10..12].copy_from_slice(&KMSG_EXTICKCHART.to_le_bytes());
+    frame[12] = category;
+    frame[13..13 + trimmed.len()].copy_from_slice(trimmed.as_bytes());
+    Ok(frame)
+}
+
+/// Encodes `KMSG_EXHISTORYTICKCHART` (`0x248c`, 48B) for HK/US/CSI historical timeshare.
+pub fn encode_ex_history_tick_chart_request(
+    date: NaiveDate,
+    category: u8,
+    code: &str,
+) -> Result<[u8; 48], MacExError> {
+    let trimmed = validate_ex_code(code, 23)?;
+    let ymd = pack_ex_ymd(date)?;
+    let mut frame = [0u8; 48];
+    frame[0] = 0x01;
+    frame[5] = 0x01;
+    frame[6..8].copy_from_slice(&38u16.to_le_bytes());
+    frame[8..10].copy_from_slice(&38u16.to_le_bytes());
+    frame[10..12].copy_from_slice(&KMSG_EXHISTORYTICKCHART.to_le_bytes());
+    frame[12..16].copy_from_slice(&ymd.to_le_bytes());
+    frame[16] = category;
+    frame[17..17 + trimmed.len()].copy_from_slice(trimmed.as_bytes());
+    Ok(frame)
+}
+
+/// Encodes `KMSG_EXHISTORYTRANSACTION` (`0x2412`, 62B) for HK/US transactions on a given date.
+pub fn encode_ex_history_transaction_request(
+    date: NaiveDate,
+    category: u8,
+    code: &str,
+    count: u16,
+) -> Result<[u8; 62], MacExError> {
+    let trimmed = validate_ex_code(code, 43)?;
+    let ymd = pack_ex_ymd(date)?;
+    let effective_count = if count == 0 {
+        EX_HIST_TX_DEFAULT_COUNT
+    } else {
+        count
+    };
+    let mut frame = [0u8; 62];
+    frame[0] = 0x01;
+    frame[5] = 0x01;
+    frame[6..8].copy_from_slice(&52u16.to_le_bytes());
+    frame[8..10].copy_from_slice(&52u16.to_le_bytes());
+    frame[10..12].copy_from_slice(&KMSG_EXHISTORYTRANSACTION.to_le_bytes());
+    frame[12..16].copy_from_slice(&ymd.to_le_bytes());
+    frame[16] = category;
+    frame[17..17 + trimmed.len()].copy_from_slice(trimmed.as_bytes());
+    frame[60..62].copy_from_slice(&effective_count.to_le_bytes());
+    Ok(frame)
+}
+
+fn parse_ex_tick_items(
+    data: &[u8],
+    start_pos: usize,
+    count: u16,
+) -> Result<Vec<RawExTickPoint>, MacExError> {
+    let mut pos = start_pos;
+    if pos + usize::from(count) * 18 > data.len() {
+        return Err(MacExError::Truncated);
+    }
+    let mut points = Vec::with_capacity(usize::from(count));
+    let mut last_valid_price = 0.0f64;
+
+    for _ in 0..count {
+        let minutes = u16::from_le_bytes([data[pos], data[pos + 1]]).saturating_add(1);
+        let hh = (minutes / 60) % 24;
+        let mm = minutes % 60;
+        let raw_price = read_f32_as_f64_le(data, pos + 2)?;
+        let raw_avg = read_f32_as_f64_le(data, pos + 6)?;
+        let vol = read_u32_le(data, pos + 10)?;
+        pos += 18;
+
+        // Closing call auction placeholders (e.g. CSI 14:59) can emit price=0.0; carry forward last valid price.
+        let price = if raw_price > 0.0 {
+            last_valid_price = raw_price;
+            raw_price
+        } else if last_valid_price > 0.0 {
+            last_valid_price
+        } else {
+            raw_avg
+        };
+        let avg = if raw_avg > 0.0 { raw_avg } else { price };
+
+        points.push(RawExTickPoint {
+            time: format!("{hh:02}:{mm:02}"),
+            price,
+            avg,
+            volume: u64::from(vol),
+        });
+    }
+    Ok(points)
+}
+
+pub fn parse_ex_tick_chart_payload(data: &[u8]) -> Result<ExTickChartReply, MacExError> {
+    if data.len() < 34 {
+        return Err(MacExError::Truncated);
+    }
+    let category = data[0];
+    let code = decode_gbk_field(&data[1..32]);
+    let count = u16::from_le_bytes([data[32], data[33]]);
+    let points = parse_ex_tick_items(data, 34, count)?;
+    Ok(ExTickChartReply {
+        category,
+        code,
+        points,
+    })
+}
+
+pub fn decode_raw_ex_tick_chart_frame(frame: &[u8]) -> Result<ExTickChartReply, MacExError> {
+    let header = decode_response_header(frame, KMSG_EXTICKCHART)?;
+    let expected_len = RESPONSE_HEADER_BYTES + usize::from(header.zip_size);
+    if frame.len() < expected_len {
+        return Err(MacExError::Truncated);
+    }
+    let payload = decompress_body(header, &frame[RESPONSE_HEADER_BYTES..expected_len])?;
+    parse_ex_tick_chart_payload(&payload)
+}
+
+pub fn parse_ex_history_tick_chart_payload(
+    data: &[u8],
+) -> Result<ExHistoryTickChartReply, MacExError> {
+    if data.len() < 42 {
+        return Err(MacExError::Truncated);
+    }
+    let category = data[0];
+    let name = decode_gbk_field(&data[1..24]);
+    let date_raw = read_u32_le(data, 24)?;
+    let pre_close = read_f32_as_f64_le(data, 28)?;
+    let count = u16::from_le_bytes([data[40], data[41]]);
+    let points = parse_ex_tick_items(data, 42, count)?;
+    Ok(ExHistoryTickChartReply {
+        category,
+        name,
+        date: format_ex_ymd(date_raw),
+        pre_close,
+        points,
+    })
+}
+
+pub fn decode_raw_ex_history_tick_chart_frame(
+    frame: &[u8],
+) -> Result<ExHistoryTickChartReply, MacExError> {
+    let header = decode_response_header(frame, KMSG_EXHISTORYTICKCHART)?;
+    let expected_len = RESPONSE_HEADER_BYTES + usize::from(header.zip_size);
+    if frame.len() < expected_len {
+        return Err(MacExError::Truncated);
+    }
+    let payload = decompress_body(header, &frame[RESPONSE_HEADER_BYTES..expected_len])?;
+    parse_ex_history_tick_chart_payload(&payload)
+}
+
+pub fn parse_ex_history_transaction_payload(
+    data: &[u8],
+) -> Result<ExHistoryTransactionReply, MacExError> {
+    if data.len() < 58 {
+        return Err(MacExError::Truncated);
+    }
+    let category = data[0];
+    let name = decode_gbk_field(&data[1..40]);
+    let date_raw = read_u32_le(data, 40)?;
+    let pre_close = read_f32_as_f64_le(data, 44)?;
+    let count = u16::from_le_bytes([data[56], data[57]]);
+    let mut pos = 58usize;
+    if pos + usize::from(count) * 16 > data.len() {
+        return Err(MacExError::Truncated);
+    }
+
+    let mut ticks = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let minutes = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        let hh = (minutes / 60) % 24;
+        let mm = minutes % 60;
+        let raw_price = read_u32_le(data, pos + 2)?;
+        let vol = read_u32_le(data, pos + 6)?;
+        let action_code = u16::from_le_bytes([data[pos + 14], data[pos + 15]]);
+        pos += 16;
+
+        let side = match action_code {
+            0 => 0,
+            1 => 1,
+            _ => 2,
+        };
+        ticks.push(RawExHistoryTick {
+            time: format!("{hh:02}:{mm:02}"),
+            price: f64::from(raw_price) / 1000.0,
+            volume: u64::from(vol),
+            side,
+        });
+    }
+
+    Ok(ExHistoryTransactionReply {
+        category,
+        name,
+        date: format_ex_ymd(date_raw),
+        pre_close,
+        ticks,
+    })
+}
+
+pub fn decode_raw_ex_history_transaction_frame(
+    frame: &[u8],
+) -> Result<ExHistoryTransactionReply, MacExError> {
+    let header = decode_response_header(frame, KMSG_EXHISTORYTRANSACTION)?;
+    let expected_len = RESPONSE_HEADER_BYTES + usize::from(header.zip_size);
+    if frame.len() < expected_len {
+        return Err(MacExError::Truncated);
+    }
+    let payload = decompress_body(header, &frame[RESPONSE_HEADER_BYTES..expected_len])?;
+    parse_ex_history_transaction_payload(&payload)
+}
+
+async fn run_ex_on_candidates<T, F, Fut>(
+    config: &MacExClientConfig,
+    mut op: F,
+) -> Result<(T, String), MacExError>
+where
+    F: FnMut(TcpStream, Duration) -> Fut,
+    Fut: Future<Output = Result<T, MacExError>>,
+{
+    if config.hosts.is_empty() {
+        return Err(MacExError::Connect("未配置通达信扩展行情主站地址。".into()));
+    }
+    let deadline = Instant::now() + config.request_timeout;
+    let candidates = if config.hosts.len() == 1 {
+        config.hosts.clone()
+    } else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(MacExError::Timeout);
+        }
+        let probe_budget = config
+            .probe_timeout
+            .min(remaining / 3)
+            .max(Duration::from_millis(1));
+        let probed = probe_reachable_hosts(&config.hosts, probe_budget).await;
+        if probed.is_empty() {
+            config.hosts.iter().take(3).cloned().collect()
+        } else {
+            probed.into_iter().take(3).collect()
+        }
+    };
+
+    let total = candidates.len();
+    let mut last_error: Option<MacExError> = None;
+    for (idx, addr) in candidates.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_error.unwrap_or(MacExError::Timeout));
+        }
+        let remaining_hosts = (total - idx) as u32;
+        let host_budget = (remaining / remaining_hosts)
+            .min(config.io_timeout)
+            .max(Duration::from_millis(1));
+
+        let stream = match timeout(host_budget, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                stream
+            }
+            Ok(Err(e)) => {
+                last_error = Some(MacExError::Connect(format!("{addr}: {e}")));
+                continue;
+            }
+            Err(_) => {
+                last_error = Some(MacExError::Timeout);
+                continue;
+            }
+        };
+
+        match timeout(host_budget, op(stream, host_budget)).await {
+            Ok(Ok(val)) => return Ok((val, addr.clone())),
+            Ok(Err(err)) => last_error = Some(err),
+            Err(_) => last_error = Some(MacExError::Timeout),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| MacExError::Connect("无可用的通达信扩展行情主站。".into())))
+}
+
+pub async fn fetch_tick_chart(
+    instrument: &Instrument,
+    config: &MacExClientConfig,
+) -> Result<(ExTickChartReply, String), MacExError> {
+    let category = instrument
+        .tdx_mac_ex_category()
+        .ok_or_else(|| MacExError::UnsupportedMarket(instrument.market.to_string()))?;
+    let req_bytes = encode_ex_tick_chart_request(category, instrument.symbol.as_ref())?;
+    run_ex_on_candidates(config, |mut stream, budget| async move {
+        timeout(budget, handshake_ex_login(&mut stream))
+            .await
+            .map_err(|_| MacExError::Timeout)??;
+        let payload = timeout(
+            budget,
+            exchange_frame(&mut stream, &req_bytes, KMSG_EXTICKCHART),
+        )
+        .await
+        .map_err(|_| MacExError::Timeout)??;
+        let reply = parse_ex_tick_chart_payload(&payload)?;
+        if reply.points.is_empty() {
+            return Err(MacExError::NoData);
+        }
+        Ok(reply)
+    })
+    .await
+}
+
+pub async fn fetch_history_tick_chart(
+    instrument: &Instrument,
+    date: NaiveDate,
+    config: &MacExClientConfig,
+) -> Result<(ExHistoryTickChartReply, String), MacExError> {
+    let category = instrument
+        .tdx_mac_ex_category()
+        .ok_or_else(|| MacExError::UnsupportedMarket(instrument.market.to_string()))?;
+    let req_bytes =
+        encode_ex_history_tick_chart_request(date, category, instrument.symbol.as_ref())?;
+    run_ex_on_candidates(config, |mut stream, budget| async move {
+        timeout(budget, handshake_ex_login(&mut stream))
+            .await
+            .map_err(|_| MacExError::Timeout)??;
+        let payload = timeout(
+            budget,
+            exchange_frame(&mut stream, &req_bytes, KMSG_EXHISTORYTICKCHART),
+        )
+        .await
+        .map_err(|_| MacExError::Timeout)??;
+        let reply = parse_ex_history_tick_chart_payload(&payload)?;
+        if reply.points.is_empty() {
+            return Err(MacExError::NoData);
+        }
+        Ok(reply)
+    })
+    .await
+}
+
+pub async fn fetch_history_transactions(
+    instrument: &Instrument,
+    date: NaiveDate,
+    config: &MacExClientConfig,
+) -> Result<(ExHistoryTransactionReply, String), MacExError> {
+    let category = instrument
+        .tdx_mac_ex_category()
+        .ok_or_else(|| MacExError::UnsupportedMarket(instrument.market.to_string()))?;
+    let req_bytes = encode_ex_history_transaction_request(
+        date,
+        category,
+        instrument.symbol.as_ref(),
+        EX_HIST_TX_DEFAULT_COUNT,
+    )?;
+    run_ex_on_candidates(config, |mut stream, budget| async move {
+        timeout(budget, handshake_ex_login(&mut stream))
+            .await
+            .map_err(|_| MacExError::Timeout)??;
+        let payload = timeout(
+            budget,
+            exchange_frame(&mut stream, &req_bytes, KMSG_EXHISTORYTRANSACTION),
+        )
+        .await
+        .map_err(|_| MacExError::Timeout)??;
+        let reply = parse_ex_history_transaction_payload(&payload)?;
+        if reply.ticks.is_empty() {
+            return Err(MacExError::NoData);
+        }
+        Ok(reply)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1021,6 +1474,81 @@ mod tests {
         assert_eq!(csi_page.volume_unit, "手");
         assert_eq!(csi_page.bars.len(), 20);
         assert!(csi_page.has_more);
+    }
+
+    #[test]
+    fn replays_captured_ex_tick_chart_and_history_transaction_fixtures() {
+        const HK_TICK: &[u8] = include_bytes!("../tests/fixtures/ex-hk00700-tickchart.frame.bin");
+        const US_TICK: &[u8] = include_bytes!("../tests/fixtures/ex-us-aapl-tickchart.frame.bin");
+        const CSI_TICK: &[u8] =
+            include_bytes!("../tests/fixtures/ex-csi-930599-tickchart.frame.bin");
+        const HK_HIST_TICK: &[u8] =
+            include_bytes!("../tests/fixtures/ex-hk00700-hist-tickchart.frame.bin");
+        const US_HIST_TICK: &[u8] =
+            include_bytes!("../tests/fixtures/ex-us-aapl-hist-tickchart.frame.bin");
+        const CSI_HIST_TICK: &[u8] =
+            include_bytes!("../tests/fixtures/ex-csi-930599-hist-tickchart.frame.bin");
+        const HK_HIST_TX: &[u8] = include_bytes!("../tests/fixtures/ex-hk00700-hist-tx.frame.bin");
+        const US_HIST_TX: &[u8] = include_bytes!("../tests/fixtures/ex-us-aapl-hist-tx.frame.bin");
+
+        let d = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let req_tc = encode_ex_tick_chart_request(31, "00700").unwrap();
+        assert_eq!(u16::from_le_bytes([req_tc[10], req_tc[11]]), 0x248b);
+        let req_htc = encode_ex_history_tick_chart_request(d, 31, "00700").unwrap();
+        assert_eq!(u16::from_le_bytes([req_htc[10], req_htc[11]]), 0x248c);
+        let req_htx = encode_ex_history_transaction_request(d, 31, "00700", 2000).unwrap();
+        assert_eq!(u16::from_le_bytes([req_htx[10], req_htx[11]]), 0x2412);
+
+        let hk = decode_raw_ex_tick_chart_frame(HK_TICK).unwrap();
+        assert_eq!(hk.category, 31);
+        assert_eq!(hk.points.len(), 330);
+        assert_eq!(hk.points[0].time, "09:31");
+        assert!((hk.points[0].price - 342.2).abs() < 1e-2);
+        assert_eq!(hk.points[329].time, "16:00");
+        assert!((hk.points[329].price - 352.0).abs() < 1e-2);
+
+        let us = decode_raw_ex_tick_chart_frame(US_TICK).unwrap();
+        assert_eq!(us.category, 74);
+        assert_eq!(us.points.len(), 1);
+        assert_eq!(us.points[0].time, "22:31");
+
+        let csi = decode_raw_ex_tick_chart_frame(CSI_TICK).unwrap();
+        assert_eq!(csi.category, 62);
+        assert_eq!(csi.points.len(), 240);
+        assert!((csi.points[239].price - 7002.395).abs() < 1e-2);
+
+        let hk_hist = decode_raw_ex_history_tick_chart_frame(HK_HIST_TICK).unwrap();
+        assert_eq!(hk_hist.date, "2026-11-26");
+        assert!((hk_hist.pre_close - 337.4).abs() < 1e-2);
+        assert_eq!(hk_hist.points.len(), 330);
+
+        let us_hist = decode_raw_ex_history_tick_chart_frame(US_HIST_TICK).unwrap();
+        assert_eq!(us_hist.date, "2026-11-25");
+        assert!((us_hist.pre_close - 354.07).abs() < 1e-2);
+        assert_eq!(us_hist.points.len(), 390);
+        assert_eq!(us_hist.points[0].time, "22:31");
+        assert_eq!(us_hist.points[389].time, "05:00");
+
+        // CSI 14:59 zero-price placeholder must carry forward previous valid price
+        let csi_hist = decode_raw_ex_history_tick_chart_frame(CSI_HIST_TICK).unwrap();
+        assert_eq!(csi_hist.points.len(), 240);
+        assert!(csi_hist.points.iter().all(|p| p.price > 0.0));
+
+        // HK historical ticks (side=512 -> Neutral=2, price = raw / 1000)
+        let hk_tx = decode_raw_ex_history_transaction_frame(HK_HIST_TX).unwrap();
+        assert_eq!(hk_tx.date, "2026-11-26");
+        assert_eq!(hk_tx.ticks.len(), 120);
+        assert!((hk_tx.ticks[0].price - 342.0).abs() < 1e-3);
+        assert_eq!(hk_tx.ticks[0].side, 2);
+        assert_eq!(hk_tx.ticks.last().unwrap().time, "16:08");
+
+        // US historical ticks (0=BUY, 1=SELL, 2=NEUTRAL)
+        let us_tx = decode_raw_ex_history_transaction_frame(US_HIST_TX).unwrap();
+        assert_eq!(us_tx.date, "2026-11-25");
+        assert_eq!(us_tx.ticks.len(), 1800);
+        assert_eq!(us_tx.ticks[0].side, 0);
+        assert_eq!(us_tx.ticks[1].side, 1);
+        assert_eq!(us_tx.ticks[2].side, 2);
     }
 
     #[tokio::test]

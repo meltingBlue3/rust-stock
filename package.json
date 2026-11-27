@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "node --test tests/kline.test.ts tests/quotes.test.ts",
+    "test": "node --test tests/kline.test.ts tests/quotes.test.ts tests/timeshare.test.ts",
     "preview": "vite preview",
     "tauri": "tauri"
   },

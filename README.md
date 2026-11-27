@@ -1,6 +1,6 @@
 # Rust Stock
 
-go-stock 重写 Spec 的 Phase 0、Phase 1（1A/1B）、Phase 2（沪深 A 股可用版）、Phase 3A（多市场标的体系、北/港/美/指数/ETF 实时行情与跨时区预警）与 **Phase 3B（10 周期多周期 K 线与港/美/中证/海外跨市场历史 K 线）** 实现。Windows 桌面应用基于 Tauri 2 + React + TypeScript + Lightweight Charts v5 构建，现已支持：
+go-stock 重写 Spec 的 Phase 0、Phase 1（1A/1B）、Phase 2（沪深 A 股可用版）、Phase 3A（多市场标的体系、北/港/美/指数/ETF 实时行情与跨时区预警）、Phase 3B（10 周期多周期 K 线与跨市场历史 K 线）与 **Phase 3C（当日/历史/多日分时图、全量分笔成交与 5 分钟 SQLite 缓存）** 实现。Windows 桌面应用基于 Tauri 2 + React + TypeScript + Lightweight Charts v5 构建，现已支持：
 
 - **全量多市场基础资料与复合主键检索**：内嵌自旧版基线提取的 **24,423** 条静态种子（沪深 A 股 5,151 + 北交所 267 + 港股 4,420 + 美股 14,500 + 沪深北/中证/海外指数与场内 ETF 85）并支持有效前缀动态兜底，采用 `(market, kind, symbol)` 复合主键彻底隔离同号碰撞（如 `000001.SZ` 平安银行 vs `000001.SH` 上证指数、`02202.HK` 万科企业 vs `002202.SZ` 金风科技），支持跨市场代码、别名（`bj830799` / `r_hk00700` / `gb_aapl` / `100.NDX`）、中文名称与拼音首字母联想搜索（`search_instruments`）。
 - **多市场并发批量实时报价与 5 秒定时推送**：
@@ -11,6 +11,10 @@ go-stock 重写 Spec 的 Phase 0、Phase 1（1A/1B）、Phase 2（沪深 A 股�
   - Tauri IPC 命令 `kline_page`（兼容保留 `daily_kline` 别名）支持 10 个主周期（`1m / 5m / 15m / 30m / 60m / 日 / 周 / 月 / 季 / 年`）与 3 个聚合周期（`10m = 1m×10`、`120m = 60m×2`、`半年 = 周×26`）。分钟游标采用 `YYYYMMDDHHmmss`，同时传递 `beforeTimezone`。聚合周期按最早聚合柱的第一根基础柱向前翻页。
   - 沪深北 A 股、指数与场内 ETF 支持按周期裁剪的多级降级链（`tdx-mac → eastmoney → sina → tencent → tdx`，其中新浪仅覆盖分钟/日/周、腾讯仅覆盖日/周/月）；
   - 港股（主板 `cat=31` / 创业板 `08*` `cat=48`）、美股（`cat=74`）与中证指数（`cat=62`）通过新增 `src-tauri/src/tdx_mac_ex.rs`（`ExLogin 0x2454` + `ExKLine2 0x2489`，port `7727`，699 根实返步长翻页）直连主链，并辅以东方财富跨市场 `secid`（`128.` / `105-107.` / `90.` / `100.`）与新增 `src-tauri/src/yahoo.rs`（严格 3 条件守卫：仅 `(HK | US) && kind == "stock" && period == Day && requested_adjust == None`，自动转换 `00700 → 0700.HK` 与交易所时区）；各市场路由继续物理隔离，前端实施 5 维分页兼容性校验（`instrumentKey/code, period, source, actualAdjust, synthetic`）、分钟/ETF/指数/中证/海外动态隐藏复权切换，并提供顶栏「大盘指数速览条」（上证/创业板/科创50/北证50）。
+- **当日 / 历史 / 多日分时图与全量分笔成交（5 分钟 SQLite 缓存）**：
+  - Tauri IPC 命令 `timeshare_series` 覆盖全市场分时路由：沪深北 A 股/指数/3 位小数 ETF 主走通达信标准 `0x0537`（当日 240 槽）/`0x0feb`（历史）与通达信 MAC `MACTickCharts 0x123e`（3日/5日单次往返），港/美/中证指数严格物理隔离走通达信 MAC Ex `0x248b`/`0x248c`（避免 MAC 主站将 `00700.HK` 错映射至 `000700.SZ`），海外全局指数走东方财富 `trends2`（`push2his ↔ push2delay` 粘性切域）并具备腾讯分时/Yahoo 1m 兜底；多日模式自动跳过周末与节假日。
+  - Tauri IPC 命令 `tick_transactions` 拉取全量分笔成交（上限 50,000 笔）并在适配层统一归一为**严格由早到晚升序**：沪深北个股/ETF 走 `0x0fc5`/`0x0fc6`（600/页，手 × 100 算额）与 `MACTransactions 0x122f` 兜底，港美个股走 `ExGetHistoryTransaction 0x2412`（股口径），指数类标的干净返回 `supported = false`；后端基于全量升序数据计算超大单（≥100万）/大单（20-100万）/中单（4-20万）/小单（<4万）统计与分钟对齐累计净流入曲线，通过 SQLite `tick_cache_meta`/`tick_cache_rows` 提供 5 分钟 TTL 缓存与「⚡ 强刷直取」（`skipCache = true`）原子覆盖。
+  - 前端在 K 线周期栏最左侧集成「分时」切换按钮（不销毁已加载的 K 线状态），主区采用高分屏 Canvas 绘制「股价线 + VWAP 均价 + 昨收基准 + 午休/跨日分隔 + 成交量 + 4 档累计净流入」三联图，右侧提供可折叠分笔明细与大单筛选/倒序分页表，并支持当日模式盘中 10 秒增量自动刷新。
 - **多市场价位预警、SQLite v3 迁移与系统托盘运行**：SQLite 自动从 v1/v2 无损升级至 **v3**（`003_phase3_market_expansion.sql`：预建 `tick_cache_meta`、`tick_cache_rows`、`followed_funds`、`market_calendar_cache`），预警引擎基于 `chrono-tz` 分别判定沪深北（含午休 11:30–13:00 拦截）、港股（09:00–12:00 / 13:00–16:10 HKT，午休拦截）与美股（美东 04:00–20:00 含盘前盘后与夏令时自动切换）交易时段并按交易所本地日期重置「当日仅一次」额度，支持多币种（`¥` / `HK$` / `$` / `点`）通知与点击回跳定位。美股盘前盘后预警使用相应时段的有效报价和行情时间。缺少来源时间的行情显示「行情时间未知」，未覆盖的交易所显示「交易时段未知」，两类数据均跳过常规预警。
 
 ## 项目文档
@@ -108,6 +112,23 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --no-fail-fast --
   - `live_tdx_mac_ex_hk_us_csi_kline`：**通过**（命中 `112.74.214.43:7727`）— `00700.HK` 日 K 30 根（最新 `2026-11-27`，`next=2026-10-15`）、`00700.HK` 5 分钟 30 根（最新 `2026-11-27 16:00`，`next=20261127133400`）、`AAPL.US` 日 K 30 根（最新 `2026-11-27`，`next=2026-10-15`）、`930599.CSI` 日 K 30 根（最新 `2026-11-27`，`next=2026-10-18`）。
   - `live_yahoo_hk_and_us_daily_kline`：**通过** — `AAPL.US` 日 K 5 根（最新 `2026-11-25`）、`00700.HK` 日 K 5 根（最新 `2026-11-27`）。
   - 既有 8 项在线抽查（`live_tdx_mac_daily_kline_pages`、`live_tdx_std_daily_kline`、`live_sina_daily_kline`、`live_tencent_daily_kline`、`live_sina_us_batch_quote`、`live_multimarket_batch_quote`、`live_tencent_batch_quote`、`live_tencent_quote`）全部**通过**；`live_eastmoney_daily_kline` 仍为已知东财 WAF 连接中断（全部东财解析/多市场/分钟/分页逻辑已由离线测试覆盖）。
+
+### 6. Phase 3C 分时图与全量分笔成交验收（2026-11-27）
+
+- **新增模块、协议扩展与真实离线回放样本（25 份）**：
+  - 新增 `src-tauri/src/timeshare.rs`（多市场分时路由、非交易日自动跳过、当日/历史/3日/5日组装与盘中增量合并）、`src-tauri/src/ticks.rs`（全量分笔升序归一、4 档大中小单与分钟对齐累计净流入、`tick_cache_meta`/`tick_cache_rows` 5 分钟 SQLite 缓存与原子覆盖、指数无分笔保护）、前端 `src/timeshare.ts` 与 `src/components/TimesharePanel.tsx`（高分屏三联 Canvas 与右侧可折叠分笔面板）。
+  - 扩展 `tdx_std.rs`（`0x0537` / `0x0feb` / `0x0fc5` / `0x0fc6`，按场内基金前缀设 `base_unit = 1000.0`）、`tdx_mac.rs`（仅限 `SH/SZ/BJ` 的 `MACTickCharts 0x123e` 与 `MACTransactions 0x122f`，经实机抓包确认 MAC 主站同样会将 `00700.HK` 错映射至 `000700.SZ 模塑科技`，已通过强类型 `Market` 物理隔离）、`tdx_mac_ex.rs`（`0x248b`/`0x248c`/`0x2412`，港/美/中证分时与港美分笔，含收盘零价前值延续）、`eastmoney.rs`（`trends2` + `AtomicUsize` 粘性 `push2his ↔ push2delay` 切域）、`tencent.rs`（`minute/query` & `UsMinute/query`）与 `yahoo.rs`（海外全局指数 1m 兜底）。
+  - 新增离线样本（`src-tauri/tests/fixtures/`）：
+    - 通达信标准（8 份）：`std-sz002241-minute.frame.bin`、`std-sh510300-minute.frame.bin`、`std-sh000001-minute.frame.bin`、`std-sz002241-hist-minute.frame.bin`、`std-sz002241-tx-start0.frame.bin`、`std-sz002241-tx-start600.frame.bin`、`std-sz002241-hist-tx-trans-start0.frame.bin`、`std-sz002241-hist-tx-trans-start600.frame.bin`；
+    - 通达信 MAC（2 份）：`mac-sz002241-tickcharts-3d.frame.bin`、`mac-sz002241-tx-start0.frame.bin`；
+    - 通达信 MAC Ex（8 份）：`ex-hk00700-tickchart.frame.bin`、`ex-us-aapl-tickchart.frame.bin`、`ex-csi-930599-tickchart.frame.bin`、`ex-hk00700-hist-tickchart.frame.bin`、`ex-us-aapl-hist-tickchart.frame.bin`、`ex-csi-930599-hist-tickchart.frame.bin`、`ex-hk00700-hist-tx.frame.bin`、`ex-us-aapl-hist-tx.frame.bin`；
+    - HTTP 样本（7 份）：`eastmoney-trends2-ndx.json`、`tencent-minute-sz002241.json`、`tencent-minute-hk00700.json`、`tencent-usminute-aapl.json`、`tencent-minute-hsi.json`、`tencent-usminute-ixic.json`、`yahoo-minute-ndx.json`。
+- **离线验证结果**：
+  - Rust：`cargo fmt --check` 与 `cargo clippy --locked --all-targets -- -D warnings` 零警告通过；`cargo test --locked` 共 **70 项离线测试全部通过**（覆盖上述全部实帧/JSON 样本回放、多页分笔严格升序组装、东财 `push2his → push2delay` 粘性切域、周末/节假日跳过与盘中增量合并、4 档超大/大/中/小单及净流入逐笔公式验证、SQLite 300s 缓存命中/过期/强刷原子覆盖与过期清理）。
+  - 前端：`npm test`（`tests/kline.test.ts` + `tests/quotes.test.ts` + `tests/timeshare.test.ts`）共 **20 项离线测试全部通过**；`npm run build`（`tsc && vite build`）与 `git diff --check` 零报错通过。
+- **真实上游只读抽查（2026-11-27 22:45 北京时间，Phase 3C，2/2 跨市场套件全部通过）**：
+  - `live_timeshare_multimarket_spot_check`：**通过** — `002241.SZ` 当日（`tdx` 240 点 `preClose=21.61 close=23.18`）与 3 日（`tdx-mac` 720 点 `2026-11-25..27`）、`510300.SH` 3 位小数 ETF（`tdx` 240 点 `3.959 → 4.162`）、`000001.SH`（`tdx` 240 点 `3606.48`）、`920799.BJ`（`tdx` 240 点 `29.51`）、`00700.HK`（`tdx-mac-ex` 330 点 `341 → 352.0`）、`AAPL.US`（`tdx-mac-ex` 美股盘中实时 `355.58 → 357.69`）、`930599.CSI`（`tdx-mac-ex` 240 点 `7002.4`）、`100.NDX` 与 `100.HSI`（东财 WAF 断连时自动降级至 `tencent-minute`，分别返回美股实时 17 点 `26294.82` 与恒指 332 点 `22694.77`）。
+  - `live_ticks_multimarket_spot_check`：**通过** — `002241.SZ` 当日 `tdx` 4,777 笔（总成交额 `23.88 亿` 与腾讯分时累计额吻合，主力净流入 `+1.21 亿`，二次查询命中 5 分钟 SQLite 缓存）、`510300.SH` 4,899 笔（总成交额 `123.78 亿`，主力净流入 `+7.53 亿`）、`00700.HK`（`2026-11-26` `tdx-mac-ex` 1,800 笔）、`AAPL.US`（`2026-11-25` `tdx-mac-ex` 1,800 笔）、`000001.SH` 干净返回 `supported = false`。
 
 ## Windows 安装版验收记录
 

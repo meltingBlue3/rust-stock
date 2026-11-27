@@ -12,6 +12,8 @@ pub mod tdx_mac_ex;
 pub mod tdx_std;
 pub mod tencent;
 pub mod tencent_kline;
+pub mod ticks;
+pub mod timeshare;
 mod tray;
 mod watchlist;
 pub mod yahoo;
@@ -31,14 +33,33 @@ pub fn run() {
         .setup(|app| {
             let database_path = app.path().app_local_data_dir()?.join("stock.sqlite3");
             let quote_client = tencent::client()?;
+            let eastmoney_client = eastmoney::client()?;
+            let yahoo_client = yahoo::client()?;
+            let tdx_mac_cfg = tdx_mac::MacClientConfig::default();
+            let tdx_mac_ex_cfg = tdx_mac_ex::MacExClientConfig::default();
+            let tdx_std_cfg = tdx_std::TdxStdConfig::default();
+
             let kline_router = Arc::new(kline_router::KlineRouter::live(
-                tdx_mac::MacClientConfig::default(),
-                tdx_mac_ex::MacExClientConfig::default(),
-                tdx_std::TdxStdConfig::default(),
-                eastmoney::client()?,
-                yahoo::client()?,
+                tdx_mac_cfg.clone(),
+                tdx_mac_ex_cfg.clone(),
+                tdx_std_cfg.clone(),
+                eastmoney_client.clone(),
+                yahoo_client.clone(),
                 sina_kline::client()?,
                 tencent_kline::client()?,
+            ));
+            let timeshare_router = Arc::new(timeshare::TimeshareRouter::live(
+                tdx_std_cfg.clone(),
+                tdx_mac_cfg.clone(),
+                tdx_mac_ex_cfg.clone(),
+                eastmoney_client,
+                quote_client.clone(),
+                yahoo_client,
+            ));
+            let tick_router = Arc::new(ticks::TickRouter::live(
+                tdx_std_cfg,
+                tdx_mac_cfg,
+                tdx_mac_ex_cfg,
             ));
 
             let (initial_enabled_alerts, initial_latest_event) = watchlist::open(&database_path)
@@ -63,6 +84,8 @@ pub fn run() {
                 database_path: database_path.clone(),
                 quote_client: quote_client.clone(),
                 kline_router,
+                timeshare_router,
+                tick_router,
                 shutdown_tx,
                 monitor_wake: Arc::clone(&monitor_wake),
                 allow_exit,
@@ -108,6 +131,8 @@ pub fn run() {
             commands::quote_batch,
             commands::daily_kline,
             commands::kline_page,
+            commands::timeshare_series,
+            commands::tick_transactions,
             commands::follow_stock,
             commands::unfollow_stock,
             commands::list_alerts,

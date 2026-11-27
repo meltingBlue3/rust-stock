@@ -17,6 +17,8 @@ const REFERER: &str = "https://gu.qq.com/";
 const GLOBAL_INDEX_RANK_URL: &str =
     "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/rank/indexRankDetail2";
 const GLOBAL_INDEX_REFERER: &str = "https://stockapp.finance.qq.com/mstats";
+const MINUTE_QUERY_URL: &str = "https://web.ifzq.gtimg.cn/appstock/app/minute/query";
+const US_MINUTE_QUERY_URL: &str = "https://web.ifzq.gtimg.cn/appstock/app/UsMinute/query";
 const EASTMONEY_SNAPSHOT_URL: &str = "https://push2.eastmoney.com/api/qt/stock/get";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36 Edg/119.0.0.0";
 const BATCH_CHUNK_SIZE: usize = 100;
@@ -790,6 +792,247 @@ pub async fn fetch_any_batch_detailed(
     })
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct TencentMinutePoint {
+    pub time: String,
+    pub price: f64,
+    pub avg: f64,
+    pub volume: u64,
+    pub amount: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TencentMinuteReply {
+    pub date: String,
+    pub name: String,
+    pub pre_close: f64,
+    pub points: Vec<TencentMinutePoint>,
+}
+
+/// Returns candidate `(endpoint_url, query_code)` pairs for Tencent intraday minute query.
+pub fn tencent_minute_candidates(instrument: &Instrument) -> Vec<(&'static str, String)> {
+    match instrument.market.as_ref() {
+        "SH" | "SZ" | "BJ" => vec![(
+            MINUTE_QUERY_URL,
+            format!(
+                "{}{}",
+                instrument.market.to_ascii_lowercase(),
+                instrument.symbol
+            ),
+        )],
+        "HK" => vec![(MINUTE_QUERY_URL, format!("hk{}", instrument.symbol))],
+        "US" => {
+            let sym = instrument.symbol.to_ascii_uppercase();
+            vec![
+                (US_MINUTE_QUERY_URL, format!("us{sym}.OQ")),
+                (US_MINUTE_QUERY_URL, format!("us{sym}.N")),
+                (US_MINUTE_QUERY_URL, format!("us{sym}.AM")),
+            ]
+        }
+        "GLOBAL" => match instrument.symbol.to_ascii_uppercase().as_str() {
+            "100.HSI" => vec![(MINUTE_QUERY_URL, "hkHSI".to_string())],
+            "100.HSTECH" => vec![(MINUTE_QUERY_URL, "hkHSTECH".to_string())],
+            "100.HSCEI" => vec![(MINUTE_QUERY_URL, "hkHSCEI".to_string())],
+            "100.NDX" => vec![(US_MINUTE_QUERY_URL, "us.NDX".to_string())],
+            "100.IXIC" => vec![(US_MINUTE_QUERY_URL, "us.IXIC".to_string())],
+            "100.DJIA" => vec![(US_MINUTE_QUERY_URL, "us.DJI".to_string())],
+            "100.SPX" => vec![(US_MINUTE_QUERY_URL, "us.INX".to_string())],
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+pub fn parse_minute_response(
+    bytes: &[u8],
+    instrument: &Instrument,
+) -> Result<TencentMinuteReply, ParseError> {
+    let root: Value = serde_json::from_slice(bytes).map_err(|_| ParseError::Fields)?;
+    if root.get("code").and_then(Value::as_i64).unwrap_or(-1) != 0 {
+        return Err(ParseError::NoQuote);
+    }
+    let Some(data_map) = root.get("data").and_then(Value::as_object) else {
+        return Err(ParseError::NoQuote);
+    };
+    let Some((key, entry)) = data_map.iter().next() else {
+        return Err(ParseError::NoQuote);
+    };
+    let Some(data_obj) = entry.get("data") else {
+        return Err(ParseError::NoQuote);
+    };
+    let raw_date = data_obj
+        .get("date")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let date = if raw_date.len() == 8 && raw_date.bytes().all(|b| b.is_ascii_digit()) {
+        format!(
+            "{}-{}-{}",
+            &raw_date[0..4],
+            &raw_date[4..6],
+            &raw_date[6..8]
+        )
+    } else {
+        raw_date.to_string()
+    };
+
+    let qt_arr = entry
+        .get("qt")
+        .and_then(|q| q.get(key))
+        .and_then(Value::as_array);
+    let name = qt_arr
+        .and_then(|arr| arr.get(1))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(instrument.name.as_ref())
+        .to_string();
+    let pre_close = qt_arr
+        .and_then(|arr| arr.get(4))
+        .and_then(Value::as_str)
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+
+    let Some(lines) = data_obj.get("data").and_then(Value::as_array) else {
+        return Err(ParseError::NoQuote);
+    };
+
+    // A-share/BJ/ETF cumulative volume is in hands (100 shares); HK/US/indices are in shares or index units.
+    let vol_to_units =
+        if matches!(instrument.market.as_ref(), "SH" | "SZ" | "BJ") && instrument.kind != "index" {
+            100.0
+        } else {
+            1.0
+        };
+
+    let mut points = Vec::with_capacity(lines.len());
+    let mut prev_cum_vol: u64 = 0;
+    let mut prev_cum_amt: f64 = 0.0;
+    let mut running_pv: f64 = 0.0;
+    let mut running_v: f64 = 0.0;
+
+    for raw_line in lines {
+        let Some(line) = raw_line.as_str() else {
+            continue;
+        };
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let hhmm = parts[0];
+        if hhmm.len() != 4 || !hhmm.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let time = format!("{}:{}", &hhmm[0..2], &hhmm[2..4]);
+        let Ok(price) = parts[1].parse::<f64>() else {
+            continue;
+        };
+        if !price.is_finite() || price <= 0.0 {
+            continue;
+        }
+        let cum_vol = parts[2].parse::<u64>().unwrap_or(prev_cum_vol);
+        let delta_vol = cum_vol.saturating_sub(prev_cum_vol);
+        prev_cum_vol = cum_vol.max(prev_cum_vol);
+
+        let cum_amt_opt = parts
+            .get(3)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let (delta_amt, avg) = if let Some(cum_amt) = cum_amt_opt {
+            let d_amt = (cum_amt - prev_cum_amt).max(0.0);
+            prev_cum_amt = cum_amt.max(prev_cum_amt);
+            let denom = (cum_vol as f64) * vol_to_units;
+            let vwap = if denom > 0.0 && cum_amt > 0.0 {
+                let candidate = cum_amt / denom;
+                // Guard against index amount/vol unit mismatch (e.g. HSI amount vs index volume)
+                if candidate > price * 0.5 && candidate < price * 1.5 {
+                    candidate
+                } else {
+                    price
+                }
+            } else {
+                price
+            };
+            (d_amt, vwap)
+        } else {
+            running_pv += price * (delta_vol as f64);
+            running_v += delta_vol as f64;
+            let vwap = if running_v > 0.0 {
+                running_pv / running_v
+            } else {
+                price
+            };
+            (price * (delta_vol as f64), vwap)
+        };
+
+        points.push(TencentMinutePoint {
+            time,
+            price,
+            avg,
+            volume: delta_vol,
+            amount: delta_amt,
+        });
+    }
+
+    if points.is_empty() {
+        return Err(ParseError::NoQuote);
+    }
+
+    Ok(TencentMinuteReply {
+        date,
+        name,
+        pre_close,
+        points,
+    })
+}
+
+pub async fn fetch_minute_timeshare(
+    client: &Client,
+    instrument: &Instrument,
+) -> Result<TencentMinuteReply, String> {
+    let candidates = tencent_minute_candidates(instrument);
+    if candidates.is_empty() {
+        return Err(ParseError::UnsupportedMarket.to_string());
+    }
+    let mut last_err: Option<String> = None;
+    for (url, code) in candidates {
+        let resp = match client
+            .get(url)
+            .query(&[("code", code.as_str())])
+            .header(header::REFERER, REFERER)
+            .header(header::USER_AGENT, USER_AGENT)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(format!("连接腾讯分时接口失败（{e}）。"));
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            last_err = Some(format!(
+                "腾讯分时接口返回 HTTP {}。",
+                resp.status().as_u16()
+            ));
+            continue;
+        }
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                last_err = Some(format!("读取腾讯分时响应失败（{e}）。"));
+                continue;
+            }
+        };
+        match parse_minute_response(&bytes, instrument) {
+            Ok(reply) => return Ok(reply),
+            Err(err) => last_err = Some(err.to_string()),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "腾讯分时接口未返回数据。".to_string()))
+}
+
 fn parse_single(bytes: &[u8], instrument: &Instrument) -> Result<Quote, ParseError> {
     let text = GB18030
         .decode_without_bom_handling_and_without_replacement(bytes)
@@ -1298,6 +1541,47 @@ mod tests {
         assert_eq!(live_replay[1].ts_code, "600519.SH");
         assert_eq!(live_replay[1].name, "贵州茅台");
         assert!(live_replay[1].price > 0.0);
+    }
+
+    #[test]
+    fn replays_captured_tencent_minute_and_usminute_fixtures() {
+        const MIN_SZ: &[u8] = include_bytes!("../tests/fixtures/tencent-minute-sz002241.json");
+        const MIN_HK: &[u8] = include_bytes!("../tests/fixtures/tencent-minute-hk00700.json");
+        const MIN_US: &[u8] = include_bytes!("../tests/fixtures/tencent-usminute-aapl.json");
+        const MIN_HSI: &[u8] = include_bytes!("../tests/fixtures/tencent-minute-hsi.json");
+        const MIN_IXIC: &[u8] = include_bytes!("../tests/fixtures/tencent-usminute-ixic.json");
+
+        let sz = parse_minute_response(MIN_SZ, &SAMPLE).unwrap();
+        assert_eq!(sz.date, "2026-11-27");
+        assert!((sz.pre_close - 21.61).abs() < 1e-3);
+        assert_eq!(sz.points[0].time, "09:30");
+        assert_eq!(sz.points[1].time, "09:31");
+        assert!((sz.points[1].price - 21.48).abs() < 1e-3);
+        assert!((sz.points[1].avg - 21.647).abs() < 1e-2);
+        assert_eq!(sz.points[1].volume, 13020 - 1673);
+
+        let hk_inst = Instrument::lookup("00700.HK").unwrap();
+        let hk = parse_minute_response(MIN_HK, &hk_inst).unwrap();
+        assert_eq!(hk.date, "2026-11-27");
+        assert!((hk.pre_close - 341.0).abs() < 1e-2);
+        assert!(hk.points.len() >= 330);
+
+        let us_inst = Instrument::lookup("AAPL.US").unwrap();
+        let us = parse_minute_response(MIN_US, &us_inst).unwrap();
+        assert_eq!(us.date, "2026-11-25");
+        assert!((us.pre_close - 354.07).abs() < 1e-2);
+        assert_eq!(us.points.len(), 391);
+        assert!((us.points.last().unwrap().price - 355.58).abs() < 1e-2);
+
+        let hsi_inst = Instrument::lookup("100.HSI").unwrap();
+        let hsi = parse_minute_response(MIN_HSI, &hsi_inst).unwrap();
+        assert!((hsi.pre_close - 22226.88).abs() < 1e-2);
+        assert!(hsi.points.len() >= 330);
+
+        let ixic_inst = Instrument::lookup("100.IXIC").unwrap();
+        let ixic = parse_minute_response(MIN_IXIC, &ixic_inst).unwrap();
+        assert!((ixic.pre_close - 23733.54).abs() < 1e-2);
+        assert_eq!(ixic.points.len(), 391);
     }
 
     #[tokio::test]

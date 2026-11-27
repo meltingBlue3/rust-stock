@@ -81,6 +81,7 @@ export type DailyKlineChartProps = {
   onReloadWithSource: (source: string) => void;
   onLoadEarlier: (origin: "drag" | "button") => void;
   onOpenAlerts: () => void;
+  onSwitchToTimeshare?: () => void;
   onExitQuickIndex?: () => void;
 };
 
@@ -124,6 +125,7 @@ export function DailyKlineChart({
   onReloadWithSource,
   onLoadEarlier,
   onOpenAlerts,
+  onSwitchToTimeshare,
   onExitQuickIndex,
 }: DailyKlineChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -664,6 +666,19 @@ export function DailyKlineChart({
       <div className="chart-toolbar chart-toolbar-periods">
         <div className="chart-tb-left">
           <div className="period-seg" role="group" aria-label="K 线周期">
+            {onSwitchToTimeshare ? (
+              <>
+                <button
+                  type="button"
+                  aria-pressed="false"
+                  onClick={onSwitchToTimeshare}
+                  title="切换至分时走势与全量分笔（保留当前 K 线状态）"
+                >
+                  分时
+                </button>
+                <span className="period-seg-sep" aria-hidden="true" />
+              </>
+            ) : null}
             {MINUTE_OPTIONS.map((opt) => (
               <button
                 key={opt.code}

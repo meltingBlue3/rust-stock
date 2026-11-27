@@ -89,6 +89,10 @@ struct YahooChartMeta {
     exchange_timezone_name: String,
     #[serde(default)]
     first_trade_date: Option<i64>,
+    #[serde(default)]
+    chart_previous_close: Option<f64>,
+    #[serde(default)]
+    previous_close: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -514,6 +518,185 @@ pub fn parse_chart_response(
     })
 }
 
+/// Maps overseas global index codes (`100.*`) to Yahoo Finance index tickers for intraday fallback
+/// when EastMoney `trends2` is blocked by WAF.
+pub fn yahoo_global_index_symbol(symbol: &str) -> Option<&'static str> {
+    match symbol.trim().to_ascii_uppercase().as_str() {
+        "100.NDX" => Some("^NDX"),
+        "100.SPX" => Some("^GSPC"),
+        "100.DJIA" => Some("^DJI"),
+        "100.IXIC" => Some("^IXIC"),
+        "100.HSI" => Some("^HSI"),
+        "100.HSTECH" => Some("^HSTECH"),
+        "100.HSCEI" => Some("^HSCE"),
+        "100.N225" => Some("^N225"),
+        "100.KS11" => Some("^KS11"),
+        "100.FTSE" => Some("^FTSE"),
+        "100.GDAXI" => Some("^GDAXI"),
+        "100.FCHI" => Some("^FCHI"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct YahooMinutePoint {
+    pub date: String,
+    pub time: String,
+    pub price: f64,
+    pub avg: f64,
+    pub volume: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct YahooMinuteReply {
+    pub pre_close: f64,
+    pub timezone: String,
+    pub points: Vec<YahooMinutePoint>,
+}
+
+pub fn parse_global_index_minute_response(
+    bytes: &[u8],
+    instrument: &Instrument,
+) -> Result<YahooMinuteReply, YahooError> {
+    if instrument.market != "GLOBAL" {
+        return Err(YahooError::GuardRejected(
+            "仅允许海外全局指数使用 Yahoo 1m 分时兜底。".into(),
+        ));
+    }
+    let env: YahooChartEnvelope =
+        serde_json::from_slice(bytes).map_err(|e| YahooError::Decode(e.to_string()))?;
+    if let Some(err) = env.chart.error {
+        return Err(YahooError::ProviderError {
+            code: err.code,
+            description: err.description,
+        });
+    }
+    let Some(result) = env.chart.result.and_then(|mut v| v.pop()) else {
+        return Err(YahooError::NoData);
+    };
+    let tz_name = if result.meta.exchange_timezone_name.trim().is_empty() {
+        instrument.timezone.to_string()
+    } else {
+        result.meta.exchange_timezone_name.trim().to_string()
+    };
+    let tz = Tz::from_str(&tz_name).map_err(|_| YahooError::InvalidTimezone(tz_name.clone()))?;
+    let pre_close = result
+        .meta
+        .previous_close
+        .or(result.meta.chart_previous_close)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+
+    let Some(quote) = result.indicators.quote.into_iter().next() else {
+        return Err(YahooError::NoData);
+    };
+
+    let mut points = Vec::with_capacity(result.timestamp.len());
+    let mut running_pv = 0.0f64;
+    let mut running_v = 0.0f64;
+    let mut current_date = String::new();
+    let mut running_sum = 0.0f64;
+    let mut running_cnt = 0usize;
+
+    for (idx, ts) in result.timestamp.iter().copied().enumerate() {
+        let Some(price) = quote
+            .close
+            .get(idx)
+            .copied()
+            .flatten()
+            .filter(|v| v.is_finite() && *v > 0.0)
+        else {
+            continue;
+        };
+        let Some(utc_dt) = DateTime::<Utc>::from_timestamp(ts, 0) else {
+            continue;
+        };
+        let local_dt = utc_dt.with_timezone(&tz);
+        let date = local_dt.format("%Y-%m-%d").to_string();
+        let time = local_dt.format("%H:%M").to_string();
+        if date != current_date {
+            current_date = date.clone();
+            running_pv = 0.0;
+            running_v = 0.0;
+            running_sum = 0.0;
+            running_cnt = 0;
+        }
+        let vol = quote
+            .volume
+            .get(idx)
+            .copied()
+            .flatten()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0)
+            .round() as u64;
+        running_pv += price * (vol as f64);
+        running_v += vol as f64;
+        running_sum += price;
+        running_cnt += 1;
+        let avg = if running_v > 0.0 {
+            running_pv / running_v
+        } else {
+            running_sum / (running_cnt as f64)
+        };
+        points.push(YahooMinutePoint {
+            date,
+            time,
+            price,
+            avg,
+            volume: vol,
+        });
+    }
+
+    if points.is_empty() {
+        return Err(YahooError::NoData);
+    }
+
+    Ok(YahooMinuteReply {
+        pre_close,
+        timezone: tz_name,
+        points,
+    })
+}
+
+pub async fn fetch_global_index_timeshare(
+    client: &Client,
+    instrument: &Instrument,
+    days: u8,
+) -> Result<YahooMinuteReply, YahooError> {
+    if instrument.market != "GLOBAL" {
+        return Err(YahooError::GuardRejected(
+            "仅允许海外全局指数使用 Yahoo 1m 分时兜底。".into(),
+        ));
+    }
+    let Some(ticker) = yahoo_global_index_symbol(instrument.symbol.as_ref()) else {
+        return Err(YahooError::InvalidSymbol(instrument.symbol.to_string()));
+    };
+    let range = if days <= 1 { "1d" } else { "5d" };
+    let encoded_ticker = ticker.replace('^', "%5E");
+    let url =
+        format!("{DEFAULT_BASE_URL}/v8/finance/chart/{encoded_ticker}?interval=1m&range={range}");
+    let resp = client
+        .get(&url)
+        .header(header::USER_AGENT, USER_AGENT)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                YahooError::Timeout
+            } else {
+                YahooError::Network(e.to_string())
+            }
+        })?;
+    if !resp.status().is_success() {
+        return Err(YahooError::HttpStatus(resp.status().as_u16()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| YahooError::Network(e.to_string()))?;
+    parse_global_index_minute_response(&bytes, instrument)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,6 +868,17 @@ mod tests {
             parse_chart_response(&bytes, &us, 5, None, None).unwrap_err(),
             YahooError::WrongGranularity("5m".into())
         );
+    }
+
+    #[test]
+    fn replays_captured_yahoo_global_index_minute_fixture() {
+        const NDX_1M: &[u8] = include_bytes!("../tests/fixtures/yahoo-minute-ndx.json");
+        let ndx = Instrument::lookup("100.NDX").unwrap();
+        let reply = parse_global_index_minute_response(NDX_1M, &ndx).unwrap();
+        assert_eq!(reply.timezone, "America/New_York");
+        assert!((reply.pre_close - 26214.168).abs() < 1e-2);
+        assert!(reply.points.len() >= 380);
+        assert_eq!(reply.points[0].time, "09:30");
     }
 
     #[tokio::test]

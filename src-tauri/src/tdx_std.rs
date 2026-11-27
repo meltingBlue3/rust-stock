@@ -46,8 +46,14 @@ pub const MAIN_HOSTS: &[(&str, &str)] = &[
 
 const KMSG_CMD1: u16 = 0x000d;
 const KMSG_SECURITYBARS: u16 = 0x0523;
+const KMSG_MINUTETIMEDATA: u16 = 0x0537;
+const KMSG_HISTORYMINUTETIMEDATE: u16 = 0x0feb;
+const KMSG_TRANSACTIONDATA: u16 = 0x0fc5;
+const KMSG_TRANSACTIONDATA_TRANS: u16 = 0x0fc6;
 const KLINE_TYPE_DAILY: u16 = 4;
 const STD_PAGE_SIZE: u16 = 799;
+pub const STD_TX_PAGE_SIZE: u16 = 600;
+pub const MAX_FULL_TICKS: usize = 50_000;
 const RESPONSE_HEADER_BYTES: usize = 16;
 const MAX_MESSAGE_BYTES: usize = 1 << 15;
 const MAX_UNZIP_RATIO: usize = 8;
@@ -808,6 +814,695 @@ where
     })
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawStdMinutePoint {
+    pub time: String,
+    pub price: f64,
+    pub avg: f64,
+    pub volume: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawStdTick {
+    pub time: String,
+    pub price: f64,
+    pub volume: u64,
+    pub trade_num: u32,
+    /// `0 = BUY`, `1 = SELL`, `2 = NEUTRAL`.
+    pub side: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StdHistoryTxPage {
+    pub pre_close: Option<f64>,
+    pub ticks: Vec<RawStdTick>,
+}
+
+/// Price scale divisor for TDX standard minute/tick protocols (`gotdx/proto/proto.go:baseUnit`):
+/// on-exchange ETFs/LOFs use 3 decimal places (`1000.0`), ordinary stocks and indices use 2 (`100.0`).
+pub fn base_unit(code: &str) -> f64 {
+    if crate::instrument::is_on_exchange_fund_code(code.trim()) {
+        1000.0
+    } else {
+        100.0
+    }
+}
+
+/// Generates the canonical 240-slot A-share continuous trading timeline:
+/// `09:30..=11:29` (120 min) + `13:00..=14:59` (120 min), matching legacy `go-stock`.
+pub fn build_a_share_minute_time_slots() -> Vec<String> {
+    let mut slots = Vec::with_capacity(240);
+    for m in (9 * 60 + 30)..(11 * 60 + 30) {
+        slots.push(format!("{:02}:{:02}", m / 60, m % 60));
+    }
+    for m in (13 * 60)..(15 * 60) {
+        slots.push(format!("{:02}:{:02}", m / 60, m % 60));
+    }
+    slots
+}
+
+fn validate_std_symbol(symbol: &str) -> Result<&str, TdxStdError> {
+    let trimmed = symbol.trim();
+    if trimmed.len() != 6 || !trimmed.is_ascii() {
+        return Err(TdxStdError::InvalidParameter(format!(
+            "标的代码「{symbol}」须为 6 位 ASCII 字符。"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn pack_ymd_u32(date: NaiveDate) -> Result<u32, TdxStdError> {
+    let ymd_str = date.format("%Y%m%d").to_string();
+    ymd_str
+        .parse::<u32>()
+        .map_err(|_| TdxStdError::InvalidParameter(format!("无效日期「{date}」。")))
+}
+
+fn normalize_tick_side(raw: i64) -> u8 {
+    match raw {
+        0 => 0,
+        1 => 1,
+        _ => 2,
+    }
+}
+
+/// Encodes `KMSG_MINUTETIMEDATA` (`0x0537`, 24B) for today's A-share/BJ/ETF/index timeshare.
+pub fn encode_minute_time_request(
+    seq_id: u32,
+    market: Market,
+    symbol: &str,
+) -> Result<[u8; 24], TdxStdError> {
+    let trimmed = validate_std_symbol(symbol)?;
+    let mut frame = [0u8; 24];
+    frame[0] = 0x0c;
+    frame[1..5].copy_from_slice(&seq_id.to_le_bytes());
+    frame[5] = 0x00;
+    frame[6..8].copy_from_slice(&0x000eu16.to_le_bytes());
+    frame[8..10].copy_from_slice(&0x000eu16.to_le_bytes());
+    frame[10..12].copy_from_slice(&KMSG_MINUTETIMEDATA.to_le_bytes());
+    frame[12..14].copy_from_slice(&market.code_u16().to_le_bytes());
+    frame[14..20].copy_from_slice(trimmed.as_bytes());
+    frame[20..22].copy_from_slice(&0u16.to_le_bytes());
+    frame[22..24].copy_from_slice(&0xba00u16.to_le_bytes());
+    Ok(frame)
+}
+
+/// Encodes `KMSG_HISTORYMINUTETIMEDATE` (`0x0feb`, 23B) with negated `date: i32` and 1-byte `market: u8`.
+pub fn encode_history_minute_time_request(
+    seq_id: u32,
+    date: NaiveDate,
+    market: Market,
+    symbol: &str,
+) -> Result<[u8; 23], TdxStdError> {
+    let trimmed = validate_std_symbol(symbol)?;
+    let ymd = i32::try_from(pack_ymd_u32(date)?)
+        .map_err(|_| TdxStdError::InvalidParameter(format!("无效日期「{date}」。")))?;
+    let neg_date = -ymd;
+    let mut frame = [0u8; 23];
+    frame[0] = 0x0c;
+    frame[1..5].copy_from_slice(&seq_id.to_le_bytes());
+    frame[5] = 0x00;
+    frame[6..8].copy_from_slice(&0x000du16.to_le_bytes());
+    frame[8..10].copy_from_slice(&0x000du16.to_le_bytes());
+    frame[10..12].copy_from_slice(&KMSG_HISTORYMINUTETIMEDATE.to_le_bytes());
+    frame[12..16].copy_from_slice(&neg_date.to_le_bytes());
+    frame[16] = market.code_u16() as u8;
+    frame[17..23].copy_from_slice(trimmed.as_bytes());
+    Ok(frame)
+}
+
+/// Encodes `KMSG_TRANSACTIONDATA` (`0x0fc5`, 24B) for today's A-share/BJ/ETF tick-by-tick data.
+pub fn encode_transaction_data_request(
+    seq_id: u32,
+    market: Market,
+    symbol: &str,
+    start: u16,
+    count: u16,
+) -> Result<[u8; 24], TdxStdError> {
+    let trimmed = validate_std_symbol(symbol)?;
+    let mut frame = [0u8; 24];
+    frame[0] = 0x0c;
+    frame[1..5].copy_from_slice(&seq_id.to_le_bytes());
+    frame[5] = 0x00;
+    frame[6..8].copy_from_slice(&0x000eu16.to_le_bytes());
+    frame[8..10].copy_from_slice(&0x000eu16.to_le_bytes());
+    frame[10..12].copy_from_slice(&KMSG_TRANSACTIONDATA.to_le_bytes());
+    frame[12..14].copy_from_slice(&market.code_u16().to_le_bytes());
+    frame[14..20].copy_from_slice(trimmed.as_bytes());
+    frame[20..22].copy_from_slice(&start.to_le_bytes());
+    frame[22..24].copy_from_slice(&count.to_le_bytes());
+    Ok(frame)
+}
+
+/// Encodes `KMSG_TRANSACTIONDATA_TRANS` (`0x0fc6`, 28B) for historical A-share/BJ/ETF ticks with direction.
+pub fn encode_history_transaction_trans_request(
+    seq_id: u32,
+    date: NaiveDate,
+    market: Market,
+    symbol: &str,
+    start: u16,
+    count: u16,
+) -> Result<[u8; 28], TdxStdError> {
+    let trimmed = validate_std_symbol(symbol)?;
+    let ymd = pack_ymd_u32(date)?;
+    let mut frame = [0u8; 28];
+    frame[0] = 0x0c;
+    frame[1..5].copy_from_slice(&seq_id.to_le_bytes());
+    frame[5] = 0x00;
+    frame[6..8].copy_from_slice(&0x0012u16.to_le_bytes());
+    frame[8..10].copy_from_slice(&0x0012u16.to_le_bytes());
+    frame[10..12].copy_from_slice(&KMSG_TRANSACTIONDATA_TRANS.to_le_bytes());
+    frame[12..16].copy_from_slice(&ymd.to_le_bytes());
+    frame[16..18].copy_from_slice(&market.code_u16().to_le_bytes());
+    frame[18..24].copy_from_slice(trimmed.as_bytes());
+    frame[24..26].copy_from_slice(&start.to_le_bytes());
+    frame[26..28].copy_from_slice(&count.to_le_bytes());
+    Ok(frame)
+}
+
+fn parse_minute_varint_body(
+    data: &[u8],
+    start_pos: usize,
+    count: u16,
+    symbol: &str,
+) -> Result<Vec<RawStdMinutePoint>, TdxStdError> {
+    let unit = base_unit(symbol);
+    let slots = build_a_share_minute_time_slots();
+    let mut pos = start_pos;
+    let mut start_price: i64 = 0;
+    let mut start_avg: i64 = 0;
+    let mut last_valid_price = 0.0f64;
+    let mut points = Vec::with_capacity(usize::from(count));
+
+    for idx in 0..usize::from(count) {
+        let mut price_raw = decode_var_price(data, &mut pos)?;
+        let mut avg_raw = decode_var_price(data, &mut pos)?;
+        let vol_raw = decode_var_price(data, &mut pos)?;
+
+        if start_price != 0 {
+            price_raw += start_price;
+        }
+        if start_avg != 0 {
+            avg_raw += start_avg;
+        }
+        if start_price == 0 {
+            start_price = price_raw;
+        }
+        if start_avg == 0 {
+            start_avg = avg_raw;
+        }
+
+        let mut price = price_raw as f64 / unit;
+        let avg = avg_raw as f64 / (unit * 100.0);
+        if price > 0.0 {
+            last_valid_price = price;
+        } else if last_valid_price > 0.0 {
+            price = last_valid_price;
+        }
+
+        let time = slots
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| "15:00".to_string());
+
+        points.push(RawStdMinutePoint {
+            time,
+            price,
+            avg: if avg > 0.0 { avg } else { price },
+            volume: vol_raw.max(0) as u64,
+        });
+    }
+
+    Ok(points)
+}
+
+pub fn parse_minute_time_payload(
+    data: &[u8],
+    symbol: &str,
+) -> Result<Vec<RawStdMinutePoint>, TdxStdError> {
+    if data.len() < 4 {
+        return Err(TdxStdError::Truncated(format!(
+            "minute payload len {} < 4",
+            data.len()
+        )));
+    }
+    let count = u16::from_le_bytes([data[0], data[1]]);
+    parse_minute_varint_body(data, 4, count, symbol)
+}
+
+pub fn decode_raw_minute_time_frame(
+    frame: &[u8],
+    symbol: &str,
+) -> Result<Vec<RawStdMinutePoint>, TdxStdError> {
+    let header = decode_response_header(frame, KMSG_MINUTETIMEDATA)?;
+    let expected_len = RESPONSE_HEADER_BYTES + usize::from(header.zip_size);
+    if frame.len() < expected_len {
+        return Err(TdxStdError::Truncated("minute frame truncated".into()));
+    }
+    let payload = decompress_body(header, &frame[RESPONSE_HEADER_BYTES..expected_len])?;
+    parse_minute_time_payload(&payload, symbol)
+}
+
+pub fn parse_history_minute_time_payload(
+    data: &[u8],
+    symbol: &str,
+) -> Result<Vec<RawStdMinutePoint>, TdxStdError> {
+    if data.len() < 10 {
+        return Err(TdxStdError::Truncated(format!(
+            "history minute payload len {} < 10",
+            data.len()
+        )));
+    }
+    let count = u16::from_le_bytes([data[0], data[1]]);
+    parse_minute_varint_body(data, 10, count, symbol)
+}
+
+pub fn decode_raw_history_minute_time_frame(
+    frame: &[u8],
+    symbol: &str,
+) -> Result<Vec<RawStdMinutePoint>, TdxStdError> {
+    let header = decode_response_header(frame, KMSG_HISTORYMINUTETIMEDATE)?;
+    let expected_len = RESPONSE_HEADER_BYTES + usize::from(header.zip_size);
+    if frame.len() < expected_len {
+        return Err(TdxStdError::Truncated(
+            "history minute frame truncated".into(),
+        ));
+    }
+    let payload = decompress_body(header, &frame[RESPONSE_HEADER_BYTES..expected_len])?;
+    parse_history_minute_time_payload(&payload, symbol)
+}
+
+fn read_u16_le(data: &[u8], pos: &mut usize) -> Result<u16, TdxStdError> {
+    let slice = data
+        .get(*pos..*pos + 2)
+        .ok_or_else(|| TdxStdError::Truncated(format!("u16 pos={} len={}", *pos, data.len())))?;
+    *pos += 2;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+pub fn parse_transaction_data_payload(
+    data: &[u8],
+    symbol: &str,
+) -> Result<Vec<RawStdTick>, TdxStdError> {
+    if data.len() < 2 {
+        return Err(TdxStdError::Truncated(format!(
+            "transaction payload len {} < 2",
+            data.len()
+        )));
+    }
+    let count = u16::from_le_bytes([data[0], data[1]]);
+    let unit = base_unit(symbol);
+    let mut pos = 2usize;
+    let mut last_price: i64 = 0;
+    let mut ticks = Vec::with_capacity(usize::from(count));
+
+    for _ in 0..count {
+        let minutes = read_u16_le(data, &mut pos)?;
+        let price_diff = decode_var_price(data, &mut pos)?;
+        let vol = decode_var_price(data, &mut pos)?;
+        let num = decode_var_price(data, &mut pos)?;
+        let buy_or_sell = decode_var_price(data, &mut pos)?;
+        let _unknown = decode_var_price(data, &mut pos)?;
+
+        last_price += price_diff;
+        let hour = (minutes / 60) % 24;
+        let minute = minutes % 60;
+        ticks.push(RawStdTick {
+            time: format!("{hour:02}:{minute:02}"),
+            price: last_price as f64 / unit,
+            volume: vol.max(0) as u64,
+            trade_num: num.max(0) as u32,
+            side: normalize_tick_side(buy_or_sell),
+        });
+    }
+
+    Ok(ticks)
+}
+
+pub fn decode_raw_transaction_data_frame(
+    frame: &[u8],
+    symbol: &str,
+) -> Result<Vec<RawStdTick>, TdxStdError> {
+    let header = decode_response_header(frame, KMSG_TRANSACTIONDATA)?;
+    let expected_len = RESPONSE_HEADER_BYTES + usize::from(header.zip_size);
+    if frame.len() < expected_len {
+        return Err(TdxStdError::Truncated("transaction frame truncated".into()));
+    }
+    let payload = decompress_body(header, &frame[RESPONSE_HEADER_BYTES..expected_len])?;
+    parse_transaction_data_payload(&payload, symbol)
+}
+
+pub fn parse_history_transaction_trans_payload(
+    data: &[u8],
+    symbol: &str,
+) -> Result<StdHistoryTxPage, TdxStdError> {
+    if data.len() < 6 {
+        return Err(TdxStdError::Truncated(format!(
+            "history transaction payload len {} < 6",
+            data.len()
+        )));
+    }
+    let count = u16::from_le_bytes([data[0], data[1]]);
+    let mut pos = 2usize;
+    let pre_close_raw = read_f32_le(data, &mut pos)?;
+    let pre_close = (pre_close_raw > 0.0).then_some(pre_close_raw);
+    let unit = base_unit(symbol);
+    let mut last_price: i64 = 0;
+    let mut ticks = Vec::with_capacity(usize::from(count));
+
+    for _ in 0..count {
+        let minutes = read_u16_le(data, &mut pos)?;
+        let price_diff = decode_var_price(data, &mut pos)?;
+        let vol = decode_var_price(data, &mut pos)?;
+        let num = decode_var_price(data, &mut pos)?;
+        let action_code = read_u16_le(data, &mut pos)?;
+
+        last_price += price_diff;
+        let hour = (minutes / 60) % 24;
+        let minute = minutes % 60;
+        ticks.push(RawStdTick {
+            time: format!("{hour:02}:{minute:02}"),
+            price: last_price as f64 / unit,
+            volume: vol.max(0) as u64,
+            trade_num: num.max(0) as u32,
+            side: normalize_tick_side(i64::from(action_code)),
+        });
+    }
+
+    Ok(StdHistoryTxPage { pre_close, ticks })
+}
+
+pub fn decode_raw_history_transaction_trans_frame(
+    frame: &[u8],
+    symbol: &str,
+) -> Result<StdHistoryTxPage, TdxStdError> {
+    let header = decode_response_header(frame, KMSG_TRANSACTIONDATA_TRANS)?;
+    let expected_len = RESPONSE_HEADER_BYTES + usize::from(header.zip_size);
+    if frame.len() < expected_len {
+        return Err(TdxStdError::Truncated(
+            "history transaction frame truncated".into(),
+        ));
+    }
+    let payload = decompress_body(header, &frame[RESPONSE_HEADER_BYTES..expected_len])?;
+    parse_history_transaction_trans_payload(&payload, symbol)
+}
+
+async fn select_std_candidates(
+    config: &TdxStdConfig,
+    deadline: Instant,
+) -> Result<Vec<String>, TdxStdError> {
+    if config.hosts.is_empty() {
+        return Err(TdxStdError::Connect("未配置通达信标准主站地址。".into()));
+    }
+    if config.hosts.len() == 1 {
+        return Ok(config.hosts.clone());
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(TdxStdError::Timeout);
+    }
+    let probe_budget = config
+        .probe_timeout
+        .min(remaining / 3)
+        .max(Duration::from_millis(1));
+    let probed = probe_reachable_hosts(&config.hosts, probe_budget).await;
+    if probed.is_empty() {
+        Ok(config.hosts.iter().take(3).cloned().collect())
+    } else {
+        Ok(probed.into_iter().take(3).collect())
+    }
+}
+
+async fn run_std_on_candidates<T, F, Fut>(
+    config: &TdxStdConfig,
+    mut op: F,
+) -> Result<(T, String), TdxStdError>
+where
+    F: FnMut(TcpStream, Duration) -> Fut,
+    Fut: Future<Output = Result<T, TdxStdError>>,
+{
+    let deadline = Instant::now() + config.request_timeout;
+    let candidates = select_std_candidates(config, deadline).await?;
+    let total = candidates.len();
+    let mut last_error: Option<TdxStdError> = None;
+
+    for (idx, addr) in candidates.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_error.unwrap_or(TdxStdError::Timeout));
+        }
+        let remaining_hosts = (total - idx) as u32;
+        let host_budget = (remaining / remaining_hosts)
+            .min(config.io_timeout)
+            .max(Duration::from_millis(1));
+
+        let connect_res = timeout(host_budget, TcpStream::connect(addr)).await;
+        let stream = match connect_res {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                stream
+            }
+            Ok(Err(e)) => {
+                last_error = Some(TdxStdError::Connect(format!("{addr}: {e}")));
+                continue;
+            }
+            Err(_) => {
+                last_error = Some(TdxStdError::Timeout);
+                continue;
+            }
+        };
+
+        match timeout(host_budget, op(stream, host_budget)).await {
+            Ok(Ok(value)) => return Ok((value, addr.clone())),
+            Ok(Err(err)) => last_error = Some(err),
+            Err(_) => last_error = Some(TdxStdError::Timeout),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| TdxStdError::Connect("无可用的通达信标准主站。".into())))
+}
+
+pub async fn fetch_minute_time_data(
+    market: Market,
+    symbol: &str,
+    config: &TdxStdConfig,
+) -> Result<(Vec<RawStdMinutePoint>, String), TdxStdError> {
+    let sym = validate_std_symbol(symbol)?.to_string();
+    run_std_on_candidates(config, |mut stream, budget| {
+        let sym = sym.clone();
+        async move {
+            timeout(budget, handshake_hello1(&mut stream))
+                .await
+                .map_err(|_| TdxStdError::Timeout)??;
+            let req = encode_minute_time_request(next_seq_id(), market, &sym)?;
+            let payload = timeout(
+                budget,
+                exchange_frame(&mut stream, &req, KMSG_MINUTETIMEDATA),
+            )
+            .await
+            .map_err(|_| TdxStdError::Timeout)??;
+            let points = parse_minute_time_payload(&payload, &sym)?;
+            if points.is_empty() {
+                return Err(TdxStdError::NoData);
+            }
+            Ok(points)
+        }
+    })
+    .await
+}
+
+pub async fn fetch_history_minute_time_data(
+    market: Market,
+    symbol: &str,
+    date: NaiveDate,
+    config: &TdxStdConfig,
+) -> Result<(Vec<RawStdMinutePoint>, String), TdxStdError> {
+    let sym = validate_std_symbol(symbol)?.to_string();
+    run_std_on_candidates(config, |mut stream, budget| {
+        let sym = sym.clone();
+        async move {
+            timeout(budget, handshake_hello1(&mut stream))
+                .await
+                .map_err(|_| TdxStdError::Timeout)??;
+            let req = encode_history_minute_time_request(next_seq_id(), date, market, &sym)?;
+            let payload = timeout(
+                budget,
+                exchange_frame(&mut stream, &req, KMSG_HISTORYMINUTETIMEDATE),
+            )
+            .await
+            .map_err(|_| TdxStdError::Timeout)??;
+            let points = parse_history_minute_time_payload(&payload, &sym)?;
+            if points.is_empty() {
+                return Err(TdxStdError::NoData);
+            }
+            Ok(points)
+        }
+    })
+    .await
+}
+
+/// Fetches full-day tick-by-tick transactions via `0x0fc5` (600/page), assembling pages in
+/// strictly ascending chronological order (`oldest -> newest`) up to `MAX_FULL_TICKS`.
+pub async fn fetch_full_transactions_from_stream<S>(
+    stream: &mut S,
+    market: Market,
+    symbol: &str,
+    io_timeout: Duration,
+) -> Result<Vec<RawStdTick>, TdxStdError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let sym = validate_std_symbol(symbol)?;
+    timeout(io_timeout, handshake_hello1(stream))
+        .await
+        .map_err(|_| TdxStdError::Timeout)??;
+
+    let mut pages: Vec<Vec<RawStdTick>> = Vec::new();
+    let mut total = 0usize;
+    let mut start: u16 = 0;
+
+    loop {
+        let req =
+            encode_transaction_data_request(next_seq_id(), market, sym, start, STD_TX_PAGE_SIZE)?;
+        let payload = timeout(
+            io_timeout,
+            exchange_frame(stream, &req, KMSG_TRANSACTIONDATA),
+        )
+        .await
+        .map_err(|_| TdxStdError::Timeout)??;
+        let page = parse_transaction_data_payload(&payload, sym)?;
+        let count = page.len();
+        if count == 0 {
+            break;
+        }
+        total += count;
+        pages.push(page);
+        if count < usize::from(STD_TX_PAGE_SIZE) || total >= MAX_FULL_TICKS {
+            break;
+        }
+        let Some(next_start) = start.checked_add(STD_TX_PAGE_SIZE) else {
+            break;
+        };
+        start = next_start;
+    }
+
+    let mut ascending = Vec::with_capacity(total.min(MAX_FULL_TICKS));
+    for page in pages.into_iter().rev() {
+        ascending.extend(page);
+    }
+    if ascending.len() > MAX_FULL_TICKS {
+        let drop_front = ascending.len() - MAX_FULL_TICKS;
+        ascending.drain(0..drop_front);
+    }
+    Ok(ascending)
+}
+
+pub async fn fetch_full_transactions(
+    market: Market,
+    symbol: &str,
+    config: &TdxStdConfig,
+) -> Result<(Vec<RawStdTick>, String), TdxStdError> {
+    let sym = validate_std_symbol(symbol)?.to_string();
+    let mut tx_config = config.clone();
+    tx_config.request_timeout = tx_config.request_timeout.max(Duration::from_secs(18));
+    tx_config.io_timeout = tx_config.io_timeout.max(Duration::from_secs(12));
+    run_std_on_candidates(&tx_config, |mut stream, budget| {
+        let sym = sym.clone();
+        async move { fetch_full_transactions_from_stream(&mut stream, market, &sym, budget).await }
+    })
+    .await
+}
+
+/// Fetches full-day historical tick-by-tick transactions with direction via `0x0fc6` (600/page),
+/// assembling pages in strictly ascending chronological order (`oldest -> newest`).
+pub async fn fetch_history_full_transactions_from_stream<S>(
+    stream: &mut S,
+    market: Market,
+    symbol: &str,
+    date: NaiveDate,
+    io_timeout: Duration,
+) -> Result<StdHistoryTxPage, TdxStdError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let sym = validate_std_symbol(symbol)?;
+    timeout(io_timeout, handshake_hello1(stream))
+        .await
+        .map_err(|_| TdxStdError::Timeout)??;
+
+    let mut pages: Vec<Vec<RawStdTick>> = Vec::new();
+    let mut pre_close: Option<f64> = None;
+    let mut total = 0usize;
+    let mut start: u16 = 0;
+
+    loop {
+        let req = encode_history_transaction_trans_request(
+            next_seq_id(),
+            date,
+            market,
+            sym,
+            start,
+            STD_TX_PAGE_SIZE,
+        )?;
+        let payload = timeout(
+            io_timeout,
+            exchange_frame(stream, &req, KMSG_TRANSACTIONDATA_TRANS),
+        )
+        .await
+        .map_err(|_| TdxStdError::Timeout)??;
+        let page = parse_history_transaction_trans_payload(&payload, sym)?;
+        if pre_close.is_none() {
+            pre_close = page.pre_close;
+        }
+        let count = page.ticks.len();
+        if count == 0 {
+            break;
+        }
+        total += count;
+        pages.push(page.ticks);
+        if count < usize::from(STD_TX_PAGE_SIZE) || total >= MAX_FULL_TICKS {
+            break;
+        }
+        let Some(next_start) = start.checked_add(STD_TX_PAGE_SIZE) else {
+            break;
+        };
+        start = next_start;
+    }
+
+    let mut ascending = Vec::with_capacity(total.min(MAX_FULL_TICKS));
+    for page in pages.into_iter().rev() {
+        ascending.extend(page);
+    }
+    if ascending.len() > MAX_FULL_TICKS {
+        let drop_front = ascending.len() - MAX_FULL_TICKS;
+        ascending.drain(0..drop_front);
+    }
+    Ok(StdHistoryTxPage {
+        pre_close,
+        ticks: ascending,
+    })
+}
+
+pub async fn fetch_history_full_transactions_with_trans(
+    market: Market,
+    symbol: &str,
+    date: NaiveDate,
+    config: &TdxStdConfig,
+) -> Result<(StdHistoryTxPage, String), TdxStdError> {
+    let sym = validate_std_symbol(symbol)?.to_string();
+    let mut tx_config = config.clone();
+    tx_config.request_timeout = tx_config.request_timeout.max(Duration::from_secs(18));
+    tx_config.io_timeout = tx_config.io_timeout.max(Duration::from_secs(12));
+    run_std_on_candidates(&tx_config, |mut stream, budget| {
+        let sym = sym.clone();
+        async move {
+            fetch_history_full_transactions_from_stream(&mut stream, market, &sym, date, budget)
+                .await
+        }
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -1004,6 +1699,157 @@ mod tests {
         assert_eq!(page.bars[1].close, 21.61);
         assert_eq!(page.bars[1].change_value, Some(-0.21));
         assert_eq!(page.bars[1].change_percent, Some(-0.96));
+    }
+
+    #[test]
+    fn replays_captured_minute_history_minute_and_tick_fixtures() {
+        const MINUTE_SZ002241: &[u8] =
+            include_bytes!("../tests/fixtures/std-sz002241-minute.frame.bin");
+        const MINUTE_SH510300: &[u8] =
+            include_bytes!("../tests/fixtures/std-sh510300-minute.frame.bin");
+        const MINUTE_SH000001: &[u8] =
+            include_bytes!("../tests/fixtures/std-sh000001-minute.frame.bin");
+        const HIST_MINUTE_SZ002241: &[u8] =
+            include_bytes!("../tests/fixtures/std-sz002241-hist-minute.frame.bin");
+        const TX_START0: &[u8] =
+            include_bytes!("../tests/fixtures/std-sz002241-tx-start0.frame.bin");
+        const TX_START600: &[u8] =
+            include_bytes!("../tests/fixtures/std-sz002241-tx-start600.frame.bin");
+        const HIST_TX_START0: &[u8] =
+            include_bytes!("../tests/fixtures/std-sz002241-hist-tx-trans-start0.frame.bin");
+        const HIST_TX_START600: &[u8] =
+            include_bytes!("../tests/fixtures/std-sz002241-hist-tx-trans-start600.frame.bin");
+
+        let slots = build_a_share_minute_time_slots();
+        assert_eq!(slots.len(), 240);
+        assert_eq!(slots[0], "09:30");
+        assert_eq!(slots[119], "11:29");
+        assert_eq!(slots[120], "13:00");
+        assert_eq!(slots[239], "14:59");
+
+        // Verify request frame encodings
+        let req_min = encode_minute_time_request(1, Market::Sz, "002241").unwrap();
+        assert_eq!(u16::from_le_bytes([req_min[10], req_min[11]]), 0x0537);
+        assert_eq!(u16::from_le_bytes([req_min[22], req_min[23]]), 0xba00);
+
+        let d = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let req_hmin = encode_history_minute_time_request(2, d, Market::Sz, "002241").unwrap();
+        assert_eq!(u16::from_le_bytes([req_hmin[10], req_hmin[11]]), 0x0feb);
+        assert_eq!(
+            i32::from_le_bytes([req_hmin[12], req_hmin[13], req_hmin[14], req_hmin[15]]),
+            -20_261_126
+        );
+        assert_eq!(req_hmin[16], 0);
+
+        let req_htx =
+            encode_history_transaction_trans_request(3, d, Market::Sz, "002241", 0, 600).unwrap();
+        assert_eq!(u16::from_le_bytes([req_htx[10], req_htx[11]]), 0x0fc6);
+        assert_eq!(
+            u32::from_le_bytes([req_htx[12], req_htx[13], req_htx[14], req_htx[15]]),
+            20_261_126
+        );
+
+        // Stock 2-decimal timeshare
+        let sz_min = decode_raw_minute_time_frame(MINUTE_SZ002241, "002241").unwrap();
+        assert_eq!(sz_min.len(), 240);
+        assert_eq!(sz_min[0].time, "09:30");
+        assert!((sz_min[0].price - 21.48).abs() < 1e-4);
+        assert!((sz_min[0].avg - 21.647).abs() < 1e-3);
+        assert_eq!(sz_min[0].volume, 13020);
+        assert!((sz_min[239].price - 23.18).abs() < 1e-4);
+
+        // On-exchange ETF 3-decimal timeshare (base_unit = 1000.0)
+        let etf_min = decode_raw_minute_time_frame(MINUTE_SH510300, "510300").unwrap();
+        assert_eq!(etf_min.len(), 240);
+        assert!((etf_min[0].price - 3.969).abs() < 1e-4);
+        assert!((etf_min[239].price - 4.162).abs() < 1e-4);
+
+        // Index timeshare
+        let idx_min = decode_raw_minute_time_frame(MINUTE_SH000001, "000001").unwrap();
+        assert_eq!(idx_min.len(), 240);
+        assert!((idx_min[0].price - 3474.22).abs() < 1e-2);
+        assert!((idx_min[239].price - 3606.48).abs() < 1e-2);
+
+        // Historical minute timeshare
+        let hist_min =
+            decode_raw_history_minute_time_frame(HIST_MINUTE_SZ002241, "002241").unwrap();
+        assert_eq!(hist_min.len(), 240);
+        assert!((hist_min[0].price - 22.01).abs() < 1e-4);
+        assert!((hist_min[239].price - 21.61).abs() < 1e-4);
+
+        // Today ticks page 0 (newest) & page 1 (older) -> ascending within each page
+        let tx0 = decode_raw_transaction_data_frame(TX_START0, "002241").unwrap();
+        let tx600 = decode_raw_transaction_data_frame(TX_START600, "002241").unwrap();
+        assert_eq!(tx0.len(), 600);
+        assert_eq!(tx600.len(), 600);
+        assert_eq!(tx600.first().unwrap().time, "13:59");
+        assert_eq!(tx600.last().unwrap().time, "14:29");
+        assert_eq!(tx0.first().unwrap().time, "14:29");
+        assert_eq!(tx0.last().unwrap().time, "15:30");
+        // Action code 5 (after-hours fixed price) normalizes to Neutral (2)
+        assert_eq!(tx0.last().unwrap().side, 2);
+
+        // Historical ticks with direction & pre_close
+        let htx0 = decode_raw_history_transaction_trans_frame(HIST_TX_START0, "002241").unwrap();
+        let htx600 =
+            decode_raw_history_transaction_trans_frame(HIST_TX_START600, "002241").unwrap();
+        assert!((htx0.pre_close.unwrap() - 21.82).abs() < 1e-3);
+        assert_eq!(htx0.ticks.len(), 600);
+        assert_eq!(htx600.ticks.len(), 600);
+        assert_eq!(htx600.ticks.first().unwrap().time, "13:57");
+        assert_eq!(htx0.ticks.last().unwrap().time, "15:22");
+    }
+
+    #[tokio::test]
+    async fn assembles_multi_page_ticks_in_strict_chronological_ascending_order() {
+        const TX_START0: &[u8] =
+            include_bytes!("../tests/fixtures/std-sz002241-tx-start0.frame.bin");
+        const TX_START600: &[u8] =
+            include_bytes!("../tests/fixtures/std-sz002241-tx-start600.frame.bin");
+
+        let (mut client_stream, mut server) = tokio::io::duplex(65_536);
+        tokio::spawn(async move {
+            let mut hello_req = [0u8; 13];
+            server.read_exact(&mut hello_req).await.unwrap();
+            let hello_payload = vec![0x20u8; 200];
+            server
+                .write_all(&build_frame(KMSG_CMD1, &hello_payload, false))
+                .await
+                .unwrap();
+
+            let mut tx_req = [0u8; 24];
+            while server.read_exact(&mut tx_req).await.is_ok() {
+                let start = u16::from_le_bytes([tx_req[20], tx_req[21]]);
+                let resp = match start {
+                    0 => TX_START0.to_vec(),
+                    600 => TX_START600.to_vec(),
+                    _ => build_frame(KMSG_TRANSACTIONDATA, &0u16.to_le_bytes(), false),
+                };
+                if server.write_all(&resp).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let ticks = fetch_full_transactions_from_stream(
+            &mut client_stream,
+            Market::Sz,
+            "002241",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ticks.len(), 1200);
+        assert_eq!(ticks.first().unwrap().time, "13:59");
+        assert_eq!(ticks.last().unwrap().time, "15:30");
+        for pair in ticks.windows(2) {
+            assert!(
+                pair[0].time <= pair[1].time,
+                "out of order: {} > {}",
+                pair[0].time,
+                pair[1].time
+            );
+        }
     }
 
     #[tokio::test]
