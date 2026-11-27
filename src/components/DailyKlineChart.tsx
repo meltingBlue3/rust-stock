@@ -37,10 +37,14 @@ import {
   type LoadedSeriesMeta,
   type PageFeedback,
 } from "../kline.ts";
+import { instrumentKey } from "../quotes.ts";
 import type { Adjust, AlertEvent, DailyBar, PriceAlert } from "../types.ts";
 
 export type DailyKlineChartProps = {
   code: string;
+  activeKey?: string;
+  priceDecimals?: number;
+  hideAdjust?: boolean;
   bars: DailyBar[];
   loaded: LoadedSeriesMeta | null;
   updateMeta: KlineUpdateMeta;
@@ -82,6 +86,9 @@ function chartTimeToIsoDate(time: Time | undefined): string | null {
 
 export function DailyKlineChart({
   code,
+  activeKey,
+  priceDecimals = 2,
+  hideAdjust = false,
   bars,
   loaded,
   updateMeta,
@@ -449,6 +456,19 @@ export function DailyKlineChart({
     updateMeta.origin,
   ]);
 
+  // Keep candlestick price axis precision aligned with active instrument (e.g. 3 decimals for ETFs).
+  useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    if (!candleSeries) return;
+    candleSeries.applyOptions({
+      priceFormat: {
+        type: "price",
+        precision: priceDecimals,
+        minMove: priceDecimals === 3 ? 0.001 : 0.01,
+      },
+    });
+  }, [priceDecimals]);
+
   // Render active price-alert horizontal dashed lines on the candlestick pane.
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
@@ -465,16 +485,23 @@ export function DailyKlineChart({
 
     if (bars.length === 0) return;
 
+    const matchesCurrent = (item: {
+      market: string;
+      kind: string;
+      symbol: string;
+      tsCode: string;
+    }) => (activeKey ? instrumentKey(item) === activeKey : item.tsCode === code);
+
     const triggeredAlertIds = new Set(
       recentEvents
-        .filter((ev) => ev.acknowledgedAt === null && ev.tsCode === code)
+        .filter((ev) => ev.acknowledgedAt === null && matchesCurrent(ev))
         .map((ev) => ev.alertId),
     );
 
     for (const alert of alerts) {
       if (
         !alert.enabled ||
-        alert.tsCode !== code ||
+        !matchesCurrent(alert) ||
         (alert.ruleType !== "price_above" && alert.ruleType !== "price_below")
       ) {
         continue;
@@ -487,11 +514,11 @@ export function DailyKlineChart({
         lineWidth: 2,
         lineStyle: LineStyle.Dashed,
         axisLabelVisible: true,
-        title: `${triggered ? "⚡ 已触发" : "🔔 预警"} ${op} ${alert.threshold.toFixed(2)}`,
+        title: `${triggered ? "⚡ 已触发" : "🔔 预警"} ${op} ${alert.threshold.toFixed(priceDecimals)}`,
       });
       priceLinesRef.current.push(line);
     }
-  }, [alerts, recentEvents, bars.length, code]);
+  }, [alerts, recentEvents, bars.length, code, activeKey, priceDecimals]);
 
   // Mirror pagination status into the floating left-edge ribbon for clear visual feedback.
   useEffect(() => {
@@ -553,12 +580,15 @@ export function DailyKlineChart({
   const hasBars = bars.length > 0;
   const periodLabel = formatPeriodLabel(loaded?.period ?? "101");
 
-  const activeAlertCount = alerts.filter(
-    (a) => a.enabled && a.tsCode === code,
+  const activeAlertCount = alerts.filter((a) =>
+    a.enabled && (activeKey ? instrumentKey(a) === activeKey : a.tsCode === code),
   ).length;
   const hasTriggeredAlert = recentEvents.some(
-    (ev) => ev.tsCode === code && ev.acknowledgedAt === null,
+    (ev) =>
+      ev.acknowledgedAt === null &&
+      (activeKey ? instrumentKey(ev) === activeKey : ev.tsCode === code),
   );
+  const isPhase3bPlaceholder = initialError.includes("Phase 3B");
 
   return (
     <div className="chart-panel" aria-label="日 K 线与成交量">
@@ -586,20 +616,22 @@ export function DailyKlineChart({
             </span>
           )}
 
-          <div className="adjust-seg" role="group" aria-label="复权方式">
-            {ADJUST_OPTIONS.map((option) => (
-              <button
-                key={option.value}
-                type="button"
-                className={requestedAdjust === option.value ? "active" : ""}
-                disabled={loadingInitial || loadingMore}
-                aria-pressed={requestedAdjust === option.value}
-                onClick={() => onAdjustChange(option.value)}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
+          {!hideAdjust ? (
+            <div className="adjust-seg" role="group" aria-label="复权方式">
+              {ADJUST_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  className={requestedAdjust === option.value ? "active" : ""}
+                  disabled={loadingInitial || loadingMore}
+                  aria-pressed={requestedAdjust === option.value}
+                  onClick={() => onAdjustChange(option.value)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
 
           {loaded ? (
             <span
@@ -799,7 +831,7 @@ export function DailyKlineChart({
                     : null,
                 )}`}
               >
-                {formatPrice(activeBar.open)}
+                {formatPrice(activeBar.open, priceDecimals)}
               </span>
             </span>
             <span className="ohlcv-field">
@@ -811,7 +843,7 @@ export function DailyKlineChart({
                     : null,
                 )}`}
               >
-                {formatPrice(activeBar.high)}
+                {formatPrice(activeBar.high, priceDecimals)}
               </span>
             </span>
             <span className="ohlcv-field">
@@ -823,7 +855,7 @@ export function DailyKlineChart({
                     : null,
                 )}`}
               >
-                {formatPrice(activeBar.low)}
+                {formatPrice(activeBar.low, priceDecimals)}
               </span>
             </span>
             <span className="ohlcv-field">
@@ -833,7 +865,7 @@ export function DailyKlineChart({
                   activeBar.changeValue ?? activeBar.close - activeBar.open,
                 )}`}
               >
-                {formatPrice(activeBar.close)}
+                {formatPrice(activeBar.close, priceDecimals)}
               </span>
             </span>
             <span className="ohlcv-field">
@@ -841,7 +873,7 @@ export function DailyKlineChart({
               <span
                 className={`v num ${directionClass(activeBar.changePercent)}`}
               >
-                {formatSignedPrice(activeBar.changeValue)}{" "}
+                {formatSignedPrice(activeBar.changeValue, priceDecimals)}{" "}
                 {formatSignedPercent(activeBar.changePercent, 2)}
               </span>
             </span>
@@ -904,14 +936,21 @@ export function DailyKlineChart({
         ) : null}
 
         {!loadingInitial && initialError && !hasBars ? (
-          <div className="chart-overlay error" role="alert">
+          <div
+            className={`chart-overlay ${isPhase3bPlaceholder ? "info" : "error"}`}
+            role={isPhase3bPlaceholder ? "status" : "alert"}
+          >
             <p className="chart-overlay-title">
-              {formatAdjustLabel(requestedAdjust)}日 K 加载失败
+              {isPhase3bPlaceholder
+                ? "跨市场历史 K 线将于 Phase 3B 接入"
+                : `${formatAdjustLabel(requestedAdjust)}日 K 加载失败`}
             </p>
             <p className="chart-overlay-detail">{initialError}</p>
-            <button type="button" className="btn-primary" onClick={onReload}>
-              重试加载{formatAdjustLabel(requestedAdjust)}日 K
-            </button>
+            {!isPhase3bPlaceholder ? (
+              <button type="button" className="btn-primary" onClick={onReload}>
+                重试加载{formatAdjustLabel(requestedAdjust)}日 K
+              </button>
+            ) : null}
           </div>
         ) : null}
 

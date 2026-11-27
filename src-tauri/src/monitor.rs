@@ -5,12 +5,13 @@ use std::{
     time::Duration,
 };
 
+use chrono::Utc;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{Notify, watch};
 
 use crate::{
-    alerts::{self, AlertEvent, HolidayCache},
+    alerts::{self, AlertEvent, AllMarketSessions, HolidayCache, MarketSessionKind},
     instrument::Instrument,
     tencent::{self, Quote},
     tray, watchlist,
@@ -28,6 +29,7 @@ pub struct QuotesUpdatedEvent {
     pub fetched_at: String,
     pub started_at: i64,
     pub trading_session: bool,
+    pub market_sessions: AllMarketSessions,
 }
 
 #[derive(Clone, Serialize)]
@@ -55,14 +57,14 @@ async fn load_monitor_snapshot(database_path: PathBuf) -> Result<MonitorSnapshot
         let mut seen = HashSet::new();
         for item in &watch_items {
             if let Some(inst) = item.instrument()
-                && seen.insert((inst.market, inst.kind, inst.symbol))
+                && seen.insert(inst.storage_key())
             {
                 instruments.push(inst);
             }
         }
         for alert in &enabled_alerts {
             if let Some(inst) = alert.instrument()
-                && seen.insert((inst.market, inst.kind, inst.symbol))
+                && seen.insert(inst.storage_key())
             {
                 instruments.push(inst);
             }
@@ -77,6 +79,16 @@ async fn load_monitor_snapshot(database_path: PathBuf) -> Result<MonitorSnapshot
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())
+}
+
+fn any_watched_market_open(instruments: &[Instrument], sessions: &AllMarketSessions) -> bool {
+    instruments.iter().any(|inst| {
+        match MarketSessionKind::from_instrument_parts(inst.market.as_ref(), inst.symbol.as_ref()) {
+            MarketSessionKind::Cn => sessions.cn.is_trading,
+            MarketSessionKind::Hk => sessions.hk.is_trading,
+            MarketSessionKind::Us => sessions.us.is_trading,
+        }
+    })
 }
 
 pub fn spawn_monitor(
@@ -111,9 +123,12 @@ pub fn spawn_monitor(
                 continue;
             };
 
-            let now_bj = alerts::beijing_now();
-            let is_holiday = holiday_cache.is_holiday(&quote_client, now_bj).await;
-            let is_trading = alerts::is_a_share_trading_time(now_bj, is_holiday);
+            let now_utc = Utc::now();
+            let holidays = holiday_cache
+                .resolve_all_holidays(&quote_client, Some(&database_path), now_utc)
+                .await;
+            let sessions = alerts::build_all_market_sessions(now_utc, holidays);
+            let watched_open = any_watched_market_open(&snapshot.instruments, &sessions);
 
             let main_visible = app
                 .get_webview_window("main")
@@ -121,14 +136,14 @@ pub fn spawn_monitor(
                 .unwrap_or(false);
 
             let should_poll_quotes = !snapshot.instruments.is_empty()
-                && (is_trading || snapshot.allow_after_hours || main_visible);
+                && (watched_open || snapshot.allow_after_hours || main_visible);
 
             if !should_poll_quotes {
                 continue;
             }
 
             let started_at = alerts::beijing_now();
-            match tencent::fetch_batch_detailed(&quote_client, &snapshot.instruments).await {
+            match tencent::fetch_any_batch_detailed(&quote_client, &snapshot.instruments).await {
                 Ok(batch) => {
                     let _ = app.emit(
                         "quotes-updated",
@@ -139,23 +154,24 @@ pub fn spawn_monitor(
                             partial_error: batch.partial_error,
                             fetched_at: started_at.format("%H:%M:%S").to_string(),
                             started_at: started_at.timestamp_millis(),
-                            trading_session: is_trading,
+                            trading_session: sessions.any_trading(),
+                            market_sessions: sessions.clone(),
                         },
                     );
 
                     if !snapshot.enabled_alerts.is_empty()
-                        && (is_trading || snapshot.allow_after_hours)
+                        && (sessions.any_trading() || snapshot.allow_after_hours)
                     {
                         let quotes_by_key: HashMap<String, Quote> = batch
                             .quotes
                             .into_iter()
                             .map(|quote| (quote.storage_key(), quote))
                             .collect();
-                        let hits = alerts::evaluate_alerts(
+                        let hits = alerts::evaluate_alerts_multi_market(
                             &snapshot.enabled_alerts,
                             &quotes_by_key,
-                            now_bj,
-                            is_trading,
+                            now_utc,
+                            holidays,
                             snapshot.allow_after_hours,
                         );
 
@@ -190,7 +206,7 @@ pub fn spawn_monitor(
                             requested_keys: snapshot
                                 .instruments
                                 .iter()
-                                .map(|instrument| instrument.storage_key())
+                                .map(Instrument::storage_key)
                                 .collect(),
                             started_at: started_at.timestamp_millis(),
                         },

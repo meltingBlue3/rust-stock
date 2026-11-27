@@ -3,16 +3,22 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, TimeZone, Utc};
+use chrono_tz::Tz;
 use encoding_rs::GB18030;
 use reqwest::{Client, Request, header};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 
-use crate::instrument::Instrument;
+use crate::{instrument::Instrument, sina_quote};
 
 const ENDPOINT: &str = "http://qt.gtimg.cn/";
 const REFERER: &str = "https://gu.qq.com/";
+const GLOBAL_INDEX_RANK_URL: &str =
+    "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/rank/indexRankDetail2";
+const GLOBAL_INDEX_REFERER: &str = "https://stockapp.finance.qq.com/mstats";
+const EASTMONEY_SNAPSHOT_URL: &str = "https://push2.eastmoney.com/api/qt/stock/get";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36 Edg/119.0.0.0";
 const BATCH_CHUNK_SIZE: usize = 100;
 
@@ -20,6 +26,17 @@ const BATCH_CHUNK_SIZE: usize = 100;
 pub struct BookLevel {
     pub price: Option<f64>,
     pub lots: Option<f64>,
+}
+
+#[derive(Clone, Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtendedQuote {
+    pub session: &'static str,
+    pub label: &'static str,
+    pub price: f64,
+    pub change: Option<f64>,
+    pub change_percent: Option<f64>,
+    pub time: String,
 }
 
 #[derive(Clone, Serialize, Debug, PartialEq)]
@@ -44,6 +61,12 @@ pub struct Quote {
     pub volume_ratio: Option<f64>,
     pub bids: Vec<BookLevel>,
     pub asks: Vec<BookLevel>,
+    pub currency: String,
+    pub price_decimals: u8,
+    pub volume_unit: String,
+    pub timezone: String,
+    pub has_orderbook: bool,
+    pub extended_quote: Option<ExtendedQuote>,
 }
 
 impl Quote {
@@ -73,6 +96,8 @@ pub enum ParseError {
     WrongCode,
     #[error("腾讯行情的报价字段格式异常。")]
     Fields,
+    #[error("该标的不支持腾讯实时行情接口。")]
+    UnsupportedMarket,
 }
 
 pub fn client() -> reqwest::Result<Client> {
@@ -95,8 +120,10 @@ fn request(client: &Client, codes_csv: &str, timestamp: u64) -> reqwest::Result<
         .build()
 }
 
-pub async fn fetch(client: &Client, instrument: Instrument) -> Result<Quote, String> {
-    let code = instrument.tencent_code();
+pub async fn fetch(client: &Client, instrument: &Instrument) -> Result<Quote, String> {
+    let code = instrument
+        .tencent_code()
+        .ok_or_else(|| ParseError::UnsupportedMarket.to_string())?;
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| format!("读取系统时间失败（{error}）。"))?
@@ -146,9 +173,12 @@ pub async fn fetch_batch_detailed(
 ) -> Result<BatchQuoteResult, String> {
     let mut unique = Vec::with_capacity(instruments.len());
     let mut seen = HashSet::with_capacity(instruments.len());
-    for &instrument in instruments {
-        if seen.insert((instrument.market, instrument.kind, instrument.symbol)) {
-            unique.push(instrument);
+    for instrument in instruments {
+        if instrument.tencent_code().is_none() {
+            continue;
+        }
+        if seen.insert(instrument.storage_key()) {
+            unique.push(instrument.clone());
         }
     }
     if unique.is_empty() {
@@ -160,14 +190,14 @@ pub async fn fetch_batch_detailed(
         });
     }
 
-    let requested_keys: Vec<String> = unique.iter().map(|i| i.storage_key()).collect();
+    let requested_keys: Vec<String> = unique.iter().map(Instrument::storage_key).collect();
     let mut all_quotes = Vec::with_capacity(unique.len());
     let mut last_error: Option<String> = None;
 
     for chunk in unique.chunks(BATCH_CHUNK_SIZE) {
         let codes_csv = chunk
             .iter()
-            .map(|inst| inst.tencent_code())
+            .filter_map(Instrument::tencent_code)
             .collect::<Vec<_>>()
             .join(",");
         let timestamp = SystemTime::now()
@@ -238,7 +268,532 @@ pub async fn fetch_batch_detailed(
     })
 }
 
-fn parse_single(bytes: &[u8], instrument: Instrument) -> Result<Quote, ParseError> {
+/// Fetches global index quotes from Tencent `indexRankDetail2` and supplements indices
+/// that also have direct `qt.gtimg.cn` codes (`100.NDX`, `100.HSTECH`, `100.HSCEI`, etc.)
+/// so full OHLC and timestamps are returned where available.
+pub async fn fetch_global_indices_detailed(
+    client: &Client,
+    instruments: &[Instrument],
+) -> Result<BatchQuoteResult, String> {
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    for inst in instruments {
+        if inst.market == "GLOBAL" && seen.insert(inst.storage_key()) {
+            unique.push(inst.clone());
+        }
+    }
+    if unique.is_empty() {
+        return Ok(BatchQuoteResult {
+            quotes: Vec::new(),
+            requested_keys: Vec::new(),
+            missing_keys: Vec::new(),
+            partial_error: None,
+        });
+    }
+
+    let requested_keys: Vec<String> = unique.iter().map(Instrument::storage_key).collect();
+    let mut by_key: HashMap<String, Quote> = HashMap::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    // 1. Direct Tencent qt.gtimg.cn for global indices with full OHLC + timestamps (HSI/HSTECH/HSCEI/NDX/DJI/IXIC/INX)
+    let tx_supported: Vec<Instrument> = unique
+        .iter()
+        .filter(|i| i.tencent_code().is_some())
+        .cloned()
+        .collect();
+    if !tx_supported.is_empty() {
+        match fetch_batch_detailed(client, &tx_supported).await {
+            Ok(batch) => {
+                for q in batch.quotes {
+                    by_key.insert(q.storage_key(), q);
+                }
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+
+    // 2. Tencent `indexRankDetail2` covers European/Asian global indices (N225/KS11/FTSE/GDAXI/FCHI)
+    //    and acts as fallback for DJI/IXIC/SPX/HSI.
+    let need_rank: Vec<Instrument> = unique
+        .iter()
+        .filter(|i| !by_key.contains_key(&i.storage_key()) && i.global_rank_code().is_some())
+        .cloned()
+        .collect();
+    if !need_rank.is_empty() {
+        match fetch_global_rank_json(client, &need_rank).await {
+            Ok(quotes) => {
+                for q in quotes {
+                    by_key.entry(q.storage_key()).or_insert(q);
+                }
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(by_key.len());
+    for inst in &unique {
+        if let Some(q) = by_key.remove(&inst.storage_key()) {
+            ordered.push(q);
+        }
+    }
+
+    if ordered.is_empty() && !errors.is_empty() {
+        return Err(errors.join("；"));
+    }
+
+    let returned_keys: HashSet<String> = ordered.iter().map(Quote::storage_key).collect();
+    let missing_keys: Vec<String> = requested_keys
+        .iter()
+        .filter(|k| !returned_keys.contains(*k))
+        .cloned()
+        .collect();
+    let partial_error = if !missing_keys.is_empty() {
+        Some(if errors.is_empty() {
+            format!("{} 只海外指数暂未返回报价。", missing_keys.len())
+        } else {
+            errors.join("；")
+        })
+    } else {
+        None
+    };
+
+    Ok(BatchQuoteResult {
+        quotes: ordered,
+        requested_keys,
+        missing_keys,
+        partial_error,
+    })
+}
+
+async fn fetch_global_rank_json(
+    client: &Client,
+    instruments: &[Instrument],
+) -> Result<Vec<Quote>, String> {
+    let resp = client
+        .get(GLOBAL_INDEX_RANK_URL)
+        .header(header::REFERER, GLOBAL_INDEX_REFERER)
+        .header(header::USER_AGENT, USER_AGENT)
+        .send()
+        .await
+        .map_err(|e| format!("连接腾讯全球指数接口失败（{e}）。"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "腾讯全球指数接口返回 HTTP {}。",
+            resp.status().as_u16()
+        ));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取腾讯全球指数响应失败（{e}）。"))?;
+    parse_global_indices_rank(&bytes, instruments, Utc::now()).map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+struct GlobalRankResponse {
+    data: Option<HashMap<String, Value>>,
+}
+
+#[derive(Deserialize)]
+struct GlobalRankRow {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    zxj: String,
+    #[serde(default)]
+    zdf: String,
+}
+
+pub fn parse_global_indices_rank(
+    bytes: &[u8],
+    expected: &[Instrument],
+    now_utc: chrono::DateTime<Utc>,
+) -> Result<Vec<Quote>, ParseError> {
+    let parsed: GlobalRankResponse =
+        serde_json::from_slice(bytes).map_err(|_| ParseError::Fields)?;
+    let Some(regions) = parsed.data else {
+        return Err(ParseError::NoQuote);
+    };
+
+    let mut rows_by_code: HashMap<String, GlobalRankRow> = HashMap::new();
+    for val in regions.values() {
+        let Some(arr) = val.as_array() else {
+            continue;
+        };
+        for item in arr {
+            if let Ok(row) = serde_json::from_value::<GlobalRankRow>(item.clone()) {
+                let code_key = row.code.trim().to_ascii_uppercase();
+                if !code_key.is_empty() {
+                    rows_by_code.entry(code_key).or_insert(row);
+                }
+            }
+        }
+    }
+
+    let mut quotes = Vec::new();
+    for inst in expected {
+        let Some(rank_code) = inst.global_rank_code() else {
+            continue;
+        };
+        let Some(row) = rows_by_code.get(rank_code) else {
+            continue;
+        };
+        let Ok(price) = row.zxj.trim().parse::<f64>() else {
+            continue;
+        };
+        if !price.is_finite() || price <= 0.0 {
+            continue;
+        }
+        let change_percent = row.zdf.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+        let previous_close = change_percent.and_then(|pct| {
+            let denom = 1.0 + pct / 100.0;
+            (denom > 0.0).then(|| ((price / denom) * 100.0).round() / 100.0)
+        });
+        let change = previous_close.map(|prev| ((price - prev) * 100.0).round() / 100.0);
+
+        let tz: Tz = inst.timezone.parse().unwrap_or(Tz::UTC);
+        let local_dt = now_utc.with_timezone(&tz);
+
+        quotes.push(Quote {
+            code: inst.symbol.to_string(),
+            ts_code: inst.ts_code(),
+            market: inst.market.to_string(),
+            kind: inst.kind.to_string(),
+            symbol: inst.symbol.to_string(),
+            name: if row.name.trim().is_empty() {
+                inst.name.to_string()
+            } else {
+                row.name.trim().to_string()
+            },
+            source: "腾讯全球指数",
+            trading_date: local_dt.format("%Y-%m-%d").to_string(),
+            time: local_dt.format("%H:%M:%S").to_string(),
+            price: (price * 100.0).round() / 100.0,
+            previous_close,
+            open: None,
+            high: None,
+            low: None,
+            change,
+            change_percent,
+            volume_ratio: None,
+            bids: Vec::new(),
+            asks: Vec::new(),
+            currency: String::new(),
+            price_decimals: 2,
+            volume_unit: String::new(),
+            timezone: inst.timezone.to_string(),
+            has_orderbook: false,
+            extended_quote: None,
+        });
+    }
+
+    if quotes.is_empty() {
+        return Err(ParseError::NoQuote);
+    }
+    Ok(quotes)
+}
+
+#[derive(Deserialize)]
+struct EastMoneySnapshotResp {
+    #[serde(default)]
+    rc: i64,
+    data: Option<EastMoneySnapshotData>,
+}
+
+#[derive(Deserialize)]
+struct EastMoneySnapshotData {
+    #[serde(default)]
+    f43: Option<f64>,
+    #[serde(default)]
+    f44: Option<f64>,
+    #[serde(default)]
+    f45: Option<f64>,
+    #[serde(default)]
+    f46: Option<f64>,
+    #[serde(default)]
+    f57: String,
+    #[serde(default)]
+    f58: String,
+    #[serde(default)]
+    f60: Option<f64>,
+    #[serde(default)]
+    f86: Option<i64>,
+    #[serde(default)]
+    f169: Option<f64>,
+    #[serde(default)]
+    f170: Option<f64>,
+}
+
+pub fn parse_eastmoney_csi_snapshot(
+    bytes: &[u8],
+    instrument: &Instrument,
+) -> Result<Quote, ParseError> {
+    let parsed: EastMoneySnapshotResp =
+        serde_json::from_slice(bytes).map_err(|_| ParseError::Fields)?;
+    if parsed.rc != 0 {
+        return Err(ParseError::NoQuote);
+    }
+    let Some(data) = parsed.data else {
+        return Err(ParseError::NoQuote);
+    };
+    if !data.f57.is_empty() && data.f57.trim() != instrument.symbol.as_ref() {
+        return Err(ParseError::WrongCode);
+    }
+    let scale = |v: Option<f64>| {
+        v.filter(|x| x.is_finite())
+            .map(|x| ((x / 100.0) * 100.0).round() / 100.0)
+    };
+    let price = scale(data.f43).ok_or(ParseError::Fields)?;
+    let previous_close = scale(data.f60);
+    let open = scale(data.f46);
+    let high = scale(data.f44);
+    let low = scale(data.f45);
+    let change = scale(data.f169);
+    let change_percent = data
+        .f170
+        .filter(|x| x.is_finite())
+        .map(|x| (x * 10.0).round() / 1_000.0);
+    let dt_bj = data
+        .f86
+        .and_then(|ts| Utc.timestamp_opt(ts, 0).single())
+        .unwrap_or_else(Utc::now)
+        .with_timezone(&chrono_tz::Asia::Shanghai);
+
+    Ok(Quote {
+        code: instrument.eastmoney_secid(),
+        ts_code: instrument.ts_code(),
+        market: instrument.market.to_string(),
+        kind: instrument.kind.to_string(),
+        symbol: instrument.symbol.to_string(),
+        name: if data.f58.trim().is_empty() {
+            instrument.name.to_string()
+        } else {
+            data.f58.trim().to_string()
+        },
+        source: "东财快照",
+        trading_date: dt_bj.format("%Y-%m-%d").to_string(),
+        time: dt_bj.format("%H:%M:%S").to_string(),
+        price,
+        previous_close,
+        open,
+        high,
+        low,
+        change,
+        change_percent,
+        volume_ratio: None,
+        bids: Vec::new(),
+        asks: Vec::new(),
+        currency: String::new(),
+        price_decimals: 2,
+        volume_unit: "手".to_string(),
+        timezone: "Asia/Shanghai".to_string(),
+        has_orderbook: false,
+        extended_quote: None,
+    })
+}
+
+async fn fetch_csi_snapshot(client: &Client, instrument: &Instrument) -> Result<Quote, String> {
+    let secid = instrument.eastmoney_secid();
+    let resp = client
+        .get(EASTMONEY_SNAPSHOT_URL)
+        .timeout(Duration::from_secs(5))
+        .query(&[
+            ("secid", secid.as_str()),
+            ("fields", "f43,f44,f45,f46,f57,f58,f60,f86,f169,f170"),
+        ])
+        .header(header::REFERER, "https://quote.eastmoney.com")
+        .header(header::USER_AGENT, USER_AGENT)
+        .send()
+        .await
+        .map_err(|e| format!("连接东财中证指数快照失败（{e}）。"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "东财中证指数快照返回 HTTP {}。",
+            resp.status().as_u16()
+        ));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取东财中证指数快照失败（{e}）。"))?;
+    parse_eastmoney_csi_snapshot(&bytes, instrument).map_err(|e| e.to_string())
+}
+
+/// Unified multi-market single-instrument real-time quote router:
+/// - `SH / SZ / BJ / HK` -> Tencent `qt.gtimg.cn` (`sh/sz/bj/r_hk`)
+/// - `US` -> Sina `hq.sinajs.cn` (`gb_*`, with pre/post-market fields)
+/// - `GLOBAL` (`100.*`) -> Tencent `qt.gtimg.cn` + `indexRankDetail2`
+/// - `CSI` (`.CSI`) -> EastMoney snapshot (`90.*`)
+pub async fn fetch_any(client: &Client, instrument: &Instrument) -> Result<Quote, String> {
+    match instrument.market.as_ref() {
+        "SH" | "SZ" | "BJ" | "HK" => fetch(client, instrument).await,
+        "US" => sina_quote::fetch(client, instrument).await,
+        "GLOBAL" => {
+            let batch =
+                fetch_global_indices_detailed(client, std::slice::from_ref(instrument)).await?;
+            batch
+                .quotes
+                .into_iter()
+                .next()
+                .ok_or_else(|| "海外指数暂未返回报价。".to_string())
+        }
+        "CSI" => fetch_csi_snapshot(client, instrument).await,
+        other => Err(format!("暂不支持市场「{other}」的实时报价。")),
+    }
+}
+
+/// Unified multi-market concurrent batch quote router (`monitor.rs` & `quote_batch`):
+/// Splits instruments into Tencent (`SH/SZ/BJ/HK`), Sina (`US`), Global (`100.*`), and CSI (`.CSI`),
+/// executes active groups concurrently via `tokio::join!`, isolates single-group failures into
+/// `partial_error`, and returns quotes strictly in requested order.
+pub async fn fetch_any_batch_detailed(
+    client: &Client,
+    instruments: &[Instrument],
+) -> Result<BatchQuoteResult, String> {
+    let mut unique = Vec::with_capacity(instruments.len());
+    let mut seen = HashSet::with_capacity(instruments.len());
+    for inst in instruments {
+        if seen.insert(inst.storage_key()) {
+            unique.push(inst.clone());
+        }
+    }
+    if unique.is_empty() {
+        return Ok(BatchQuoteResult {
+            quotes: Vec::new(),
+            requested_keys: Vec::new(),
+            missing_keys: Vec::new(),
+            partial_error: None,
+        });
+    }
+
+    let requested_keys: Vec<String> = unique.iter().map(Instrument::storage_key).collect();
+
+    let mut tx_group = Vec::new();
+    let mut us_group = Vec::new();
+    let mut global_group = Vec::new();
+    let mut csi_group = Vec::new();
+
+    for inst in &unique {
+        match inst.market.as_ref() {
+            "SH" | "SZ" | "BJ" | "HK" => tx_group.push(inst.clone()),
+            "US" => us_group.push(inst.clone()),
+            "GLOBAL" => global_group.push(inst.clone()),
+            "CSI" => csi_group.push(inst.clone()),
+            _ => {}
+        }
+    }
+
+    let tx_fut = async {
+        if tx_group.is_empty() {
+            Ok(BatchQuoteResult {
+                quotes: Vec::new(),
+                requested_keys: Vec::new(),
+                missing_keys: Vec::new(),
+                partial_error: None,
+            })
+        } else {
+            fetch_batch_detailed(client, &tx_group).await
+        }
+    };
+    let us_fut = async {
+        if us_group.is_empty() {
+            Ok(BatchQuoteResult {
+                quotes: Vec::new(),
+                requested_keys: Vec::new(),
+                missing_keys: Vec::new(),
+                partial_error: None,
+            })
+        } else {
+            sina_quote::fetch_batch_detailed(client, &us_group).await
+        }
+    };
+    let global_fut = async {
+        if global_group.is_empty() {
+            Ok(BatchQuoteResult {
+                quotes: Vec::new(),
+                requested_keys: Vec::new(),
+                missing_keys: Vec::new(),
+                partial_error: None,
+            })
+        } else {
+            fetch_global_indices_detailed(client, &global_group).await
+        }
+    };
+    let csi_fut = async {
+        let mut quotes = Vec::new();
+        let mut errs = Vec::new();
+        for inst in &csi_group {
+            match fetch_csi_snapshot(client, inst).await {
+                Ok(q) => quotes.push(q),
+                Err(e) => errs.push(e),
+            }
+        }
+        (quotes, errs)
+    };
+
+    let (tx_res, us_res, global_res, (csi_quotes, csi_errs)) =
+        tokio::join!(tx_fut, us_fut, global_fut, csi_fut);
+
+    let mut by_key: HashMap<String, Quote> = HashMap::with_capacity(unique.len());
+    let mut group_errors: Vec<String> = Vec::new();
+
+    for res in [tx_res, us_res, global_res] {
+        match res {
+            Ok(batch) => {
+                if let Some(err) = batch.partial_error {
+                    group_errors.push(err);
+                }
+                for q in batch.quotes {
+                    by_key.insert(q.storage_key(), q);
+                }
+            }
+            Err(err) => group_errors.push(err),
+        }
+    }
+    for q in csi_quotes {
+        by_key.insert(q.storage_key(), q);
+    }
+    group_errors.extend(csi_errs);
+
+    let mut ordered = Vec::with_capacity(by_key.len());
+    for inst in &unique {
+        if let Some(q) = by_key.remove(&inst.storage_key()) {
+            ordered.push(q);
+        }
+    }
+
+    if ordered.is_empty() && !group_errors.is_empty() {
+        return Err(group_errors.join("；"));
+    }
+
+    let returned_keys: HashSet<String> = ordered.iter().map(Quote::storage_key).collect();
+    let missing_keys: Vec<String> = requested_keys
+        .iter()
+        .filter(|key| !returned_keys.contains(*key))
+        .cloned()
+        .collect();
+    let partial_error = if !group_errors.is_empty() {
+        Some(group_errors.join("；"))
+    } else if !missing_keys.is_empty() {
+        Some(format!(
+            "本轮批量刷新有 {} 只标的未返回报价。",
+            missing_keys.len()
+        ))
+    } else {
+        None
+    };
+
+    Ok(BatchQuoteResult {
+        quotes: ordered,
+        requested_keys,
+        missing_keys,
+        partial_error,
+    })
+}
+
+fn parse_single(bytes: &[u8], instrument: &Instrument) -> Result<Quote, ParseError> {
     let text = GB18030
         .decode_without_bom_handling_and_without_replacement(bytes)
         .ok_or(ParseError::Encoding)?;
@@ -255,9 +810,9 @@ pub fn parse_batch(bytes: &[u8], expected: &[Instrument]) -> Result<Vec<Quote>, 
         .decode_without_bom_handling_and_without_replacement(bytes)
         .ok_or(ParseError::Encoding)?;
 
-    let by_key: HashMap<String, Instrument> = expected
+    let by_key: HashMap<String, &Instrument> = expected
         .iter()
-        .map(|&inst| (format!("v_{}", inst.tencent_code()), inst))
+        .filter_map(|inst| Some((format!("v_{}", inst.tencent_code()?), inst)))
         .collect();
 
     let mut parsed_by_key: HashMap<String, Quote> = HashMap::with_capacity(expected.len());
@@ -270,7 +825,7 @@ pub fn parse_batch(bytes: &[u8], expected: &[Instrument]) -> Result<Vec<Quote>, 
             continue;
         };
         if let Ok(quote) = parse_record(record, instrument) {
-            parsed_by_key.insert(instrument.tencent_code(), quote);
+            parsed_by_key.insert(instrument.storage_key(), quote);
         }
     }
 
@@ -281,15 +836,54 @@ pub fn parse_batch(bytes: &[u8], expected: &[Instrument]) -> Result<Vec<Quote>, 
     // Preserve requested order.
     let mut ordered = Vec::with_capacity(parsed_by_key.len());
     for inst in expected {
-        if let Some(quote) = parsed_by_key.remove(&inst.tencent_code()) {
+        if let Some(quote) = parsed_by_key.remove(&inst.storage_key()) {
             ordered.push(quote);
         }
     }
     Ok(ordered)
 }
 
-fn parse_record(record: &str, instrument: Instrument) -> Result<Quote, ParseError> {
-    let code = instrument.tencent_code();
+fn parse_tencent_datetime(raw: &str) -> Result<NaiveDateTime, ParseError> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 14 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return NaiveDateTime::parse_from_str(trimmed, "%Y%m%d%H%M%S")
+            .map_err(|_| ParseError::Fields);
+    }
+    // HK format: `2026/11/27 16:09:04` or legacy `2025/04/29\n14:14:52`;
+    // US index format: `2026-11-25 17:15:59`.
+    let normalized = trimmed
+        .replace('/', "-")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M:%S").map_err(|_| ParseError::Fields)
+}
+
+fn has_third_decimal_digit(value: f64) -> bool {
+    value.is_finite() && ((value * 1000.0).round() as i64).abs() % 10 != 0
+}
+
+fn expected_wire_symbol(instrument: &Instrument) -> String {
+    if instrument.market == "GLOBAL" {
+        match instrument.symbol.to_ascii_uppercase().as_str() {
+            "100.HSI" => "HSI".to_string(),
+            "100.HSTECH" => "HSTECH".to_string(),
+            "100.HSCEI" => "HSCEI".to_string(),
+            "100.DJIA" => "DJI".to_string(),
+            "100.SPX" => "INX".to_string(),
+            "100.NDX" => "NDX".to_string(),
+            "100.IXIC" => "IXIC".to_string(),
+            other => other.trim_start_matches("100.").to_string(),
+        }
+    } else {
+        instrument.symbol.to_string()
+    }
+}
+
+fn parse_record(record: &str, instrument: &Instrument) -> Result<Quote, ParseError> {
+    let code = instrument
+        .tencent_code()
+        .ok_or(ParseError::UnsupportedMarket)?;
     let (key, values) = record.split_once('=').ok_or(ParseError::Fields)?;
     if key.trim() != format!("v_{code}") {
         return Err(ParseError::WrongCode);
@@ -308,15 +902,12 @@ fn parse_record(record: &str, instrument: Instrument) -> Result<Quote, ParseErro
     if fields.len() < 35 || fields[1].is_empty() {
         return Err(ParseError::Fields);
     }
-    if fields[2] != instrument.symbol {
+    let wire_sym = fields[2].trim_start_matches('.');
+    if !wire_sym.eq_ignore_ascii_case(&expected_wire_symbol(instrument)) {
         return Err(ParseError::WrongCode);
     }
-    let datetime = fields[30];
-    if datetime.len() != 14 || !datetime.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(ParseError::Fields);
-    }
-    let datetime =
-        NaiveDateTime::parse_from_str(datetime, "%Y%m%d%H%M%S").map_err(|_| ParseError::Fields)?;
+
+    let datetime = parse_tencent_datetime(fields[30])?;
     let number = |index: usize| -> Result<Option<f64>, ParseError> {
         let Some(value) = fields.get(index).filter(|value| !value.is_empty()) else {
             return Ok(None);
@@ -341,14 +932,45 @@ fn parse_record(record: &str, instrument: Instrument) -> Result<Quote, ParseErro
 
     let price = number(3)?.ok_or(ParseError::Fields)?;
     let previous_close = number(4)?;
-    let bids = book(9)?;
-    let asks = book(19)?;
-    // The legacy watchlist derives its change from these prices, in this order.
-    let comparison_price = [Some(price), asks[0].price, bids[0].price, previous_close]
+    let open = number(5)?;
+    let high = number(33)?;
+    let low = number(34)?;
+
+    let has_orderbook = instrument.has_orderbook();
+    let (bids, asks) = if has_orderbook {
+        (book(9)?, book(19)?)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    // HK Tencent field [49] is 52-week low, NOT volume ratio; only SH/SZ/BJ expose volume ratio at [49].
+    let volume_ratio = if matches!(instrument.market.as_ref(), "SH" | "SZ" | "BJ") {
+        number(49)?
+    } else {
+        None
+    };
+
+    let price_decimals = if instrument.kind == "etf" {
+        3
+    } else if instrument.market == "HK" && instrument.kind == "stock" {
+        let needs_3 = [Some(price), previous_close, open, high, low]
+            .into_iter()
+            .flatten()
+            .any(has_third_decimal_digit);
+        if needs_3 { 3 } else { 2 }
+    } else {
+        instrument.price_decimals
+    };
+    let round_scale = 10_f64.powi(i32::from(price_decimals));
+
+    // Legacy watchlist derives its change from these prices in order: price -> ask1 -> bid1 -> previous_close.
+    let ask1 = asks.first().and_then(|l| l.price);
+    let bid1 = bids.first().and_then(|l| l.price);
+    let comparison_price = [Some(price), ask1, bid1, previous_close]
         .into_iter()
         .flatten()
-        .find(|price| *price > 0.0);
-    let change = comparison_price.zip(previous_close.filter(|price| *price > 0.0));
+        .find(|p| *p > 0.0);
+    let change_pair = comparison_price.zip(previous_close.filter(|p| *p > 0.0));
 
     Ok(Quote {
         code,
@@ -362,15 +984,22 @@ fn parse_record(record: &str, instrument: Instrument) -> Result<Quote, ParseErro
         time: datetime.format("%H:%M:%S").to_string(),
         price,
         previous_close,
-        open: number(5)?,
-        high: number(33)?,
-        low: number(34)?,
-        change: change.map(|(price, close)| ((price - close) * 100.0).round() / 100.0),
-        change_percent: change
-            .map(|(price, close)| (((price - close) / close) * 100_000.0).round() / 1_000.0),
-        volume_ratio: number(49)?,
+        open,
+        high,
+        low,
+        change: change_pair
+            .map(|(curr, close)| ((curr - close) * round_scale).round() / round_scale),
+        change_percent: change_pair
+            .map(|(curr, close)| (((curr - close) / close) * 100_000.0).round() / 1_000.0),
+        volume_ratio,
         bids,
         asks,
+        currency: instrument.currency.to_string(),
+        price_decimals,
+        volume_unit: instrument.volume_unit.to_string(),
+        timezone: instrument.timezone.to_string(),
+        has_orderbook,
+        extended_quote: None,
     })
 }
 
@@ -384,13 +1013,19 @@ mod tests {
     // Captured live multi-stock batch GB18030 response (`sz002241,sh600519`).
     const BATCH_SAMPLE_BYTES: &[u8] =
         include_bytes!("../tests/fixtures/tencent-batch-sz002241-sh600519.gb18030");
+    // Captured live multi-market GB18030 batch (SZ, BJ, HK 00700/02202, SH/SZ/BJ indices, SH/SZ ETFs).
+    const MULTIMARKET_SAMPLE_BYTES: &[u8] =
+        include_bytes!("../tests/fixtures/tencent-multimarket-batch.gb18030");
+    // Captured live Tencent `indexRankDetail2` global indices JSON.
+    const GLOBAL_INDICES_JSON: &[u8] =
+        include_bytes!("../tests/fixtures/tencent-global-indices.json");
 
     #[test]
     fn replays_legacy_request_and_response() {
         for input in ["002241.SZ", "sz002241", "002241", "歌尔股份", "gegf"] {
             let instrument = Instrument::lookup(input).unwrap();
             assert_eq!(instrument.symbol, "002241");
-            assert_eq!(instrument.tencent_code(), "sz002241");
+            assert_eq!(instrument.tencent_code().as_deref(), Some("sz002241"));
         }
         let request = request(&client().unwrap(), "sz002241", 1746754929).unwrap();
         assert_eq!(request.method(), reqwest::Method::GET);
@@ -402,7 +1037,7 @@ mod tests {
         assert_eq!(request.headers()[header::REFERER], REFERER);
         assert_eq!(request.headers()[header::USER_AGENT], USER_AGENT);
 
-        let quote = parse_single(SAMPLE_BYTES, SAMPLE).unwrap();
+        let quote = parse_single(SAMPLE_BYTES, &SAMPLE).unwrap();
         assert_eq!(quote.code, "sz002241");
         assert_eq!(quote.ts_code, "002241.SZ");
         assert_eq!(quote.name, "歌尔股份");
@@ -417,6 +1052,10 @@ mod tests {
         assert_eq!(quote.volume_ratio, Some(2.57));
         assert_eq!(quote.change, Some(-0.35));
         assert_eq!(quote.change_percent, Some(-1.572));
+        assert_eq!(quote.currency, "CNY");
+        assert_eq!(quote.price_decimals, 2);
+        assert_eq!(quote.volume_unit, "手");
+        assert!(quote.has_orderbook);
         let price_and_lots = |levels: &[BookLevel]| -> Vec<_> {
             levels
                 .iter()
@@ -446,24 +1085,162 @@ mod tests {
     }
 
     #[test]
+    fn replays_multimarket_gb18030_batch_for_bj_hk_indices_and_etfs() {
+        let instruments = vec![
+            Instrument::lookup("002241.SZ").unwrap(),
+            Instrument::lookup("920799.BJ").unwrap(),
+            Instrument::lookup("00700.HK").unwrap(),
+            Instrument::lookup("02202.HK").unwrap(),
+            Instrument::lookup("000001.SH").unwrap(),
+            Instrument::lookup("399006.SZ").unwrap(),
+            Instrument::lookup("899050.BJ").unwrap(),
+            Instrument::lookup("510300.SH").unwrap(),
+            Instrument::lookup("159915.SZ").unwrap(),
+        ];
+
+        let quotes = parse_batch(MULTIMARKET_SAMPLE_BYTES, &instruments).unwrap();
+        assert_eq!(quotes.len(), 9);
+
+        // BJ stock: 艾融软件 (920799.BJ) has 5-level book & volume_ratio
+        let bj = &quotes[1];
+        assert_eq!(bj.storage_key(), "BJ:stock:920799");
+        assert_eq!(bj.code, "bj920799");
+        assert_eq!(bj.name, "艾融软件");
+        assert_eq!(bj.price, 29.51);
+        assert_eq!(bj.previous_close, Some(22.70));
+        assert_eq!(bj.change, Some(6.81));
+        assert_eq!(bj.change_percent, Some(30.0));
+        assert_eq!(bj.volume_ratio, Some(2.82));
+        assert_eq!(bj.currency, "CNY");
+        assert!(bj.has_orderbook);
+        assert_eq!(bj.bids.len(), 5);
+
+        // HK stock: 腾讯控股 (00700.HK) uses r_hk prefix, slash timestamp, no A-share 5-level book, no misread [49]
+        let hk_tx = &quotes[2];
+        assert_eq!(hk_tx.storage_key(), "HK:stock:00700");
+        assert_eq!(hk_tx.code, "r_hk00700");
+        assert_eq!(hk_tx.name, "腾讯控股");
+        assert_eq!(hk_tx.trading_date, "2026-11-27");
+        assert_eq!(hk_tx.time, "16:09:04");
+        assert_eq!(hk_tx.price, 352.0);
+        assert_eq!(hk_tx.currency, "HKD");
+        assert_eq!(hk_tx.price_decimals, 2);
+        assert_eq!(hk_tx.volume_unit, "股");
+        assert_eq!(hk_tx.timezone, "Asia/Hong_Kong");
+        assert_eq!(hk_tx.volume_ratio, None);
+        assert!(!hk_tx.has_orderbook);
+        assert!(hk_tx.bids.is_empty());
+
+        // HK stock with 3-decimal tick: 万科企业 (02202.HK, open=1.745, high=1.825)
+        let hk_vanke = &quotes[3];
+        assert_eq!(hk_vanke.storage_key(), "HK:stock:02202");
+        assert_eq!(hk_vanke.name, "万科企业");
+        assert_eq!(hk_vanke.price, 1.81);
+        assert_eq!(hk_vanke.open, Some(1.745));
+        assert_eq!(hk_vanke.price_decimals, 3);
+        assert_eq!(hk_vanke.volume_ratio, None);
+
+        // SH index: 上证指数 (000001.SH) isolated from 000001.SZ, no currency, no orderbook
+        let sh_idx = &quotes[4];
+        assert_eq!(sh_idx.storage_key(), "SH:index:000001");
+        assert_eq!(sh_idx.name, "上证指数");
+        assert_eq!(sh_idx.price, 3606.49);
+        assert_eq!(sh_idx.currency, "");
+        assert!(!sh_idx.has_orderbook);
+        assert!(sh_idx.bids.is_empty());
+
+        // BJ index: 北证50 (899050.BJ)
+        let bj_idx = &quotes[6];
+        assert_eq!(bj_idx.storage_key(), "BJ:index:899050");
+        assert_eq!(bj_idx.price, 851.79);
+        assert!(!bj_idx.has_orderbook);
+
+        // On-exchange ETF: 沪深300ETF (510300.SH) has 3-decimal precision + 5-level orderbook
+        let etf_sh = &quotes[7];
+        assert_eq!(etf_sh.storage_key(), "SH:etf:510300");
+        assert_eq!(etf_sh.price, 4.162);
+        assert_eq!(etf_sh.previous_close, Some(3.959));
+        assert_eq!(etf_sh.change, Some(0.203));
+        assert_eq!(etf_sh.price_decimals, 3);
+        assert_eq!(etf_sh.currency, "CNY");
+        assert!(etf_sh.has_orderbook);
+        assert_eq!(etf_sh.bids.len(), 5);
+
+        let etf_sz = &quotes[8];
+        assert_eq!(etf_sz.storage_key(), "SZ:etf:159915");
+        assert_eq!(etf_sz.price, 2.471);
+        assert_eq!(etf_sz.price_decimals, 3);
+
+        // Legacy newline-separated HK timestamp (`2025/04/29\n14:14:52`) from go-stock TestParseTxStockData
+        let hk_legacy = Instrument::lookup("09660.HK").unwrap();
+        let legacy_hk_str = "v_r_hk09660=\"100~地平线机器人-W~09660~6.340~5.690~5.800~210980204.0~0~0~6.340~0~0~0~0~0~0~0~0~0~6.340~0~0~0~0~0~0~0~0~0~210980204.0~2025/04/29\n14:14:52~0.650~11.42~6.450~5.710~6.340~210980204.0~1295585259.040~0~33.03~~0~0~13.01~702.2123~836.8986~HORIZONROBOT-W~0.00~10.380~3.320~1.00~-53.74~0~0~0~0~0~33.03~6.50~1.90~600~76.11~19.85~GP~19.70~11.51~0.63~-17.23~46.76~13200293682.00~11075904412.00~33.03~0.000~6.141~58.90~HKD~1~30\";";
+        let legacy_hk_bytes = GB18030.encode(legacy_hk_str).0;
+        let q_legacy = parse_single(&legacy_hk_bytes, &hk_legacy).unwrap();
+        assert_eq!(q_legacy.trading_date, "2025-04-29");
+        assert_eq!(q_legacy.time, "14:14:52");
+        assert_eq!(q_legacy.price, 6.34);
+        assert_eq!(q_legacy.volume_ratio, None);
+    }
+
+    #[test]
+    fn replays_captured_global_indices_rank_and_csi_snapshot() {
+        let djia = Instrument::lookup("100.DJIA").unwrap();
+        let hsi = Instrument::lookup("100.HSI").unwrap();
+        let n225 = Instrument::lookup("100.N225").unwrap();
+        let ftse = Instrument::lookup("100.FTSE").unwrap();
+        let now = Utc
+            .with_ymd_and_hms(2026, 11, 27, 10, 5, 0)
+            .single()
+            .unwrap();
+
+        let quotes =
+            parse_global_indices_rank(GLOBAL_INDICES_JSON, &[djia, hsi, n225, ftse], now).unwrap();
+        assert_eq!(quotes.len(), 4);
+        assert_eq!(quotes[0].ts_code, "100.DJIA");
+        assert_eq!(quotes[0].price, 50182.95);
+        assert_eq!(quotes[0].change_percent, Some(0.33));
+        assert_eq!(quotes[0].timezone, "America/New_York");
+        assert_eq!(quotes[1].ts_code, "100.HSI");
+        assert_eq!(quotes[1].price, 22694.77);
+        assert_eq!(quotes[2].ts_code, "100.N225");
+        assert_eq!(quotes[3].ts_code, "100.FTSE");
+
+        // EastMoney CSI snapshot replay
+        let csi = Instrument::lookup("930599.CSI").unwrap();
+        let csi_json = r#"{"rc":0,"data":{"f43":421854,"f44":423680,"f45":416810,"f46":417200,"f57":"930599","f58":"中证高端装备","f60":416520,"f86":1795761110,"f169":5334,"f170":128}}"#.as_bytes();
+        let q_csi = parse_eastmoney_csi_snapshot(csi_json, &csi).unwrap();
+        assert_eq!(q_csi.storage_key(), "CSI:index:930599");
+        assert_eq!(q_csi.price, 4218.54);
+        assert_eq!(q_csi.previous_close, Some(4165.20));
+        assert_eq!(q_csi.change, Some(53.34));
+        assert_eq!(q_csi.change_percent, Some(1.28));
+    }
+
+    #[test]
     fn distinguishes_no_quote_bad_bytes_and_wrong_code() {
         assert_eq!(
-            parse_single(b"v_sz002241=\"\";", SAMPLE).unwrap_err(),
+            parse_single(b"v_sz002241=\"\";", &SAMPLE).unwrap_err(),
             ParseError::NoQuote
         );
         assert_eq!(
-            parse_single(b"\x81", SAMPLE).unwrap_err(),
+            parse_single(b"\x81", &SAMPLE).unwrap_err(),
             ParseError::Encoding
         );
         let sh_inst = Instrument::lookup("600519.SH").unwrap();
         assert_eq!(
-            parse_single(SAMPLE_BYTES, sh_inst).unwrap_err(),
+            parse_single(SAMPLE_BYTES, &sh_inst).unwrap_err(),
             ParseError::WrongCode
         );
         let other_sz = Instrument::lookup("000001.SZ").unwrap();
         assert_eq!(
-            parse_single(SAMPLE_BYTES, other_sz).unwrap_err(),
+            parse_single(SAMPLE_BYTES, &other_sz).unwrap_err(),
             ParseError::WrongCode
+        );
+        // US stock is rejected from Tencent parser cleanly
+        let us_inst = Instrument::lookup("AAPL.US").unwrap();
+        assert_eq!(
+            parse_single(SAMPLE_BYTES, &us_inst).unwrap_err(),
+            ParseError::UnsupportedMarket
         );
     }
 
@@ -472,21 +1249,19 @@ mod tests {
         let text = GB18030.decode_without_bom_handling(SAMPLE_BYTES).0;
         let adjusted = text.replace("~21.92~22.27~22.14~", "~0.00~22.27~~");
         let encoded = GB18030.encode(&adjusted).0;
-        let quote = parse_single(&encoded, SAMPLE).unwrap();
+        let quote = parse_single(&encoded, &SAMPLE).unwrap();
         assert_eq!(quote.open, None);
         assert_eq!(quote.price, 0.0);
-        // Effective price falls back to ask1 (21.92) when price is 0.00
         assert_eq!(quote.effective_price(), Some(21.92));
         assert_eq!(quote.change, Some(-0.35));
         assert_eq!(quote.high, Some(22.16));
 
-        // When price, ask1, and bid1 are all 0.00, effective_price is None (does NOT fall back to prevClose)
         let zero_all = text
             .replace("~21.92~22.27~22.14~", "~0.00~22.27~0.00~")
             .replace("~21.91~25~", "~0.00~0~")
             .replace("~21.92~86~", "~0.00~0~");
         let zero_encoded = GB18030.encode(&zero_all).0;
-        let zero_quote = parse_single(&zero_encoded, SAMPLE).unwrap();
+        let zero_quote = parse_single(&zero_encoded, &SAMPLE).unwrap();
         assert_eq!(zero_quote.effective_price(), None);
         assert_eq!(zero_quote.change, Some(0.0));
     }
@@ -507,9 +1282,8 @@ mod tests {
             "http://qt.gtimg.cn/?_=1746754929&q=sz002241%2Csz000001%2Csh600519"
         );
 
-        let quotes = parse_batch(&encoded, &[SAMPLE, pingan, moutai]).unwrap();
+        let quotes = parse_batch(&encoded, &[SAMPLE.clone(), pingan, moutai.clone()]).unwrap();
         assert_eq!(quotes.len(), 2);
-        // Preserves requested order: 002241.SZ then 600519.SH (000001.SZ skipped as NoQuote)
         assert_eq!(quotes[0].ts_code, "002241.SZ");
         assert_eq!(quotes[0].price, 21.92);
         assert_eq!(quotes[1].ts_code, "600519.SH");
@@ -518,8 +1292,7 @@ mod tests {
         assert_eq!(quotes[1].change, Some(24.80));
         assert_eq!(quotes[1].volume_ratio, Some(1.12));
 
-        // Replay captured live multi-stock GB18030 batch response
-        let live_replay = parse_batch(BATCH_SAMPLE_BYTES, &[SAMPLE, moutai]).unwrap();
+        let live_replay = parse_batch(BATCH_SAMPLE_BYTES, &[SAMPLE.clone(), moutai]).unwrap();
         assert_eq!(live_replay.len(), 2);
         assert_eq!(live_replay[0].ts_code, "002241.SZ");
         assert_eq!(live_replay[0].name, "歌尔股份");
@@ -532,7 +1305,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "makes a read-only request to Tencent"]
     async fn live_tencent_quote() {
-        let quote = fetch(&client().unwrap(), SAMPLE).await.unwrap();
+        let quote = fetch(&client().unwrap(), &SAMPLE).await.unwrap();
         assert_eq!(quote.code, "sz002241");
         println!("{quote:#?}");
     }
@@ -542,10 +1315,30 @@ mod tests {
     async fn live_tencent_batch_quote() {
         let moutai = Instrument::lookup("600519.SH").unwrap();
         let catl = Instrument::lookup("300750.SZ").unwrap();
-        let quotes = fetch_batch(&client().unwrap(), &[SAMPLE, moutai, catl])
+        let quotes = fetch_batch(&client().unwrap(), &[SAMPLE.clone(), moutai, catl])
             .await
             .unwrap();
         assert_eq!(quotes.len(), 3);
         println!("{quotes:#?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "makes a read-only multi-market batch request across Tencent and Sina"]
+    async fn live_multimarket_batch_quote() {
+        let instruments = vec![
+            Instrument::lookup("002241.SZ").unwrap(),
+            Instrument::lookup("920799.BJ").unwrap(),
+            Instrument::lookup("00700.HK").unwrap(),
+            Instrument::lookup("AAPL.US").unwrap(),
+            Instrument::lookup("000001.SH").unwrap(),
+            Instrument::lookup("510300.SH").unwrap(),
+            Instrument::lookup("100.NDX").unwrap(),
+            Instrument::lookup("100.HSI").unwrap(),
+        ];
+        let batch = fetch_any_batch_detailed(&client().unwrap(), &instruments)
+            .await
+            .unwrap();
+        assert_eq!(batch.quotes.len(), instruments.len());
+        println!("{batch:#?}");
     }
 }

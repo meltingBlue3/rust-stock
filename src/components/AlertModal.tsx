@@ -2,9 +2,14 @@ import { useEffect, useRef, useState } from "react";
 
 import { formatPrice } from "../kline.ts";
 import {
+  currencyPrefix,
+  currencyUnitLabel,
   formatAlertRuleLabel,
   formatAlertRuleThreshold,
+  instrumentCurrency,
   instrumentDisplayCode,
+  instrumentKey,
+  instrumentPriceDecimals,
 } from "../quotes.ts";
 import type { AlertRuleType, Instrument, PriceAlert, Quote } from "../types.ts";
 
@@ -30,20 +35,34 @@ export type AlertModalProps = {
   onToggle: (id: number, enabled: boolean) => Promise<void>;
   onDelete: (id: number) => Promise<void>;
   onSetAfterHours: (enabled: boolean) => Promise<void>;
-  onSendTestNotification: (tsCode: string) => Promise<void>;
-  onSelectInstrument: (tsCode: string) => void;
+  onSendTestNotification: (instrumentInput: string) => Promise<void>;
+  onSelectInstrument: (instrumentInput: string) => void;
 };
 
 function defaultThresholdFor(
   ruleType: AlertRuleType,
   quote: Quote | null,
+  decimals: number,
 ): string {
   if (ruleType === "change_pct_up" || ruleType === "change_pct_down") {
     return "3.00";
   }
-  const refPrice = quote && quote.price > 0 ? quote.price : quote?.previousClose ?? 20;
+  const refPrice =
+    quote && quote.price > 0 ? quote.price : (quote?.previousClose ?? 20);
   const factor = ruleType === "price_above" ? 1.02 : 0.98;
-  return Math.max(0.01, refPrice * factor).toFixed(2);
+  const minStep = decimals === 3 ? 0.001 : 0.01;
+  return Math.max(minStep, refPrice * factor).toFixed(decimals);
+}
+
+function tradingHoursHint(instrument: Instrument): string {
+  const m = instrument.market.toUpperCase();
+  if (m === "HK") {
+    return "港股交易时段（09:00–12:00、13:00–16:10 香港时间，午休 12:00–13:00 拦截）";
+  }
+  if (m === "US") {
+    return "美股交易时段（美东 04:00–20:00 含盘前/盘中/盘后，自动识别 EST/EDT 夏令时）";
+  }
+  return "A 股 / 北交所交易时段（09:15–11:30、13:00–15:00 北京时间，午休 11:30–13:00 拦截）";
 }
 
 export function AlertModal({
@@ -64,9 +83,15 @@ export function AlertModal({
   onSelectInstrument,
 }: AlertModalProps) {
   const tsCode = instrumentDisplayCode(instrument);
+  const activeKey = instrumentKey(instrument);
+  const currency = instrumentCurrency(quote ?? instrument);
+  const unitLabel = currencyUnitLabel(currency);
+  const prefix = currencyPrefix(currency);
+  const decimals = instrumentPriceDecimals(instrument, quote);
+
   const [ruleType, setRuleType] = useState<AlertRuleType>("price_above");
   const [thresholdText, setThresholdText] = useState(() =>
-    defaultThresholdFor("price_above", quote),
+    defaultThresholdFor("price_above", quote, decimals),
   );
   const [dedupMode, setDedupMode] = useState<"cooldown" | "once">("cooldown");
   const [listScope, setListScope] = useState<"current" | "all">("current");
@@ -74,22 +99,28 @@ export function AlertModal({
 
   const quoteRef = useRef(quote);
   quoteRef.current = quote;
+  const decimalsRef = useRef(decimals);
+  decimalsRef.current = decimals;
 
-  // Initialize draft only when the modal opens or switches to a different stock,
+  // Initialize draft only when the modal opens or switches to a different instrument,
   // so 5-second background quote pushes never overwrite the user's in-progress draft.
   useEffect(() => {
     if (!open) return;
     setRuleType("price_above");
-    setThresholdText(defaultThresholdFor("price_above", quoteRef.current));
+    setThresholdText(
+      defaultThresholdFor("price_above", quoteRef.current, decimalsRef.current),
+    );
     setDedupMode("cooldown");
     setLocalError("");
-  }, [open, tsCode]);
+  }, [open, activeKey]);
 
   if (!open) return null;
 
   const isPercentRule =
     ruleType === "change_pct_up" || ruleType === "change_pct_down";
-  const currentAlerts = alerts.filter((item) => item.tsCode === tsCode);
+  const currentAlerts = alerts.filter(
+    (item) => instrumentKey(item) === activeKey,
+  );
   const visibleAlerts = listScope === "current" ? currentAlerts : alerts;
 
   async function handleSubmit(event: React.FormEvent) {
@@ -100,14 +131,15 @@ export function AlertModal({
       setLocalError(
         isPercentRule
           ? "请输入大于 0 的涨跌幅百分比阈值（例如 3.00）。"
-          : "请输入大于 0 的目标价（元）。",
+          : `请输入大于 0 的目标价（${unitLabel}）。`,
       );
       return;
     }
+    const precision = isPercentRule ? 2 : decimals;
     await onCreate({
-      input: tsCode,
+      input: activeKey,
       ruleType,
-      threshold: Number(parsed.toFixed(2)),
+      threshold: Number(parsed.toFixed(precision)),
       cooldownSeconds: 300,
       oncePerDay: dedupMode === "once",
     });
@@ -151,7 +183,7 @@ export function AlertModal({
                 onChange={(event) => {
                   const next = event.currentTarget.value as AlertRuleType;
                   setRuleType(next);
-                  setThresholdText(defaultThresholdFor(next, quote));
+                  setThresholdText(defaultThresholdFor(next, quote, decimals));
                 }}
               >
                 <option value="price_above">股价涨破目标价（现价 ≥ 阈值）</option>
@@ -163,14 +195,14 @@ export function AlertModal({
 
             <div className="field-row">
               <label htmlFor="alert-threshold">
-                {isPercentRule ? "涨跌幅阈值（%）" : "目标价（元）"}
+                {isPercentRule ? "涨跌幅阈值（%）" : `目标价（${unitLabel}）`}
               </label>
               <input
                 id="alert-threshold"
                 className="mono"
                 type="number"
-                step="0.01"
-                min="0.01"
+                step={isPercentRule ? "0.01" : decimals === 3 ? "0.001" : "0.01"}
+                min={isPercentRule ? "0.01" : decimals === 3 ? "0.001" : "0.01"}
                 value={thresholdText}
                 disabled={busy}
                 onChange={(event) => setThresholdText(event.currentTarget.value)}
@@ -195,11 +227,15 @@ export function AlertModal({
 
           <p className="field-hint">
             当前最新价{" "}
-            <strong className="mono">{formatPrice(quote?.price)}</strong> 元
+            <strong className="mono">
+              {prefix}
+              {formatPrice(quote?.price, decimals)}
+            </strong>
+            {!prefix ? ` ${unitLabel}` : ""}
             {quote?.changePercent !== null && quote?.changePercent !== undefined
               ? `（涨跌幅 ${quote.changePercent > 0 ? "+" : ""}${quote.changePercent.toFixed(2)}%）`
               : ""}
-            。预警默认在 A 股交易时段（09:15–11:30、13:00–15:00 北京时间）每 5 秒后台评估并推送 Windows 系统通知。
+            。预警默认在{tradingHoursHint(instrument)}每 5 秒后台评估并推送 Windows 系统通知。
           </p>
 
           {localError || error ? (
@@ -215,11 +251,7 @@ export function AlertModal({
           ) : null}
 
           <div className="alert-form-submit-row">
-            <button
-              type="submit"
-              className="btn-primary"
-              disabled={busy}
-            >
+            <button type="submit" className="btn-primary" disabled={busy}>
               {busy ? "保存中…" : "+ 保存并启用监控"}
             </button>
           </div>
@@ -251,70 +283,80 @@ export function AlertModal({
 
           {visibleAlerts.length > 0 ? (
             <div className="alert-rules-list" role="list">
-              {visibleAlerts.map((rule) => (
-                <div
-                  key={rule.id}
-                  className={`alert-rule-item ${rule.enabled ? "" : "paused"}`}
-                  role="listitem"
-                >
-                  <div className="alert-rule-main">
-                    <div className="alert-rule-title">
-                      {listScope === "all" ? (
-                        <button
-                          type="button"
-                          className="alert-stock-link"
-                          onClick={() => {
-                            onSelectInstrument(rule.tsCode);
-                            onClose();
-                          }}
-                        >
-                          {rule.name} <span className="mono">{rule.tsCode}</span>
-                        </button>
-                      ) : null}
-                      <span className="alert-rule-badge mono">
-                        {formatAlertRuleThreshold(rule.ruleType, rule.threshold)}
-                      </span>
-                      <span className="alert-rule-kind">
-                        {formatAlertRuleLabel(rule.ruleType)}
-                      </span>
-                    </div>
-                    <div className="alert-rule-meta">
-                      <span>
-                        {rule.oncePerDay
-                          ? "当日仅一次"
-                          : `冷却 ${rule.cooldownSeconds} 秒`}
-                      </span>
-                      {rule.lastTriggeredDate ? (
-                        <span className="mono">
-                          · 最近触发 {rule.lastTriggeredDate}
+              {visibleAlerts.map((rule) => {
+                const ruleCurrency = instrumentCurrency(rule);
+                const ruleDecimals = instrumentPriceDecimals(rule);
+                return (
+                  <div
+                    key={rule.id}
+                    className={`alert-rule-item ${rule.enabled ? "" : "paused"}`}
+                    role="listitem"
+                  >
+                    <div className="alert-rule-main">
+                      <div className="alert-rule-title">
+                        {listScope === "all" ? (
+                          <button
+                            type="button"
+                            className="alert-stock-link"
+                            onClick={() => {
+                              onSelectInstrument(instrumentKey(rule));
+                              onClose();
+                            }}
+                          >
+                            {rule.name}{" "}
+                            <span className="mono">{rule.tsCode}</span>
+                          </button>
+                        ) : null}
+                        <span className="alert-rule-badge mono">
+                          {formatAlertRuleThreshold(
+                            rule.ruleType,
+                            rule.threshold,
+                            ruleCurrency,
+                            ruleDecimals,
+                          )}
                         </span>
-                      ) : (
-                        <span>· 未触发</span>
-                      )}
+                        <span className="alert-rule-kind">
+                          {formatAlertRuleLabel(rule.ruleType)}
+                        </span>
+                      </div>
+                      <div className="alert-rule-meta">
+                        <span>
+                          {rule.oncePerDay
+                            ? "当日仅一次"
+                            : `冷却 ${rule.cooldownSeconds} 秒`}
+                        </span>
+                        {rule.lastTriggeredDate ? (
+                          <span className="mono">
+                            · 最近触发 {rule.lastTriggeredDate}
+                          </span>
+                        ) : (
+                          <span>· 未触发</span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="alert-rule-actions">
+                      <button
+                        type="button"
+                        className={`rule-toggle-btn ${rule.enabled ? "on" : "off"}`}
+                        disabled={busy}
+                        onClick={() => void onToggle(rule.id, !rule.enabled)}
+                      >
+                        {rule.enabled ? "监控中" : "已暂停"}
+                      </button>
+                      <button
+                        type="button"
+                        className="rule-delete-btn"
+                        disabled={busy}
+                        title="删除预警"
+                        aria-label={`删除 ${rule.name} 预警`}
+                        onClick={() => void onDelete(rule.id)}
+                      >
+                        删除
+                      </button>
                     </div>
                   </div>
-                  <div className="alert-rule-actions">
-                    <button
-                      type="button"
-                      className={`rule-toggle-btn ${rule.enabled ? "on" : "off"}`}
-                      disabled={busy}
-                      onClick={() => void onToggle(rule.id, !rule.enabled)}
-                    >
-                      {rule.enabled ? "监控中" : "已暂停"}
-                    </button>
-                    <button
-                      type="button"
-                      className="rule-delete-btn"
-                      disabled={busy}
-                      title="删除预警"
-                      aria-label={`删除 ${rule.name} 预警`}
-                      onClick={() => void onDelete(rule.id)}
-                    >
-                      删除
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="alert-rules-empty">
@@ -343,7 +385,7 @@ export function AlertModal({
               className="btn-secondary"
               disabled={busy}
               title="向当前系统发送一条当前标的的原生桌面通知，用于验收通知与回跳链路"
-              onClick={() => void onSendTestNotification(tsCode)}
+              onClick={() => void onSendTestNotification(activeKey)}
             >
               发送测试通知
             </button>

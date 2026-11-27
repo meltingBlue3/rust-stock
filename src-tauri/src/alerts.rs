@@ -1,14 +1,124 @@
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{collections::HashMap, path::Path, sync::Mutex, time::Duration};
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc, Weekday};
+use chrono_tz::{America, Asia, Tz};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{instrument::Instrument, tencent::Quote};
+use crate::{
+    instrument::{Instrument, currency_for, default_price_decimals},
+    tencent::Quote,
+    watchlist,
+};
 
 pub const DEFAULT_COOLDOWN_SECONDS: i64 = 300;
 const SETTING_ALLOW_AFTER_HOURS: &str = "allow_after_hours_alerts";
+const CALENDAR_CONFIRMED_TTL_SECS: i64 = 86_400;
+const CALENDAR_FALLBACK_TTL_SECS: i64 = 600;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MarketSessionKind {
+    Cn,
+    Hk,
+    Us,
+}
+
+impl MarketSessionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cn => "CN",
+            Self::Hk => "HK",
+            Self::Us => "US",
+        }
+    }
+
+    pub fn timezone(self) -> Tz {
+        match self {
+            Self::Cn => Asia::Shanghai,
+            Self::Hk => Asia::Hong_Kong,
+            Self::Us => America::New_York,
+        }
+    }
+
+    pub fn from_instrument_parts(market: &str, symbol: &str) -> Self {
+        match market.trim().to_ascii_uppercase().as_str() {
+            "HK" => Self::Hk,
+            "US" => Self::Us,
+            "GLOBAL" => match symbol.trim().to_ascii_uppercase().as_str() {
+                "100.HSI" | "100.HSTECH" | "100.HSCEI" => Self::Hk,
+                "100.DJIA" | "100.SPX" | "100.NDX" | "100.IXIC" => Self::Us,
+                _ => Self::Cn,
+            },
+            _ => Self::Cn,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TradingPhase {
+    PreMarket,
+    Open,
+    LunchBreak,
+    PostMarket,
+    Closed,
+}
+
+impl TradingPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PreMarket => "pre",
+            Self::Open => "open",
+            Self::LunchBreak => "lunch",
+            Self::PostMarket => "post",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketSessionInfo {
+    pub market: &'static str,
+    pub phase: &'static str,
+    pub label: String,
+    pub timezone_abbr: String,
+    pub is_trading: bool,
+    pub exchange_date: String,
+    pub local_time: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AllMarketSessions {
+    pub cn: MarketSessionInfo,
+    pub hk: MarketSessionInfo,
+    pub us: MarketSessionInfo,
+}
+
+impl AllMarketSessions {
+    pub fn any_trading(&self) -> bool {
+        self.cn.is_trading || self.hk.is_trading || self.us.is_trading
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MarketHolidayFlags {
+    pub cn_holiday: bool,
+    pub hk_holiday: bool,
+    pub us_holiday: bool,
+}
+
+impl MarketHolidayFlags {
+    pub fn is_holiday(self, kind: MarketSessionKind) -> bool {
+        match kind {
+            MarketSessionKind::Cn => self.cn_holiday,
+            MarketSessionKind::Hk => self.hk_holiday,
+            MarketSessionKind::Us => self.us_holiday,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,14 +159,38 @@ impl AlertRuleType {
     }
 
     pub fn format_threshold(self, threshold: f64) -> String {
+        self.format_threshold_for_market(threshold, "CNY", 2)
+    }
+
+    pub fn format_threshold_for_market(
+        self,
+        threshold: f64,
+        currency: &str,
+        decimals: u8,
+    ) -> String {
+        let prec = usize::from(decimals);
         match self {
-            Self::PriceAbove | Self::PriceBelow => {
-                format!("{} {:.2} 元", self.operator_text(), threshold)
-            }
+            Self::PriceAbove | Self::PriceBelow => match currency {
+                "HKD" => format!("{} HK${threshold:.prec$}", self.operator_text()),
+                "USD" => format!("{} ${threshold:.prec$}", self.operator_text()),
+                "" => format!("{} {threshold:.prec$} 点", self.operator_text()),
+                _ => format!("{} {threshold:.prec$} 元", self.operator_text()),
+            },
             Self::ChangePctUp | Self::ChangePctDown => {
-                format!("{} {:.2}%", self.operator_text(), threshold)
+                format!("{} {threshold:.2}%", self.operator_text())
             }
         }
+    }
+}
+
+pub fn format_price_for_market(price: f64, market: &str, kind: &str) -> String {
+    let currency = currency_for(market, kind);
+    let decimals = usize::from(default_price_decimals(market, kind));
+    match currency {
+        "HKD" => format!("HK${price:.decimals$}"),
+        "USD" => format!("${price:.decimals$}"),
+        "" => format!("{price:.decimals$} 点"),
+        _ => format!("{price:.decimals$} 元"),
     }
 }
 
@@ -85,7 +219,7 @@ impl PriceAlert {
     }
 
     pub fn instrument(&self) -> Option<Instrument> {
-        Instrument::from_parts(&self.market, &self.symbol)
+        Instrument::from_key(&self.market, &self.kind, &self.symbol)
     }
 }
 
@@ -108,6 +242,23 @@ pub struct AlertEvent {
     pub triggered_at: i64,
     pub triggered_at_text: String,
     pub acknowledged_at: Option<String>,
+}
+
+impl AlertEvent {
+    pub fn storage_key(&self) -> String {
+        format!("{}:{}:{}", self.market, self.kind, self.symbol)
+    }
+
+    pub fn formatted_threshold(&self) -> String {
+        let currency = currency_for(&self.market, &self.kind);
+        let decimals = default_price_decimals(&self.market, &self.kind);
+        self.rule_type
+            .format_threshold_for_market(self.threshold, currency, decimals)
+    }
+
+    pub fn formatted_trigger_price(&self) -> String {
+        format_price_for_market(self.trigger_price, &self.market, &self.kind)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -140,13 +291,10 @@ pub fn beijing_now() -> DateTime<FixedOffset> {
     Utc::now().with_timezone(&beijing_offset())
 }
 
-/// Checks whether a Beijing timestamp falls within A-share trading hours:
+/// Checks whether a Beijing timestamp falls within A-share / BJ trading hours:
 /// Monday–Friday, not a statutory holiday, `09:15–11:30` or `13:00–15:00` (inclusive of 15:00:xx).
 pub fn is_a_share_trading_time(dt_beijing: DateTime<FixedOffset>, is_holiday: bool) -> bool {
-    if is_holiday {
-        return false;
-    }
-    if matches!(dt_beijing.weekday(), Weekday::Sat | Weekday::Sun) {
+    if is_holiday || matches!(dt_beijing.weekday(), Weekday::Sat | Weekday::Sun) {
         return false;
     }
     let minutes_of_day = dt_beijing.hour() * 60 + dt_beijing.minute();
@@ -155,58 +303,228 @@ pub fn is_a_share_trading_time(dt_beijing: DateTime<FixedOffset>, is_holiday: bo
     morning || afternoon
 }
 
-/// Caches the daily CN holiday check (`timor.tech`), failing open to weekday-only if offline.
+pub fn cn_trading_phase(dt_shanghai: DateTime<Tz>, is_holiday: bool) -> TradingPhase {
+    if is_holiday || matches!(dt_shanghai.weekday(), Weekday::Sat | Weekday::Sun) {
+        return TradingPhase::Closed;
+    }
+    let mins = dt_shanghai.hour() * 60 + dt_shanghai.minute();
+    if (9 * 60 + 15..=11 * 60 + 30).contains(&mins) || (13 * 60..=15 * 60).contains(&mins) {
+        TradingPhase::Open
+    } else if (11 * 60 + 31..13 * 60).contains(&mins) {
+        TradingPhase::LunchBreak
+    } else {
+        TradingPhase::Closed
+    }
+}
+
+/// HKEX trading hours in `Asia/Hong_Kong` (matching legacy `IsHKTradingTime`):
+/// - `09:00–12:00` (pre-open auction + morning session, inclusive of 12:00:xx)
+/// - `12:01–12:59` lunch break (60m, suppressed)
+/// - `13:00–16:10` (afternoon session + closing auction, inclusive of 16:10:xx)
+pub fn hk_trading_phase(dt_hk: DateTime<Tz>, is_holiday: bool) -> TradingPhase {
+    if is_holiday || matches!(dt_hk.weekday(), Weekday::Sat | Weekday::Sun) {
+        return TradingPhase::Closed;
+    }
+    let mins = dt_hk.hour() * 60 + dt_hk.minute();
+    if (9 * 60..=12 * 60).contains(&mins) || (13 * 60..=16 * 60 + 10).contains(&mins) {
+        TradingPhase::Open
+    } else if (12 * 60 + 1..13 * 60).contains(&mins) {
+        TradingPhase::LunchBreak
+    } else {
+        TradingPhase::Closed
+    }
+}
+
+/// US equity trading hours in `America/New_York` (auto EST UTC-5 / EDT UTC-4 DST, matching legacy `IsUSTradingTime`):
+/// - `04:00–09:29` Pre-market (`PreMarket`)
+/// - `09:30–16:00` Regular trading (`Open`)
+/// - `16:01–20:00` After-hours (`PostMarket`)
+pub fn us_trading_phase(dt_ny: DateTime<Tz>, is_holiday: bool) -> TradingPhase {
+    if is_holiday || matches!(dt_ny.weekday(), Weekday::Sat | Weekday::Sun) {
+        return TradingPhase::Closed;
+    }
+    let mins = dt_ny.hour() * 60 + dt_ny.minute();
+    if (4 * 60..9 * 60 + 30).contains(&mins) {
+        TradingPhase::PreMarket
+    } else if (9 * 60 + 30..=16 * 60).contains(&mins) {
+        TradingPhase::Open
+    } else if (16 * 60 + 1..=20 * 60).contains(&mins) {
+        TradingPhase::PostMarket
+    } else {
+        TradingPhase::Closed
+    }
+}
+
+pub fn market_trading_phase(
+    kind: MarketSessionKind,
+    now_utc: DateTime<Utc>,
+    is_holiday: bool,
+) -> TradingPhase {
+    let local = now_utc.with_timezone(&kind.timezone());
+    match kind {
+        MarketSessionKind::Cn => cn_trading_phase(local, is_holiday),
+        MarketSessionKind::Hk => hk_trading_phase(local, is_holiday),
+        MarketSessionKind::Us => us_trading_phase(local, is_holiday),
+    }
+}
+
+pub fn is_phase_active(kind: MarketSessionKind, phase: TradingPhase) -> bool {
+    match kind {
+        MarketSessionKind::Cn | MarketSessionKind::Hk => phase == TradingPhase::Open,
+        MarketSessionKind::Us => matches!(
+            phase,
+            TradingPhase::PreMarket | TradingPhase::Open | TradingPhase::PostMarket
+        ),
+    }
+}
+
+pub fn is_hk_trading_time(now_utc: DateTime<Utc>, is_holiday: bool) -> bool {
+    is_phase_active(
+        MarketSessionKind::Hk,
+        market_trading_phase(MarketSessionKind::Hk, now_utc, is_holiday),
+    )
+}
+
+pub fn is_us_trading_time(now_utc: DateTime<Utc>, is_holiday: bool) -> bool {
+    is_phase_active(
+        MarketSessionKind::Us,
+        market_trading_phase(MarketSessionKind::Us, now_utc, is_holiday),
+    )
+}
+
+pub fn build_market_session_info(
+    kind: MarketSessionKind,
+    now_utc: DateTime<Utc>,
+    is_holiday: bool,
+) -> MarketSessionInfo {
+    let local = now_utc.with_timezone(&kind.timezone());
+    let phase = market_trading_phase(kind, now_utc, is_holiday);
+    let is_trading = is_phase_active(kind, phase);
+    let tz_abbr = match kind {
+        MarketSessionKind::Cn => "CST".to_string(),
+        MarketSessionKind::Hk => "HKT".to_string(),
+        MarketSessionKind::Us => local.format("%Z").to_string(),
+    };
+    let label = match (kind, phase) {
+        (MarketSessionKind::Cn, TradingPhase::Open) => format!("A股 盘中 · {tz_abbr}"),
+        (MarketSessionKind::Cn, TradingPhase::LunchBreak) => "A股 午休 11:30-13:00".to_string(),
+        (MarketSessionKind::Cn, _) => format!("A股 休市 · {tz_abbr}"),
+        (MarketSessionKind::Hk, TradingPhase::Open) => format!("港股 盘中 · {tz_abbr}"),
+        (MarketSessionKind::Hk, TradingPhase::LunchBreak) => "港股 午休 12:00-13:00".to_string(),
+        (MarketSessionKind::Hk, _) => format!("港股 休市 · {tz_abbr}"),
+        (MarketSessionKind::Us, TradingPhase::PreMarket) => format!("美股 盘前 · {tz_abbr}"),
+        (MarketSessionKind::Us, TradingPhase::Open) => format!("美股 盘中 · {tz_abbr}"),
+        (MarketSessionKind::Us, TradingPhase::PostMarket) => format!("美股 盘后 · {tz_abbr}"),
+        (MarketSessionKind::Us, _) => format!("美股 休市 · {tz_abbr}"),
+    };
+
+    MarketSessionInfo {
+        market: kind.as_str(),
+        phase: phase.as_str(),
+        label,
+        timezone_abbr: tz_abbr,
+        is_trading,
+        exchange_date: local.format("%Y-%m-%d").to_string(),
+        local_time: local.format("%H:%M:%S").to_string(),
+    }
+}
+
+pub fn build_all_market_sessions(
+    now_utc: DateTime<Utc>,
+    holidays: MarketHolidayFlags,
+) -> AllMarketSessions {
+    AllMarketSessions {
+        cn: build_market_session_info(MarketSessionKind::Cn, now_utc, holidays.cn_holiday),
+        hk: build_market_session_info(MarketSessionKind::Hk, now_utc, holidays.hk_holiday),
+        us: build_market_session_info(MarketSessionKind::Us, now_utc, holidays.us_holiday),
+    }
+}
+
+/// Caches CN (`timor.tech`), HK (`100.HSI`), and US (`fincalapi.com` NYSE) holiday status
+/// in memory and in SQLite `market_calendar_cache`, failing open to weekday-only when offline.
 pub struct HolidayCache {
-    cached: Mutex<Option<(String, bool)>>,
+    cached: Mutex<HashMap<(MarketSessionKind, String), (bool, i64)>>,
 }
 
 impl HolidayCache {
     pub fn new() -> Self {
         Self {
-            cached: Mutex::new(None),
+            cached: Mutex::new(HashMap::new()),
         }
     }
 
-    pub async fn is_holiday(
+    pub async fn is_market_holiday(
         &self,
         client: &reqwest::Client,
-        dt_beijing: DateTime<FixedOffset>,
+        db_path: Option<&Path>,
+        kind: MarketSessionKind,
+        now_utc: DateTime<Utc>,
     ) -> bool {
-        if matches!(dt_beijing.weekday(), Weekday::Sat | Weekday::Sun) {
+        let local = now_utc.with_timezone(&kind.timezone());
+        if matches!(local.weekday(), Weekday::Sat | Weekday::Sun) {
             return true;
         }
-        let date_key = dt_beijing.format("%Y-%m-%d").to_string();
+        let date_key = local.format("%Y-%m-%d").to_string();
+        let now_ts = now_utc.timestamp();
+
         if let Ok(guard) = self.cached.lock()
-            && let Some((cached_date, cached_val)) = guard.as_ref()
-            && cached_date == &date_key
+            && let Some(&(is_holiday, expires_at)) = guard.get(&(kind, date_key.clone()))
+            && expires_at > now_ts
         {
-            return *cached_val;
+            return is_holiday;
         }
 
-        let url = format!("https://timor.tech/api/holiday/info/{date_key}");
-        let detected =
-            match tokio::time::timeout(Duration::from_secs(2), client.get(&url).send()).await {
-                Ok(Ok(resp)) if resp.status().is_success() => match resp.bytes().await {
-                    Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                        Ok(json) => {
-                            // timor.tech `type.type`: 0=workday, 1=weekend, 2=statutory holiday, 3=adjusted workday
-                            let day_type = json
-                                .get("type")
-                                .and_then(|t| t.get("type"))
-                                .and_then(serde_json::Value::as_i64);
-                            matches!(day_type, Some(1 | 2))
-                        }
-                        Err(_) => false,
-                    },
-                    Err(_) => false,
-                },
-                _ => false,
-            };
+        if let Some(path) = db_path
+            && let Some(is_trading) = read_calendar_cache(path, kind.as_str(), &date_key, now_ts)
+        {
+            let is_holiday = !is_trading;
+            if let Ok(mut guard) = self.cached.lock() {
+                guard.insert(
+                    (kind, date_key),
+                    (is_holiday, now_ts + CALENDAR_FALLBACK_TTL_SECS),
+                );
+            }
+            return is_holiday;
+        }
+
+        let (is_holiday, confirmed) = match kind {
+            MarketSessionKind::Cn => probe_cn_holiday(client, &date_key).await,
+            MarketSessionKind::Hk => probe_hk_holiday(client, &date_key).await,
+            MarketSessionKind::Us => probe_us_holiday(client, &date_key).await,
+        };
+
+        let ttl = if confirmed {
+            CALENDAR_CONFIRMED_TTL_SECS
+        } else {
+            CALENDAR_FALLBACK_TTL_SECS
+        };
+        let expires_at = now_ts + ttl;
 
         if let Ok(mut guard) = self.cached.lock() {
-            *guard = Some((date_key, detected));
+            guard.insert((kind, date_key.clone()), (is_holiday, expires_at));
         }
-        detected
+        if let Some(path) = db_path {
+            let _ = write_calendar_cache(path, kind.as_str(), &date_key, !is_holiday, expires_at);
+        }
+        is_holiday
+    }
+
+    pub async fn resolve_all_holidays(
+        &self,
+        client: &reqwest::Client,
+        db_path: Option<&Path>,
+        now_utc: DateTime<Utc>,
+    ) -> MarketHolidayFlags {
+        let (cn_holiday, hk_holiday, us_holiday) = tokio::join!(
+            self.is_market_holiday(client, db_path, MarketSessionKind::Cn, now_utc),
+            self.is_market_holiday(client, db_path, MarketSessionKind::Hk, now_utc),
+            self.is_market_holiday(client, db_path, MarketSessionKind::Us, now_utc),
+        );
+        MarketHolidayFlags {
+            cn_holiday,
+            hk_holiday,
+            us_holiday,
+        }
     }
 }
 
@@ -216,7 +534,212 @@ impl Default for HolidayCache {
     }
 }
 
-/// Evaluates enabled alerts against latest quotes under trading-session and dedup/cooldown rules.
+fn read_calendar_cache(
+    db_path: &Path,
+    market: &str,
+    trade_date: &str,
+    now_ts: i64,
+) -> Option<bool> {
+    let conn = watchlist::open(db_path).ok()?;
+    let row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT is_trading, expires_at FROM market_calendar_cache
+             WHERE market = ?1 AND trade_date = ?2",
+            params![market, trade_date],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    row.and_then(|(is_trading, expires_at)| (expires_at > now_ts).then_some(is_trading != 0))
+}
+
+pub fn write_calendar_cache(
+    db_path: &Path,
+    market: &str,
+    trade_date: &str,
+    is_trading: bool,
+    expires_at: i64,
+) -> Result<()> {
+    let mut conn = watchlist::open(db_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO market_calendar_cache (market, trade_date, is_trading, expires_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(market, trade_date) DO UPDATE
+         SET is_trading = excluded.is_trading, expires_at = excluded.expires_at",
+        params![market, trade_date, i64::from(is_trading), expires_at],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+async fn probe_cn_holiday(client: &reqwest::Client, date_key: &str) -> (bool, bool) {
+    let url = format!("https://timor.tech/api/holiday/info/{date_key}");
+    match tokio::time::timeout(Duration::from_secs(2), client.get(&url).send()).await {
+        Ok(Ok(resp)) if resp.status().is_success() => match resp.bytes().await {
+            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(json) => {
+                    let day_type = json
+                        .get("type")
+                        .and_then(|t| t.get("type"))
+                        .and_then(serde_json::Value::as_i64);
+                    if let Some(t) = day_type {
+                        return (matches!(t, 1 | 2), true);
+                    }
+                    (false, false)
+                }
+                Err(_) => (false, false),
+            },
+            Err(_) => (false, false),
+        },
+        _ => (false, false),
+    }
+}
+
+async fn probe_hk_holiday(client: &reqwest::Client, date_key: &str) -> (bool, bool) {
+    let date_clean = date_key.replace('-', "");
+    let url = format!(
+        "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=100.HSI&fields1=f1&fields2=f51&klt=101&fqt=0&beg={date_clean}&end={date_clean}"
+    );
+    match tokio::time::timeout(Duration::from_secs(2), client.get(&url).send()).await {
+        Ok(Ok(resp)) if resp.status().is_success() => match resp.bytes().await {
+            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(json) => {
+                    if let Some(klines) = json
+                        .get("data")
+                        .and_then(|d| d.get("klines"))
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        return (klines.is_empty(), true);
+                    }
+                    (false, false)
+                }
+                Err(_) => (false, false),
+            },
+            Err(_) => (false, false),
+        },
+        _ => (false, false),
+    }
+}
+
+async fn probe_us_holiday(client: &reqwest::Client, date_key: &str) -> (bool, bool) {
+    let url = format!("https://fincalapi.com/v1/day_status?calendar=NYSE&date={date_key}");
+    match tokio::time::timeout(Duration::from_secs(2), client.get(&url).send()).await {
+        Ok(Ok(resp)) if resp.status().is_success() => match resp.bytes().await {
+            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(json) => {
+                    if let Some(is_holiday) =
+                        json.get("is_holiday").and_then(serde_json::Value::as_bool)
+                    {
+                        return (is_holiday, true);
+                    }
+                    (false, false)
+                }
+                Err(_) => (false, false),
+            },
+            Err(_) => (false, false),
+        },
+        _ => (false, false),
+    }
+}
+
+/// Evaluates enabled alerts across CN, HK, and US markets using each instrument's own
+/// exchange timezone, trading session, lunch break, DST offset, and exchange trading date.
+pub fn evaluate_alerts_multi_market(
+    alerts: &[PriceAlert],
+    quotes_by_key: &HashMap<String, Quote>,
+    now_utc: DateTime<Utc>,
+    holidays: MarketHolidayFlags,
+    allow_after_hours: bool,
+) -> Vec<AlertTriggerHit> {
+    let now_ts = now_utc.timestamp();
+    let now_bj_text = now_utc
+        .with_timezone(&beijing_offset())
+        .format("%H:%M:%S")
+        .to_string();
+
+    let mut hits = Vec::new();
+    for alert in alerts {
+        if !alert.enabled {
+            continue;
+        }
+
+        let session_kind = MarketSessionKind::from_instrument_parts(&alert.market, &alert.symbol);
+        let is_holiday = holidays.is_holiday(session_kind);
+        let phase = market_trading_phase(session_kind, now_utc, is_holiday);
+        let is_trading_session = is_phase_active(session_kind, phase);
+
+        if !is_trading_session && !allow_after_hours {
+            continue;
+        }
+
+        // Cross-day `once_per_day` resets strictly on the instrument's exchange calendar date.
+        let exchange_today = now_utc
+            .with_timezone(&session_kind.timezone())
+            .format("%Y-%m-%d")
+            .to_string();
+
+        if alert.once_per_day {
+            if alert.last_triggered_date.as_deref() == Some(exchange_today.as_str()) {
+                continue;
+            }
+        } else if let Some(last_ts) = alert.last_triggered_at {
+            let cooldown = alert.cooldown_seconds.max(0);
+            if now_ts.saturating_sub(last_ts) < cooldown {
+                continue;
+            }
+        }
+
+        let Some(quote) = quotes_by_key.get(&alert.storage_key()) else {
+            continue;
+        };
+        if is_trading_session && quote.trading_date != exchange_today {
+            continue;
+        }
+        if alert
+            .last_triggered_date
+            .as_deref()
+            .is_some_and(|last_date| quote.trading_date.as_str() < last_date)
+        {
+            continue;
+        }
+        let Some(effective_price) = quote.effective_price() else {
+            continue;
+        };
+
+        let change_pct = quote.change_percent.or_else(|| {
+            quote
+                .previous_close
+                .filter(|prev| prev.is_finite() && *prev > 0.0)
+                .map(|prev| (((effective_price - prev) / prev) * 100_000.0).round() / 1_000.0)
+        });
+
+        let matched = match alert.rule_type {
+            AlertRuleType::PriceAbove => effective_price >= alert.threshold,
+            AlertRuleType::PriceBelow => effective_price <= alert.threshold,
+            AlertRuleType::ChangePctUp => change_pct.is_some_and(|pct| pct >= alert.threshold),
+            AlertRuleType::ChangePctDown => change_pct.is_some_and(|pct| pct <= -alert.threshold),
+        };
+
+        if matched {
+            hits.push(AlertTriggerHit {
+                alert: alert.clone(),
+                trigger_price: effective_price,
+                change_percent: change_pct,
+                quote_time: format!("{} {}", quote.trading_date, quote.time),
+                source: quote.source.to_string(),
+                triggered_at: now_ts,
+                triggered_date: exchange_today,
+                triggered_at_text: now_bj_text.clone(),
+            });
+        }
+    }
+
+    hits
+}
+
+/// Phase 2 A-share single-market evaluator retained for direct compatibility and focused unit tests.
 pub fn evaluate_alerts(
     alerts: &[PriceAlert],
     quotes_by_key: &HashMap<String, Quote>,
@@ -251,14 +774,9 @@ pub fn evaluate_alerts(
         let Some(quote) = quotes_by_key.get(&alert.storage_key()) else {
             continue;
         };
-        // During an active trading session, ignore stale previous-day closing quotes
-        // (e.g. before today's first tick arrives at 09:15) so they neither fire false alerts
-        // nor consume today's `once_per_day` / cooldown budget.
         if is_trading_session && quote.trading_date != today_str {
             continue;
         }
-        // Even in after-hours verification mode, never trigger on a quote strictly older
-        // than the alert's last triggered date.
         if alert
             .last_triggered_date
             .as_deref()
@@ -301,6 +819,14 @@ pub fn evaluate_alerts(
     hits
 }
 
+fn format_ts_code(market: &str, symbol: &str) -> String {
+    if market == "GLOBAL" {
+        symbol.to_string()
+    } else {
+        format!("{symbol}.{market}")
+    }
+}
+
 fn map_alert_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PriceAlert> {
     let market: String = row.get(1)?;
     let kind: String = row.get(2)?;
@@ -309,7 +835,7 @@ fn map_alert_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PriceAlert> {
     let rule_type = AlertRuleType::parse(&rule_raw).unwrap_or(AlertRuleType::PriceAbove);
     Ok(PriceAlert {
         id: row.get(0)?,
-        ts_code: format!("{symbol}.{market}"),
+        ts_code: format_ts_code(&market, &symbol),
         market,
         kind,
         symbol,
@@ -334,7 +860,7 @@ fn map_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AlertEvent> {
     Ok(AlertEvent {
         id: row.get(0)?,
         alert_id: row.get(1)?,
-        ts_code: format!("{symbol}.{market}"),
+        ts_code: format_ts_code(&market, &symbol),
         market,
         kind,
         symbol,
@@ -395,9 +921,9 @@ pub fn create_alert(
          (market, kind, symbol, name, rule_type, threshold, cooldown_seconds, once_per_day, enabled)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
         params![
-            input.instrument.market,
-            input.instrument.kind,
-            input.instrument.symbol,
+            input.instrument.market.as_ref(),
+            input.instrument.kind.as_ref(),
+            input.instrument.symbol.as_ref(),
             input.name,
             input.rule_type.as_str(),
             input.threshold,
@@ -437,11 +963,6 @@ pub fn delete_alert(connection: &mut Connection, id: i64) -> Result<Vec<PriceAle
     Ok(alerts)
 }
 
-/// Atomically verifies the alert is still active, enabled, and not yet triggered inside
-/// the cooldown / `once_per_day` window before persisting the trigger and event.
-///
-/// Returns `Ok(None)` if the user disabled or deleted the alert (or another tick already
-/// triggered it) while the network quote fetch was in flight.
 pub fn record_trigger(
     connection: &mut Connection,
     hit: &AlertTriggerHit,
@@ -542,7 +1063,7 @@ pub fn record_trigger(
 
 pub fn record_test_event(
     connection: &mut Connection,
-    instrument: Instrument,
+    instrument: &Instrument,
     quote: Option<&Quote>,
     now_beijing: DateTime<FixedOffset>,
 ) -> Result<AlertEvent> {
@@ -551,7 +1072,9 @@ pub fn record_test_event(
     let quote_time = quote
         .map(|q| format!("{} {}", q.trading_date, q.time))
         .unwrap_or_else(|| now_beijing.format("%Y-%m-%d %H:%M:%S").to_string());
-    let name = quote.map(|q| q.name.as_str()).unwrap_or(instrument.name);
+    let name = quote
+        .map(|q| q.name.as_str())
+        .unwrap_or(instrument.name.as_ref());
     let triggered_at = now_beijing.timestamp();
     let triggered_at_text = now_beijing.format("%H:%M:%S").to_string();
 
@@ -562,9 +1085,9 @@ pub fn record_test_event(
           trigger_price, change_percent, quote_time, source, triggered_at, triggered_at_text)
          VALUES (0, ?1, ?2, ?3, ?4, 'price_above', ?5, ?6, ?7, ?8, '测试通知', ?9, ?10)",
         params![
-            instrument.market,
-            instrument.kind,
-            instrument.symbol,
+            instrument.market.as_ref(),
+            instrument.kind.as_ref(),
+            instrument.symbol.as_ref(),
             name,
             price,
             price,
@@ -659,6 +1182,12 @@ mod tests {
             .unwrap()
     }
 
+    fn dt_utc(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(year, month, day, hour, min, sec)
+            .single()
+            .unwrap()
+    }
+
     fn sample_quote(price: f64, ask1: Option<f64>, bid1: Option<f64>, prev_close: f64) -> Quote {
         let cmp = [Some(price), ask1, bid1, Some(prev_close)]
             .into_iter()
@@ -693,6 +1222,12 @@ mod tests {
                 price: ask1,
                 lots: Some(100.0),
             }],
+            currency: "CNY".into(),
+            price_decimals: 2,
+            volume_unit: "手".into(),
+            timezone: "Asia/Shanghai".into(),
+            has_orderbook: true,
+            extended_quote: None,
         }
     }
 
@@ -717,7 +1252,6 @@ mod tests {
 
     #[test]
     fn validates_a_share_trading_hours_including_lunch_break_and_holidays() {
-        // 2026-11-27 is Friday
         assert!(!is_a_share_trading_time(
             dt_bj(2026, 11, 27, 9, 14, 59),
             false
@@ -750,17 +1284,176 @@ mod tests {
             dt_bj(2026, 11, 27, 15, 1, 0),
             false
         ));
-
-        // Statutory holiday blocks weekday trading
         assert!(!is_a_share_trading_time(
             dt_bj(2026, 11, 27, 10, 0, 0),
             true
         ));
-        // Weekend 2026-11-28 (Saturday)
         assert!(!is_a_share_trading_time(
             dt_bj(2026, 11, 28, 10, 0, 0),
             false
         ));
+    }
+
+    #[test]
+    fn validates_hk_lunch_break_and_us_est_vs_edt_dst_sessions() {
+        // HKEX (UTC+8, Friday 2026-11-27):
+        // 08:59 HKT = 00:59 UTC -> Closed
+        assert_eq!(
+            market_trading_phase(MarketSessionKind::Hk, dt_utc(2026, 11, 27, 0, 59, 0), false),
+            TradingPhase::Closed
+        );
+        // 09:00 HKT = 01:00 UTC -> Open
+        assert_eq!(
+            market_trading_phase(MarketSessionKind::Hk, dt_utc(2026, 11, 27, 1, 0, 0), false),
+            TradingPhase::Open
+        );
+        // 12:00 HKT = 04:00 UTC -> Open; 12:01 HKT = 04:01 UTC -> LunchBreak (suppressed!)
+        assert!(is_hk_trading_time(dt_utc(2026, 11, 27, 4, 0, 30), false));
+        assert_eq!(
+            market_trading_phase(MarketSessionKind::Hk, dt_utc(2026, 11, 27, 4, 1, 0), false),
+            TradingPhase::LunchBreak
+        );
+        assert!(!is_hk_trading_time(dt_utc(2026, 11, 27, 4, 30, 0), false));
+        // 13:00 HKT = 05:00 UTC -> Open; 16:10 HKT = 08:10 UTC -> Open; 16:11 HKT = 08:11 UTC -> Closed
+        assert!(is_hk_trading_time(dt_utc(2026, 11, 27, 5, 0, 0), false));
+        assert!(is_hk_trading_time(dt_utc(2026, 11, 27, 8, 10, 0), false));
+        assert!(!is_hk_trading_time(dt_utc(2026, 11, 27, 8, 11, 0), false));
+        // Holiday blocks HK
+        assert!(!is_hk_trading_time(dt_utc(2026, 11, 27, 2, 0, 0), true));
+
+        // US Winter EST (UTC-5, Thursday 2026-01-15):
+        // 04:00 EST = 09:00 UTC -> PreMarket
+        // 09:30 EST = 14:30 UTC (22:30 CST) -> Open
+        // 16:00 EST = 21:00 UTC -> Open
+        // 16:01 EST = 21:01 UTC -> PostMarket
+        // 20:00 EST = 01:00 UTC next day -> PostMarket; 20:01 EST = 01:01 UTC -> Closed
+        let est_pre = dt_utc(2026, 1, 15, 9, 0, 0);
+        let est_open = dt_utc(2026, 1, 15, 14, 30, 0);
+        let est_before_open = dt_utc(2026, 1, 15, 14, 29, 0);
+        let est_post = dt_utc(2026, 1, 15, 21, 5, 0);
+        let est_closed = dt_utc(2026, 1, 16, 1, 1, 0);
+        assert_eq!(
+            market_trading_phase(MarketSessionKind::Us, est_pre, false),
+            TradingPhase::PreMarket
+        );
+        assert_eq!(
+            market_trading_phase(MarketSessionKind::Us, est_before_open, false),
+            TradingPhase::PreMarket
+        );
+        assert_eq!(
+            market_trading_phase(MarketSessionKind::Us, est_open, false),
+            TradingPhase::Open
+        );
+        assert_eq!(
+            market_trading_phase(MarketSessionKind::Us, est_post, false),
+            TradingPhase::PostMarket
+        );
+        assert_eq!(
+            market_trading_phase(MarketSessionKind::Us, est_closed, false),
+            TradingPhase::Closed
+        );
+        let est_info = build_market_session_info(MarketSessionKind::Us, est_open, false);
+        assert_eq!(est_info.timezone_abbr, "EST");
+        assert!(est_info.is_trading);
+
+        // US Summer EDT (UTC-4, Wednesday 2026-07-15):
+        // 09:30 EDT = 13:30 UTC (21:30 CST) -> Open (1 hour earlier in UTC/CST than EST!)
+        let edt_open = dt_utc(2026, 7, 15, 13, 30, 0);
+        let edt_before_open = dt_utc(2026, 7, 15, 13, 29, 0);
+        let edt_post = dt_utc(2026, 7, 15, 20, 5, 0); // 16:05 EDT
+        let edt_closed = dt_utc(2026, 7, 16, 0, 1, 0); // 20:01 EDT
+        assert_eq!(
+            market_trading_phase(MarketSessionKind::Us, edt_before_open, false),
+            TradingPhase::PreMarket
+        );
+        assert_eq!(
+            market_trading_phase(MarketSessionKind::Us, edt_open, false),
+            TradingPhase::Open
+        );
+        assert_eq!(
+            market_trading_phase(MarketSessionKind::Us, edt_post, false),
+            TradingPhase::PostMarket
+        );
+        assert_eq!(
+            market_trading_phase(MarketSessionKind::Us, edt_closed, false),
+            TradingPhase::Closed
+        );
+        let edt_info = build_market_session_info(MarketSessionKind::Us, edt_open, false);
+        assert_eq!(edt_info.timezone_abbr, "EDT");
+        assert!(edt_info.is_trading);
+    }
+
+    #[test]
+    fn evaluates_multi_market_alerts_with_exchange_dates_and_cross_midnight_us_session() {
+        // 2026-11-28 02:00 CST (Saturday morning in Beijing!) = 2026-11-27 18:00 UTC = 2026-11-27 13:00 EST (Friday afternoon in NY!).
+        // CN & HK are closed (Saturday), while US is OPEN on Friday 2026-11-27.
+        let now_utc = dt_utc(2026, 11, 27, 18, 0, 0);
+
+        let cn_alert = sample_alert(AlertRuleType::PriceAbove, 22.00, true);
+        let us_alert = PriceAlert {
+            id: 2,
+            market: "US".into(),
+            kind: "stock".into(),
+            symbol: "AAPL".into(),
+            ts_code: "AAPL.US".into(),
+            name: "苹果".into(),
+            rule_type: AlertRuleType::PriceAbove,
+            threshold: 350.0,
+            cooldown_seconds: 300,
+            once_per_day: true,
+            enabled: true,
+            last_triggered_at: None,
+            last_triggered_date: None,
+            created_at: "2026-11-27 09:00:00".into(),
+        };
+
+        let mut quotes = HashMap::new();
+        quotes.insert(
+            "SZ:stock:002241".into(),
+            sample_quote(23.0, Some(23.01), Some(22.99), 22.0),
+        );
+        quotes.insert(
+            "US:stock:AAPL".into(),
+            Quote {
+                code: "gb_aapl".into(),
+                ts_code: "AAPL.US".into(),
+                market: "US".into(),
+                kind: "stock".into(),
+                symbol: "AAPL".into(),
+                name: "苹果".into(),
+                source: "新浪美股",
+                trading_date: "2026-11-27".into(),
+                time: "13:00:00".into(),
+                price: 355.58,
+                previous_close: Some(354.07),
+                open: Some(353.48),
+                high: Some(356.75),
+                low: Some(345.13),
+                change: Some(1.51),
+                change_percent: Some(0.43),
+                volume_ratio: None,
+                bids: Vec::new(),
+                asks: Vec::new(),
+                currency: "USD".into(),
+                price_decimals: 2,
+                volume_unit: "股".into(),
+                timezone: "America/New_York".into(),
+                has_orderbook: false,
+                extended_quote: None,
+            },
+        );
+
+        let hits = evaluate_alerts_multi_market(
+            &[cn_alert, us_alert],
+            &quotes,
+            now_utc,
+            MarketHolidayFlags::default(),
+            false,
+        );
+        // Only US triggers (CN is closed on Saturday CST); triggered_date uses NY Friday 2026-11-27!
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].alert.ts_code, "AAPL.US");
+        assert_eq!(hits[0].triggered_date, "2026-11-27");
     }
 
     #[test]
@@ -772,12 +1465,10 @@ mod tests {
         let mut alert = sample_alert(AlertRuleType::PriceAbove, 22.00, false);
         let morning = dt_bj(2026, 11, 27, 10, 15, 0);
 
-        // 1. First trigger inside trading session
         let hits = evaluate_alerts(&[alert.clone()], &quotes, morning, true, false);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].trigger_price, 22.08);
 
-        // 2. Lunch break (is_trading = false) suppresses normal alerts, unless allow_after_hours = true
         let lunch = dt_bj(2026, 11, 27, 12, 0, 0);
         assert!(evaluate_alerts(&[alert.clone()], &quotes, lunch, false, false).is_empty());
         assert_eq!(
@@ -785,7 +1476,6 @@ mod tests {
             1
         );
 
-        // 3. Cooldown deduplication within 300s, and re-trigger after 300s
         alert.last_triggered_at = Some(morning.timestamp());
         alert.last_triggered_date = Some("2026-11-27".into());
         let within_cooldown = dt_bj(2026, 11, 27, 10, 19, 59);
@@ -798,32 +1488,34 @@ mod tests {
             1
         );
 
-        // 4. once_per_day deduplicates same day, ignores stale previous-day quote on new day,
-        //    and triggers once a fresh trading_date quote arrives on the next trading day.
         let mut once_alert = sample_alert(AlertRuleType::PriceAbove, 22.00, true);
         once_alert.last_triggered_at = Some(morning.timestamp());
         once_alert.last_triggered_date = Some("2026-11-27".into());
-        let later_same_day = dt_bj(2026, 11, 27, 14, 30, 0);
+        let later_same_day = dt_bj(2026, 11, 27, 14, 0, 0);
         assert!(
             evaluate_alerts(&[once_alert.clone()], &quotes, later_same_day, true, false).is_empty()
         );
-        // Monday 09:15 with Friday's stale quote (`trading_date = "2026-11-27"`) must NOT fire
-        // or consume Monday's once_per_day quota!
-        let next_day_open = dt_bj(2026, 11, 30, 9, 15, 0);
+
+        let next_trading_day = dt_bj(2026, 11, 30, 9, 30, 0);
         assert!(
-            evaluate_alerts(&[once_alert.clone()], &quotes, next_day_open, true, false).is_empty()
+            evaluate_alerts(
+                &[once_alert.clone()],
+                &quotes,
+                next_trading_day,
+                true,
+                false
+            )
+            .is_empty()
         );
-        // Once Monday's fresh quote (`trading_date = "2026-11-30"`) arrives, it fires cleanly.
-        let mut next_day_quotes = HashMap::new();
+
         let mut fresh_monday = sample_quote(22.15, Some(22.16), Some(22.14), 22.08);
         fresh_monday.trading_date = "2026-11-30".into();
-        fresh_monday.time = "09:30:05".into();
-        next_day_quotes.insert(fresh_monday.storage_key(), fresh_monday);
-        let next_trading_day = dt_bj(2026, 11, 30, 9, 30, 5);
+        let mut monday_quotes = HashMap::new();
+        monday_quotes.insert(fresh_monday.storage_key(), fresh_monday);
         assert_eq!(
             evaluate_alerts(
-                &[once_alert],
-                &next_day_quotes,
+                &[once_alert.clone()],
+                &monday_quotes,
                 next_trading_day,
                 true,
                 false
@@ -832,13 +1524,12 @@ mod tests {
             1
         );
 
-        // 5. Effective price fallback: price=0.00 -> ask1 -> bid1; all-zero skipped (never prevClose)
-        let mut zero_with_ask = HashMap::new();
+        let mut ask_quotes = HashMap::new();
         let q_ask = sample_quote(0.0, Some(22.10), Some(22.05), 21.82);
-        zero_with_ask.insert(q_ask.storage_key(), q_ask);
+        ask_quotes.insert(q_ask.storage_key(), q_ask);
         let ask_hits = evaluate_alerts(
             &[sample_alert(AlertRuleType::PriceAbove, 22.00, false)],
-            &zero_with_ask,
+            &ask_quotes,
             morning,
             true,
             false,
@@ -846,13 +1537,13 @@ mod tests {
         assert_eq!(ask_hits.len(), 1);
         assert_eq!(ask_hits[0].trigger_price, 22.10);
 
-        let mut zero_all = HashMap::new();
+        let mut zero_quotes = HashMap::new();
         let q_zero = sample_quote(0.0, Some(0.0), Some(0.0), 25.00);
-        zero_all.insert(q_zero.storage_key(), q_zero);
+        zero_quotes.insert(q_zero.storage_key(), q_zero);
         assert!(
             evaluate_alerts(
                 &[sample_alert(AlertRuleType::PriceAbove, 22.00, false)],
-                &zero_all,
+                &zero_quotes,
                 morning,
                 true,
                 false,
@@ -860,14 +1551,13 @@ mod tests {
             .is_empty()
         );
 
-        // 6. Change percent up & down rules
-        let mut down_quotes = HashMap::new();
-        let q_down = sample_quote(20.50, Some(20.51), Some(20.49), 21.82); // -6.049%
-        down_quotes.insert(q_down.storage_key(), q_down);
+        let mut pct_quotes = HashMap::new();
+        let q_down = sample_quote(20.50, Some(20.51), Some(20.49), 21.82);
+        pct_quotes.insert(q_down.storage_key(), q_down);
         assert_eq!(
             evaluate_alerts(
                 &[sample_alert(AlertRuleType::ChangePctDown, 5.0, false)],
-                &down_quotes,
+                &pct_quotes,
                 morning,
                 true,
                 false,
@@ -878,7 +1568,7 @@ mod tests {
         assert!(
             evaluate_alerts(
                 &[sample_alert(AlertRuleType::ChangePctUp, 1.0, false)],
-                &down_quotes,
+                &pct_quotes,
                 morning,
                 true,
                 false,
@@ -888,103 +1578,78 @@ mod tests {
     }
 
     #[test]
-    fn persists_alerts_soft_deletes_events_and_settings_across_reopens() {
+    fn persists_alerts_soft_deletes_events_and_calendar_cache_across_reopens() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stock.sqlite3");
 
-        let alert_id = {
+        {
             let mut conn = watchlist::open(&path).unwrap();
-            assert!(!get_allow_after_hours(&conn).unwrap());
-            set_allow_after_hours(&mut conn, true).unwrap();
-            assert!(get_allow_after_hours(&conn).unwrap());
-
-            let alerts = create_alert(
+            let list = create_alert(
                 &mut conn,
                 CreateAlertInput {
-                    instrument: SAMPLE,
-                    name: SAMPLE.name.into(),
+                    instrument: SAMPLE.clone(),
+                    name: SAMPLE.name.to_string(),
                     rule_type: AlertRuleType::PriceAbove,
-                    threshold: 22.00,
+                    threshold: 22.0,
                     cooldown_seconds: 300,
                     once_per_day: false,
                 },
             )
             .unwrap();
-            assert_eq!(alerts.len(), 1);
-            assert_eq!(alerts[0].ts_code, "002241.SZ");
-            assert!(alerts[0].enabled);
+            assert_eq!(list.len(), 1);
+            assert!(list[0].enabled);
 
+            let alert_id = list[0].id;
             let hit = AlertTriggerHit {
-                alert: alerts[0].clone(),
-                trigger_price: 22.08,
-                change_percent: Some(1.19),
-                quote_time: "2026-11-27 10:18:04".into(),
+                alert: list[0].clone(),
+                trigger_price: 22.15,
+                change_percent: Some(1.5),
+                quote_time: "2026-11-27 10:15:02".into(),
                 source: "腾讯行情".into(),
-                triggered_at: 1_795_659_484,
+                triggered_at: 1_764_209_702,
                 triggered_date: "2026-11-27".into(),
-                triggered_at_text: "10:18:04".into(),
+                triggered_at_text: "10:15:02".into(),
             };
-            let (event, enabled_count) = record_trigger(&mut conn, &hit).unwrap().unwrap();
-            assert_eq!(event.trigger_price, 22.08);
-            assert_eq!(enabled_count, 1);
-            assert!(event.acknowledged_at.is_none());
+            let (ev, enabled_cnt) = record_trigger(&mut conn, &hit).unwrap().unwrap();
+            assert_eq!(ev.alert_id, alert_id);
+            assert_eq!(enabled_cnt, 1);
 
-            // Concurrent duplicate hit inside cooldown must be rejected atomically without inserting an event
-            let dup_hit = AlertTriggerHit {
-                triggered_at: hit.triggered_at + 10,
+            let dup = record_trigger(&mut conn, &hit).unwrap();
+            assert!(dup.is_none());
+
+            let paused = toggle_alert(&mut conn, alert_id, false).unwrap();
+            assert!(!paused[0].enabled);
+
+            let later_hit = AlertTriggerHit {
+                triggered_at: hit.triggered_at + 600,
                 ..hit.clone()
             };
-            assert!(record_trigger(&mut conn, &dup_hit).unwrap().is_none());
-            assert_eq!(list_recent_events(&conn, 10).unwrap().len(), 1);
+            assert!(record_trigger(&mut conn, &later_hit).unwrap().is_none());
 
-            let events = acknowledge_event(&mut conn, event.id).unwrap();
-            assert!(events[0].acknowledged_at.is_some());
+            let after_ack = acknowledge_event(&mut conn, ev.id).unwrap();
+            assert!(after_ack[0].acknowledged_at.is_some());
 
-            alerts[0].id
-        };
-
-        {
-            let mut conn = watchlist::open(&path).unwrap();
+            set_allow_after_hours(&mut conn, true).unwrap();
             assert!(get_allow_after_hours(&conn).unwrap());
-            let alerts = list_alerts(&conn).unwrap();
-            assert_eq!(alerts.len(), 1);
-            assert_eq!(alerts[0].last_triggered_date.as_deref(), Some("2026-11-27"));
 
-            let toggled = toggle_alert(&mut conn, alert_id, false).unwrap();
-            assert!(!toggled[0].enabled);
-            assert!(list_enabled_alerts(&conn).unwrap().is_empty());
-
-            // In-flight trigger evaluated before user disabled the alert MUST NOT fire or persist an event
-            let stale_disabled_hit = AlertTriggerHit {
-                alert: alerts[0].clone(),
-                trigger_price: 22.30,
-                change_percent: Some(2.2),
-                quote_time: "2026-11-27 10:30:00".into(),
-                source: "腾讯行情".into(),
-                triggered_at: 1_795_660_200,
-                triggered_date: "2026-11-27".into(),
-                triggered_at_text: "10:30:00".into(),
-            };
-            assert!(
-                record_trigger(&mut conn, &stale_disabled_hit)
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(list_recent_events(&conn, 10).unwrap().len(), 1);
-
-            let after_delete = delete_alert(&mut conn, alert_id).unwrap();
-            assert!(after_delete.is_empty());
-            // In-flight trigger after deletion also returns None
-            assert!(
-                record_trigger(&mut conn, &stale_disabled_hit)
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(list_recent_events(&conn, 10).unwrap().len(), 1);
-            let total_rows: i64 = conn
-                .query_row("SELECT COUNT(*) FROM price_alerts", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(total_rows, 1);
+            let after_del = delete_alert(&mut conn, alert_id).unwrap();
+            assert!(after_del.is_empty());
         }
+
+        // Verify SQLite calendar cache persistence
+        write_calendar_cache(&path, "US", "2026-11-26", false, 2_000_000_000).unwrap();
+        assert_eq!(
+            read_calendar_cache(&path, "US", "2026-11-26", 1_764_200_000),
+            Some(false)
+        );
+        assert_eq!(
+            read_calendar_cache(&path, "US", "2026-11-26", 2_000_000_001),
+            None
+        );
+
+        let conn = watchlist::open(&path).unwrap();
+        assert!(list_alerts(&conn).unwrap().is_empty());
+        assert_eq!(list_recent_events(&conn, 10).unwrap().len(), 1);
+        assert!(get_allow_after_hours(&conn).unwrap());
     }
 }

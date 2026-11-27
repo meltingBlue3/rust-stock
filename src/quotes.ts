@@ -1,4 +1,26 @@
-import type { AlertRuleType, Instrument, Quote } from "./types.ts";
+import type {
+  Adjust,
+  AlertRuleType,
+  AllMarketSessions,
+  ExtendedQuote,
+  Instrument,
+  MarketSessionInfo,
+  Quote,
+} from "./types.ts";
+
+export type WatchlistFilter = "ALL" | "CN" | "HK" | "US" | "IDX" | "ETF";
+
+export const WATCHLIST_FILTERS: ReadonlyArray<{
+  value: WatchlistFilter;
+  label: string;
+}> = [
+  { value: "ALL", label: "全部" },
+  { value: "CN", label: "沪深北" },
+  { value: "HK", label: "港股" },
+  { value: "US", label: "美股" },
+  { value: "IDX", label: "指数" },
+  { value: "ETF", label: "ETF" },
+];
 
 export type QuoteEntry = {
   quote: Quote;
@@ -14,6 +36,7 @@ export type QuotesStore = {
   lastRefreshAt: string | null;
   lastRefreshError: string | null;
   tradingSession: boolean;
+  marketSessions: AllMarketSessions | null;
 };
 
 export function instrumentKey(
@@ -25,7 +48,265 @@ export function instrumentKey(
 export function instrumentDisplayCode(
   item: Pick<Instrument, "market" | "symbol">,
 ): string {
-  return `${item.symbol}.${item.market.toUpperCase()}`;
+  const m = item.market.toUpperCase();
+  if (m === "GLOBAL") {
+    return item.symbol;
+  }
+  return `${item.symbol}.${m}`;
+}
+
+export function matchesWatchlistFilter(
+  item: Pick<Instrument, "market" | "kind">,
+  filter: WatchlistFilter,
+): boolean {
+  if (filter === "ALL") return true;
+  const m = item.market.toUpperCase();
+  const k = item.kind.toLowerCase();
+  switch (filter) {
+    case "IDX":
+      return k === "index";
+    case "ETF":
+      return k === "etf";
+    case "CN":
+      return k === "stock" && (m === "SH" || m === "SZ" || m === "BJ");
+    case "HK":
+      return k === "stock" && m === "HK";
+    case "US":
+      return k === "stock" && m === "US";
+  }
+}
+
+export function instrumentCurrency(
+  item: Pick<Instrument, "market" | "kind" | "currency">,
+): string {
+  if (item.currency !== undefined) return item.currency;
+  if (item.kind === "index") return "";
+  switch (item.market.toUpperCase()) {
+    case "SH":
+    case "SZ":
+    case "BJ":
+      return "CNY";
+    case "HK":
+      return "HKD";
+    case "US":
+      return "USD";
+    default:
+      return "";
+  }
+}
+
+export function currencyPrefix(currency: string): string {
+  switch (currency.toUpperCase()) {
+    case "CNY":
+      return "¥";
+    case "HKD":
+      return "HK$";
+    case "USD":
+      return "$";
+    default:
+      return "";
+  }
+}
+
+export function currencyUnitLabel(currency: string): string {
+  switch (currency.toUpperCase()) {
+    case "CNY":
+      return "元";
+    case "HKD":
+      return "HK$";
+    case "USD":
+      return "USD";
+    default:
+      return "点";
+  }
+}
+
+export function instrumentPriceDecimals(
+  item: Pick<Instrument, "kind" | "priceDecimals">,
+  quote?: Pick<Quote, "priceDecimals"> | null,
+): number {
+  if (quote?.priceDecimals !== undefined) return quote.priceDecimals;
+  if (item.priceDecimals !== undefined) return item.priceDecimals;
+  return item.kind === "etf" ? 3 : 2;
+}
+
+export function instrumentHasOrderbook(
+  item: Pick<Instrument, "market" | "kind">,
+  quote?: Pick<Quote, "hasOrderbook"> | null,
+): boolean {
+  if (quote?.hasOrderbook !== undefined) return quote.hasOrderbook;
+  const m = item.market.toUpperCase();
+  return (
+    (m === "SH" || m === "SZ" || m === "BJ") &&
+    (item.kind === "stock" || item.kind === "etf")
+  );
+}
+
+export function instrumentDefaultAdjust(
+  item: Pick<Instrument, "market" | "kind">,
+): Adjust {
+  const m = item.market.toUpperCase();
+  if (
+    item.kind === "etf" ||
+    item.kind === "index" ||
+    m === "HK" ||
+    m === "US" ||
+    m === "CSI" ||
+    m === "GLOBAL"
+  ) {
+    return "none";
+  }
+  return "qfq";
+}
+
+export function instrumentHidesAdjust(
+  item: Pick<Instrument, "kind">,
+): boolean {
+  return item.kind === "etf" || item.kind === "index";
+}
+
+export function formatMoneyPrice(
+  value: number | null | undefined,
+  currency: string,
+  decimals = 2,
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return "—";
+  }
+  const formatted = new Intl.NumberFormat("zh-CN", {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  }).format(value);
+  const prefix = currencyPrefix(currency);
+  return prefix ? `${prefix}${formatted}` : formatted;
+}
+
+export function formatExtendedHoursSummary(
+  ext: ExtendedQuote,
+  decimals = 2,
+): string {
+  const priceStr = `$${ext.price.toFixed(decimals)}`;
+  const pctStr =
+    ext.changePercent !== null && Number.isFinite(ext.changePercent)
+      ? ` (${ext.changePercent > 0 ? "+" : ""}${ext.changePercent.toFixed(2)}%)`
+      : "";
+  const timeStr = ext.time.trim() ? ` · ${ext.time.trim()}` : "";
+  return `${ext.label} ${priceStr}${pctStr}${timeStr}`;
+}
+
+export function formatTimezoneLabel(
+  timezone?: string,
+  session?: MarketSessionInfo | null,
+): string {
+  switch (timezone) {
+    case "Asia/Shanghai":
+      return "CST (UTC+8)";
+    case "Asia/Hong_Kong":
+      return "HKT (UTC+8)";
+    case "America/New_York":
+      if (session?.timezoneAbbr === "EDT") return "EDT (UTC-4 夏令时)";
+      if (session?.timezoneAbbr === "EST") return "EST (UTC-5)";
+      return "ET (美东)";
+    case "Asia/Tokyo":
+      return "JST (UTC+9)";
+    case "Asia/Seoul":
+      return "KST (UTC+9)";
+    case "Europe/London":
+      return "London";
+    case "Europe/Berlin":
+      return "Berlin";
+    case "Europe/Paris":
+      return "Paris";
+    default:
+      return timezone || "CST (UTC+8)";
+  }
+}
+
+export function formatProvenanceTimezoneShort(
+  timezone?: string,
+  session?: MarketSessionInfo | null,
+): string {
+  switch (timezone) {
+    case "Asia/Shanghai":
+      return "北京";
+    case "Asia/Hong_Kong":
+      return "香港";
+    case "America/New_York":
+      return session?.timezoneAbbr || "美东";
+    case "Asia/Tokyo":
+      return "东京";
+    case "Asia/Seoul":
+      return "首尔";
+    case "Europe/London":
+      return "伦敦";
+    case "Europe/Berlin":
+      return "法兰克福";
+    case "Europe/Paris":
+      return "巴黎";
+    default:
+      return "北京";
+  }
+}
+
+export function selectMarketSessionForInstrument(
+  sessions: AllMarketSessions | null | undefined,
+  item: Pick<Instrument, "market" | "symbol"> | null | undefined,
+): MarketSessionInfo | null {
+  if (!sessions || !item) return null;
+  const m = item.market.toUpperCase();
+  if (m === "HK") return sessions.hk;
+  if (m === "US") return sessions.us;
+  if (m === "GLOBAL") {
+    const sym = item.symbol.toUpperCase();
+    if (sym === "100.HSI" || sym === "100.HSTECH" || sym === "100.HSCEI") {
+      return sessions.hk;
+    }
+    if (
+      sym === "100.DJIA" ||
+      sym === "100.SPX" ||
+      sym === "100.NDX" ||
+      sym === "100.IXIC"
+    ) {
+      return sessions.us;
+    }
+  }
+  return sessions.cn;
+}
+
+export function marketBadgeInfo(
+  item: Pick<Instrument, "market" | "kind">,
+): { short: string; full: string; cssClass: string } {
+  const m = item.market.toUpperCase();
+  const k = item.kind.toLowerCase();
+  if (k === "etf") {
+    return {
+      short: "ETF",
+      full: m === "SH" ? "沪市场内 ETF" : "深市场内 ETF",
+      cssClass: "etf",
+    };
+  }
+  if (k === "index") {
+    if (m === "CSI") return { short: "中证", full: "中证指数", cssClass: "idx" };
+    if (m === "GLOBAL") return { short: "海外", full: "海外指数", cssClass: "idx" };
+    if (m === "SH") return { short: "指数", full: "沪市指数", cssClass: "idx" };
+    if (m === "SZ") return { short: "指数", full: "深市指数", cssClass: "idx" };
+    if (m === "BJ") return { short: "指数", full: "北证指数", cssClass: "idx" };
+    return { short: "指数", full: "指数", cssClass: "idx" };
+  }
+  switch (m) {
+    case "SZ":
+      return { short: "深", full: "深市 A 股", cssClass: "sz" };
+    case "SH":
+      return { short: "沪", full: "沪市 A 股", cssClass: "sh" };
+    case "BJ":
+      return { short: "北", full: "北交所", cssClass: "bj" };
+    case "HK":
+      return { short: "港", full: "港股", cssClass: "hk" };
+    case "US":
+      return { short: "美", full: "美股", cssClass: "us" };
+    default:
+      return { short: m, full: m, cssClass: "sz" };
+  }
 }
 
 export function createEmptyQuotesStore(): QuotesStore {
@@ -36,6 +317,7 @@ export function createEmptyQuotesStore(): QuotesStore {
     lastRefreshAt: null,
     lastRefreshError: null,
     tradingSession: false,
+    marketSessions: null,
   };
 }
 
@@ -92,6 +374,7 @@ export function mergeQuoteBatch(
   requestedKeys: readonly string[],
   startedAt: number,
   partialError?: string | null,
+  marketSessions?: AllMarketSessions | null,
 ): QuotesStore {
   const nextByKey: Record<string, QuoteEntry> = { ...store.byKey };
   const returnedKeys = new Set<string>();
@@ -154,6 +437,7 @@ export function mergeQuoteBatch(
     lastRefreshAt: acceptedCount > 0 ? fetchedAt : store.lastRefreshAt,
     lastRefreshError: nextRefreshError,
     tradingSession,
+    marketSessions: marketSessions ?? store.marketSessions,
   };
 }
 
@@ -208,11 +492,23 @@ export function formatAlertRuleOperator(ruleType: AlertRuleType): string {
 export function formatAlertRuleThreshold(
   ruleType: AlertRuleType,
   threshold: number,
+  currency = "CNY",
+  decimals = 2,
 ): string {
   if (ruleType === "change_pct_up" || ruleType === "change_pct_down") {
     return `${formatAlertRuleOperator(ruleType)} ${threshold.toFixed(2)}%`;
   }
-  return `${formatAlertRuleOperator(ruleType)} ${threshold.toFixed(2)} 元`;
+  const op = formatAlertRuleOperator(ruleType);
+  switch (currency.toUpperCase()) {
+    case "HKD":
+      return `${op} HK$${threshold.toFixed(decimals)}`;
+    case "USD":
+      return `${op} $${threshold.toFixed(decimals)}`;
+    case "":
+      return `${op} ${threshold.toFixed(decimals)} 点`;
+    default:
+      return `${op} ${threshold.toFixed(decimals)} 元`;
+  }
 }
 
 export function formatAlertRuleLabel(ruleType: AlertRuleType): string {

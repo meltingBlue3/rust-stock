@@ -27,14 +27,28 @@ import {
   type KlineViewState,
 } from "./kline.ts";
 import {
+  WATCHLIST_FILTERS,
   createEmptyQuotesStore,
   formatAlertRuleThreshold,
+  formatExtendedHoursSummary,
+  formatMoneyPrice,
+  formatProvenanceTimezoneShort,
+  formatTimezoneLabel,
+  instrumentCurrency,
+  instrumentDefaultAdjust,
   instrumentDisplayCode,
+  instrumentHasOrderbook,
+  instrumentHidesAdjust,
   instrumentKey,
+  instrumentPriceDecimals,
+  marketBadgeInfo,
   markQuotesRefreshError,
+  matchesWatchlistFilter,
   mergeQuoteBatch,
   mergeQuoteSingle,
+  selectMarketSessionForInstrument,
   type QuotesStore,
+  type WatchlistFilter,
 } from "./quotes.ts";
 import type {
   Adjust,
@@ -65,37 +79,13 @@ function nowTimeString(): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-function marketLabel(market: string): string {
-  switch (market.toUpperCase()) {
-    case "SZ":
-      return "深市 A 股";
-    case "SH":
-      return "沪市 A 股";
-    case "BJ":
-      return "北交所";
-    default:
-      return market;
-  }
-}
-
-function marketShort(market: string): string {
-  switch (market.toUpperCase()) {
-    case "SZ":
-      return "深";
-    case "SH":
-      return "沪";
-    case "BJ":
-      return "北";
-    default:
-      return market;
-  }
-}
-
 function OrderBookPopover({
   quote,
+  priceDecimals,
   onClose,
 }: {
   quote: Quote;
+  priceDecimals: number;
   onClose: () => void;
 }) {
   const asksReversed = [...quote.asks]
@@ -140,7 +130,7 @@ function OrderBookPopover({
               <tr key={`ask-${index}`}>
                 <td>卖{levelNames[index]}</td>
                 <td className={`num price-cell ${priceDirection(level.price)}`}>
-                  {formatPrice(level.price)}
+                  {formatPrice(level.price, priceDecimals)}
                 </td>
                 <td className="num ob-bar-cell">
                   <span
@@ -160,10 +150,12 @@ function OrderBookPopover({
             <td colSpan={3}>
               现价{" "}
               <strong className={`num ${directionClass(quote.change)}`}>
-                {formatPrice(quote.price)}
+                {formatPrice(quote.price, priceDecimals)}
               </strong>{" "}
               · 昨收{" "}
-              <span className="num">{formatPrice(quote.previousClose)}</span>
+              <span className="num">
+                {formatPrice(quote.previousClose, priceDecimals)}
+              </span>
             </td>
           </tr>
           {quote.bids.map((level, index) => {
@@ -173,7 +165,7 @@ function OrderBookPopover({
               <tr key={`bid-${index}`}>
                 <td>买{levelNames[index]}</td>
                 <td className={`num price-cell ${priceDirection(level.price)}`}>
-                  {formatPrice(level.price)}
+                  {formatPrice(level.price, priceDecimals)}
                 </td>
                 <td className="num ob-bar-cell">
                   <span
@@ -242,6 +234,8 @@ function App() {
   const [kline, setKline] = useState<KlineViewState>(() =>
     createEmptyKlineState("qfq"),
   );
+  const [watchlistFilter, setWatchlistFilter] =
+    useState<WatchlistFilter>("ALL");
   const [watchlistWidth, setWatchlistWidth] = useState(264);
   const [resizingPane, setResizingPane] = useState(false);
 
@@ -258,18 +252,37 @@ function App() {
   const klineStateRef = useRef(kline);
   klineStateRef.current = kline;
   const activeCodeRef = useRef("");
+  const activeKeyRef = useRef("");
   const watchlistRef = useRef(watchlist);
   watchlistRef.current = watchlist;
   const alertsRef = useRef(alerts);
   alertsRef.current = alerts;
 
   const code = activeInstrument ? instrumentDisplayCode(activeInstrument) : "";
+  const activeKey = activeInstrument ? instrumentKey(activeInstrument) : "";
   activeCodeRef.current = code;
+  activeKeyRef.current = activeKey;
 
   const activeQuoteEntry = activeInstrument
-    ? quotesStore.byKey[instrumentKey(activeInstrument)]
+    ? quotesStore.byKey[activeKey]
     : undefined;
   const quote = activeQuoteEntry?.quote ?? null;
+  const activeCurrency = activeInstrument
+    ? instrumentCurrency(quote ?? activeInstrument)
+    : "CNY";
+  const activeDecimals = activeInstrument
+    ? instrumentPriceDecimals(activeInstrument, quote)
+    : 2;
+  const activeHasOrderbook = activeInstrument
+    ? instrumentHasOrderbook(activeInstrument, quote)
+    : false;
+  const activeBadge = activeInstrument
+    ? marketBadgeInfo(activeInstrument)
+    : null;
+  const activeSession = selectMarketSessionForInstrument(
+    quotesStore.marketSessions,
+    activeInstrument,
+  );
 
   const loadQuote = useCallback(async (input: string, selectionId: number) => {
     const reqId = ++quoteReqSeqRef.current;
@@ -304,11 +317,12 @@ function App() {
   const refreshWatchlistQuotesNow = useCallback(
     async (items: Instrument[]) => {
       if (items.length === 0) return;
-      const inputs = items.map((item) => instrumentDisplayCode(item));
       const requestedKeys = items.map((item) => instrumentKey(item));
       const startedAt = Date.now();
       try {
-        const quotes = await invoke<Quote[]>("quote_batch", { inputs });
+        const quotes = await invoke<Quote[]>("quote_batch", {
+          inputs: requestedKeys,
+        });
         setQuotesStore((prev) =>
           mergeQuoteBatch(
             prev,
@@ -331,6 +345,7 @@ function App() {
   const loadInitialKline = useCallback(
     async (
       input: string,
+      displayCode: string,
       adjust: Adjust,
       selectionId: number,
       pinnedSource?: string,
@@ -355,7 +370,7 @@ function App() {
       } catch (error) {
         if (!isCurrent()) return;
         setKline((prev) =>
-          applyInitialKlineFailure(prev, adjust, String(error), input),
+          applyInitialKlineFailure(prev, adjust, String(error), displayCode),
         );
       }
     },
@@ -364,9 +379,10 @@ function App() {
 
   const selectInstrument = useCallback(
     (target: Instrument, resolvedQuote?: { quote: Quote; startedAt: number }) => {
+      const targetKey = instrumentKey(target);
       const targetCode = instrumentDisplayCode(target);
       const selectionId = ++selectionSeqRef.current;
-      const adjust = klineStateRef.current.requestedAdjust;
+      const adjust = instrumentDefaultAdjust(target);
 
       setActiveInstrument(target);
       setOrderbookOpen(false);
@@ -386,9 +402,9 @@ function App() {
         );
         setQuoteBusy(false);
       } else {
-        void loadQuote(targetCode, selectionId);
+        void loadQuote(targetKey, selectionId);
       }
-      void loadInitialKline(targetCode, adjust, selectionId);
+      void loadInitialKline(targetKey, targetCode, adjust, selectionId);
     },
     [loadQuote, loadInitialKline],
   );
@@ -396,9 +412,10 @@ function App() {
   const loadEarlierKline = useCallback(async (origin: "drag" | "button") => {
     const current = klineStateRef.current;
     const loaded = current.loaded;
-    const currentCode = loaded?.code ?? activeCodeRef.current;
+    const requestInput =
+      activeKeyRef.current || loaded?.code || activeCodeRef.current;
     if (
-      !currentCode ||
+      !requestInput ||
       !loaded ||
       current.loadingInitial ||
       current.loadingMore ||
@@ -454,7 +471,7 @@ function App() {
 
     try {
       const page = await invoke<DailyKLinePage>("daily_kline", {
-        input: currentCode,
+        input: requestInput,
         adjust,
         limit: DEFAULT_PAGE_LIMIT,
         before: beforeDate,
@@ -493,11 +510,24 @@ function App() {
         setAlerts(result.alerts);
         setRecentEvents(result.recentEvents);
         setAllowAfterHoursAlerts(result.allowAfterHoursAlerts);
+        if (result.marketSessions) {
+          setQuotesStore((prev) => ({
+            ...prev,
+            marketSessions: result.marketSessions ?? prev.marketSessions,
+          }));
+        }
 
+        const initialKey = instrumentKey(result.instrument);
         const initialCode = instrumentDisplayCode(result.instrument);
+        const initialAdjust = instrumentDefaultAdjust(result.instrument);
         const selectionId = ++selectionSeqRef.current;
-        void loadQuote(initialCode, selectionId);
-        void loadInitialKline(initialCode, "qfq", selectionId);
+        void loadQuote(initialKey, selectionId);
+        void loadInitialKline(
+          initialKey,
+          initialCode,
+          initialAdjust,
+          selectionId,
+        );
         if (result.watchlist.length > 0) {
           void refreshWatchlistQuotesNow(result.watchlist);
         }
@@ -530,6 +560,7 @@ function App() {
               event.payload.requestedKeys,
               event.payload.startedAt,
               event.payload.partialError,
+              event.payload.marketSessions,
             ),
           );
         },
@@ -581,17 +612,19 @@ function App() {
       const unlistenFocus = await listen<FocusAlertPayload>(
         "focus-alert-instrument",
         async (event) => {
-          const { tsCode, eventId } = event.payload;
+          const { tsCode, instrumentKey: payloadKey, eventId } = event.payload;
           setCloseModalOpen(false);
           setAlertModalOpen(false);
 
           let target =
-            watchlistRef.current.find(
-              (item) => instrumentDisplayCode(item) === tsCode,
+            watchlistRef.current.find((item) =>
+              payloadKey
+                ? instrumentKey(item) === payloadKey
+                : instrumentDisplayCode(item) === tsCode,
             ) ?? null;
           if (!target) {
-            const matchedAlert = alertsRef.current.find(
-              (a) => a.tsCode === tsCode,
+            const matchedAlert = alertsRef.current.find((a) =>
+              payloadKey ? instrumentKey(a) === payloadKey : a.tsCode === tsCode,
             );
             if (matchedAlert) {
               target = {
@@ -605,7 +638,7 @@ function App() {
           if (!target) {
             try {
               const found = await invoke<Instrument[]>("search_instruments", {
-                query: tsCode,
+                query: payloadKey || tsCode,
                 limit: 1,
               });
               if (found.length > 0) {
@@ -765,46 +798,51 @@ function App() {
     () => new Set(watchlist.map((item) => instrumentKey(item))),
     [watchlist],
   );
-  const followed = activeInstrument
-    ? followedKeySet.has(instrumentKey(activeInstrument))
-    : false;
+  const followed = activeInstrument ? followedKeySet.has(activeKey) : false;
+
+  const filteredWatchlist = useMemo(
+    () =>
+      watchlist.filter((item) => matchesWatchlistFilter(item, watchlistFilter)),
+    [watchlist, watchlistFilter],
+  );
 
   const enabledAlertCount = useMemo(
     () => alerts.filter((a) => a.enabled).length,
     [alerts],
   );
-  const unackEventsByCode = useMemo(() => {
+  const unackEventsByKey = useMemo(() => {
     const map = new Map<string, AlertEvent>();
     for (const ev of recentEvents) {
-      if (ev.acknowledgedAt === null && !map.has(ev.tsCode)) {
-        map.set(ev.tsCode, ev);
+      const evKey = instrumentKey(ev);
+      if (ev.acknowledgedAt === null && !map.has(evKey)) {
+        map.set(evKey, ev);
       }
     }
     return map;
   }, [recentEvents]);
 
-  const activeAlertsForCode = useMemo(
-    () => alerts.filter((a) => a.tsCode === code),
-    [alerts, code],
+  const activeAlertsForInstrument = useMemo(
+    () => alerts.filter((a) => instrumentKey(a) === activeKey),
+    [alerts, activeKey],
   );
   const activeEnabledAlertsCount = useMemo(
-    () => activeAlertsForCode.filter((a) => a.enabled).length,
-    [activeAlertsForCode],
+    () => activeAlertsForInstrument.filter((a) => a.enabled).length,
+    [activeAlertsForInstrument],
   );
 
   const activeFocusEvent = useMemo(() => {
-    if (!code) return null;
+    if (!activeKey) return null;
     if (focusedAlertEventId !== null) {
       const exact = recentEvents.find(
         (ev) =>
           ev.id === focusedAlertEventId &&
-          ev.tsCode === code &&
+          instrumentKey(ev) === activeKey &&
           ev.acknowledgedAt === null,
       );
       if (exact) return exact;
     }
-    return unackEventsByCode.get(code) ?? null;
-  }, [code, focusedAlertEventId, recentEvents, unackEventsByCode]);
+    return unackEventsByKey.get(activeKey) ?? null;
+  }, [activeKey, focusedAlertEventId, recentEvents, unackEventsByKey]);
 
   function updateSearchQuery(input: string) {
     searchSubmitSeqRef.current += 1;
@@ -862,6 +900,10 @@ function App() {
         kind: nextQuote.kind,
         symbol: nextQuote.symbol,
         name: nextQuote.name,
+        currency: nextQuote.currency,
+        priceDecimals: nextQuote.priceDecimals,
+        volumeUnit: nextQuote.volumeUnit,
+        timezone: nextQuote.timezone,
       };
       updateSearchQuery("");
       selectInstrument(resolved, { quote: nextQuote, startedAt });
@@ -872,15 +914,21 @@ function App() {
     }
   }
 
-  function handleSelectInstrumentByCode(tsCode: string) {
+  function handleSelectInstrumentByCode(instrumentInput: string) {
     const fromWatch = watchlist.find(
-      (item) => instrumentDisplayCode(item) === tsCode,
+      (item) =>
+        instrumentKey(item) === instrumentInput ||
+        instrumentDisplayCode(item) === instrumentInput,
     );
     if (fromWatch) {
       selectInstrument(fromWatch);
       return;
     }
-    const fromAlert = alerts.find((item) => item.tsCode === tsCode);
+    const fromAlert = alerts.find(
+      (item) =>
+        instrumentKey(item) === instrumentInput ||
+        item.tsCode === instrumentInput,
+    );
     if (fromAlert) {
       selectInstrument({
         market: fromAlert.market,
@@ -891,7 +939,7 @@ function App() {
       return;
     }
     void invoke<Instrument[]>("search_instruments", {
-      query: tsCode,
+      query: instrumentInput,
       limit: 1,
     }).then((found) => {
       if (found.length > 0) selectInstrument(found[0]);
@@ -899,13 +947,13 @@ function App() {
   }
 
   async function handleToggleFollow() {
-    if (!workspaceReady || !activeInstrument || !code || watchBusy) return;
+    if (!workspaceReady || !activeInstrument || !activeKey || watchBusy) return;
     setQuoteError("");
     if (followed) {
       setWatchBusy("remove");
       try {
         const nextWatchlist = await invoke<Instrument[]>("unfollow_stock", {
-          input: code,
+          input: activeKey,
         });
         setWatchlist(nextWatchlist);
       } catch (error) {
@@ -919,7 +967,7 @@ function App() {
         const startedAt = Date.now();
         const result = await invoke<{ quote: Quote; watchlist: Instrument[] }>(
           "follow_stock",
-          { input: code },
+          { input: activeKey },
         );
         setQuotesStore((prev) =>
           mergeQuoteSingle(prev, result.quote, nowTimeString(), startedAt),
@@ -939,7 +987,7 @@ function App() {
     setQuoteError("");
     try {
       const nextWatchlist = await invoke<Instrument[]>("unfollow_stock", {
-        input: instrumentDisplayCode(item),
+        input: instrumentKey(item),
       });
       setWatchlist(nextWatchlist);
     } catch (error) {
@@ -950,8 +998,13 @@ function App() {
   }
 
   function handleAdjustChange(nextAdjust: Adjust) {
-    if (!code || nextAdjust === kline.requestedAdjust) return;
-    void loadInitialKline(code, nextAdjust, selectionSeqRef.current);
+    if (!activeKey || !code || nextAdjust === kline.requestedAdjust) return;
+    void loadInitialKline(
+      activeKey,
+      code,
+      nextAdjust,
+      selectionSeqRef.current,
+    );
   }
 
   async function handleCreateAlert(payload: CreateAlertPayload) {
@@ -968,7 +1021,12 @@ function App() {
       });
       setAlerts(nextAlerts);
       setAlertNotice(
-        `已启用 ${payload.input} 价位预警（${formatAlertRuleThreshold(payload.ruleType, payload.threshold)}）。`,
+        `已启用 ${code || payload.input} 价位预警（${formatAlertRuleThreshold(
+          payload.ruleType,
+          payload.threshold,
+          activeCurrency,
+          activeDecimals,
+        )}）。`,
       );
     } catch (error) {
       setAlertError(String(error));
@@ -1018,7 +1076,7 @@ function App() {
       setAlertNotice(
         next
           ? "已开启盘外验证模式：非交易时段也会按 5 秒周期评估价位预警。"
-          : "已恢复仅在 A 股交易时段评估常规价位预警。",
+          : "已恢复仅在各市场交易时段评估常规价位预警。",
       );
     } catch (error) {
       setAlertError(String(error));
@@ -1123,7 +1181,7 @@ function App() {
             <i />
           </span>
           <span className="brand-name">Rust Stock</span>
-          <span className="brand-scope">沪深 A 股看盘工作台</span>
+          <span className="brand-scope">多市场行情工作台</span>
         </div>
 
         <div className="search-wrap" ref={searchWrapRef}>
@@ -1148,7 +1206,7 @@ function App() {
               </svg>
               <input
                 ref={searchInputRef}
-                aria-label="搜索沪深 A 股代码、名称或拼音"
+                aria-label="搜索多市场股票、指数或 ETF 代码、名称或拼音"
                 value={query}
                 onFocus={() => {
                   if (currentSearchResults?.length) setSearchOpen(true);
@@ -1169,7 +1227,7 @@ function App() {
                     );
                   }
                 }}
-                placeholder="搜索沪深 A 股代码、名称或拼音，如 600519 / 茅台 / gzmt / 002241"
+                placeholder="搜索 A股 / 北交所 / 港美股 / 指数 / ETF，如 000001 / 02202 / 00700 / AAPL / 510300"
                 disabled={!workspaceReady}
               />
               {query ? (
@@ -1202,12 +1260,13 @@ function App() {
             <div
               className="search-dropdown"
               role="listbox"
-              aria-label="沪深 A 股搜索结果"
+              aria-label="多市场搜索结果"
             >
               {currentSearchResults.length > 0 ? (
                 currentSearchResults.map((item, idx) => {
                   const itemCode = instrumentDisplayCode(item);
                   const isFollowed = followedKeySet.has(instrumentKey(item));
+                  const badge = marketBadgeInfo(item);
                   return (
                     <button
                       key={instrumentKey(item)}
@@ -1219,10 +1278,8 @@ function App() {
                       onClick={() => selectSearchResult(item)}
                     >
                       <div className="search-opt-left">
-                        <span
-                          className={`watch-mkt ${item.market.toLowerCase()}`}
-                        >
-                          {marketShort(item.market)}
+                        <span className={`watch-mkt ${badge.cssClass}`}>
+                          {badge.short}
                         </span>
                         <span className="search-opt-name">{item.name}</span>
                         <span className="search-opt-code mono">{itemCode}</span>
@@ -1247,7 +1304,7 @@ function App() {
                 })
               ) : (
                 <div className="search-empty">
-                  未找到匹配的沪深 A 股（Phase 2 暂不含北交所/港股/美股）
+                  未找到匹配的股票、指数或 ETF（支持沪深北 A 股、港股、美股、指数及场内 ETF）
                 </div>
               )}
             </div>
@@ -1255,10 +1312,22 @@ function App() {
         </div>
 
         <div className="header-meta">
+          {activeSession ? (
+            <span
+              className={`header-session-pill ${activeSession.phase}`}
+              title={`${activeSession.market} 交易所当地时间 ${activeSession.exchangeDate} ${activeSession.localTime} (${activeSession.timezoneAbbr})`}
+            >
+              <span
+                className={`session-dot ${activeSession.phase}`}
+                aria-hidden="true"
+              />
+              <span>{activeSession.label}</span>
+            </span>
+          ) : null}
           <button
             type="button"
             className={`header-alert-pill ${
-              unackEventsByCode.size > 0
+              unackEventsByKey.size > 0
                 ? "triggered"
                 : enabledAlertCount > 0
                   ? "active"
@@ -1272,8 +1341,8 @@ function App() {
             }}
             title="打开价位预警管理面板"
           >
-            {unackEventsByCode.size > 0
-              ? `⚡ 预警：${unackEventsByCode.size} 条已触发`
+            {unackEventsByKey.size > 0
+              ? `⚡ 预警：${unackEventsByKey.size} 条已触发`
               : `🔔 预警：${enabledAlertCount} 条运行中`}
           </button>
           <button
@@ -1324,95 +1393,136 @@ function App() {
 
           {watchlist.length > 0 ? (
             <>
+              <div
+                className="mkt-filter-bar"
+                role="tablist"
+                aria-label="自选市场筛选"
+              >
+                {WATCHLIST_FILTERS.map((f) => (
+                  <button
+                    key={f.value}
+                    type="button"
+                    role="tab"
+                    aria-selected={watchlistFilter === f.value}
+                    className={`mkt-filter-btn ${watchlistFilter === f.value ? "active" : ""}`}
+                    onClick={() => setWatchlistFilter(f.value)}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
               <div className="watchlist-head-cols">
                 <span>名称 / 代码</span>
                 <span>最新价</span>
                 <span>涨跌幅</span>
               </div>
-              <div className="watchlist-body" role="list" aria-label="自选股票">
-                {watchlist.map((item) => {
-                  const key = instrumentKey(item);
-                  const itemCode = instrumentDisplayCode(item);
-                  const isActive = itemCode === code;
-                  const itemEntry = quotesStore.byKey[key];
-                  const itemQuote = itemEntry?.quote ?? null;
-                  const itemStale = Boolean(itemEntry?.staleError);
-                  const rowDir = directionClass(
-                    itemQuote?.changePercent ?? itemQuote?.change,
-                  );
-                  const itemEnabledAlerts = alerts.filter(
-                    (a) => a.enabled && a.tsCode === itemCode,
-                  ).length;
-                  const itemTriggered = unackEventsByCode.has(itemCode);
+              <div className="watchlist-body" role="list" aria-label="自选标的">
+                {filteredWatchlist.length > 0 ? (
+                  filteredWatchlist.map((item) => {
+                    const key = instrumentKey(item);
+                    const itemCode = instrumentDisplayCode(item);
+                    const isActive = key === activeKey;
+                    const badge = marketBadgeInfo(item);
+                    const itemEntry = quotesStore.byKey[key];
+                    const itemQuote = itemEntry?.quote ?? null;
+                    const rowDecimals = instrumentPriceDecimals(item, itemQuote);
+                    const itemStale = Boolean(itemEntry?.staleError);
+                    const rowDir = directionClass(
+                      itemQuote?.changePercent ?? itemQuote?.change,
+                    );
+                    const itemEnabledAlerts = alerts.filter(
+                      (a) => a.enabled && instrumentKey(a) === key,
+                    ).length;
+                    const itemTriggered = unackEventsByKey.has(key);
 
-                  return (
-                    <div
-                      key={key}
-                      className={`watch-row ${isActive ? "active" : ""} ${itemStale ? "stale" : ""}`}
-                      role="listitem"
+                    return (
+                      <div
+                        key={key}
+                        className={`watch-row ${isActive ? "active" : ""} ${itemStale ? "stale" : ""}`}
+                        role="listitem"
+                      >
+                        <button
+                          type="button"
+                          className="watch-row-trigger"
+                          title={
+                            itemStale && itemQuote
+                              ? `上次更新 ${itemQuote.time} · ${itemEntry?.staleError}`
+                              : undefined
+                          }
+                          onClick={() => selectInstrument(item)}
+                        >
+                          <div className="watch-id">
+                            <div className="watch-name-row">
+                              <span className="watch-name">{item.name}</span>
+                              {itemStale ? (
+                                <span
+                                  className="watch-stale-tag"
+                                  title={itemEntry?.staleError ?? "报价刷新失败"}
+                                >
+                                  旧
+                                </span>
+                              ) : null}
+                              {itemTriggered ? (
+                                <span className="watch-bell triggered">
+                                  已触发
+                                </span>
+                              ) : itemEnabledAlerts > 0 ? (
+                                <span className="watch-bell">
+                                  🔔 {itemEnabledAlerts}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="watch-code">
+                              <span className={`watch-mkt ${badge.cssClass}`}>
+                                {badge.short}
+                              </span>
+                              <span>{itemCode}</span>
+                            </div>
+                            {itemQuote?.extendedQuote ? (
+                              <div className="watch-ext-sub mono">
+                                {itemQuote.extendedQuote.label} $
+                                {itemQuote.extendedQuote.price.toFixed(
+                                  rowDecimals,
+                                )}
+                              </div>
+                            ) : null}
+                          </div>
+                          <div className={`watch-price num ${rowDir}`}>
+                            {itemQuote
+                              ? formatPrice(itemQuote.price, rowDecimals)
+                              : "—"}
+                          </div>
+                          <div className={`watch-pct num ${rowDir}`}>
+                            {itemQuote
+                              ? formatSignedPercent(itemQuote.changePercent, 2)
+                              : "—"}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          className="watch-remove"
+                          disabled={watchBusy !== null}
+                          title={`移出 ${item.name}`}
+                          aria-label={`移出 ${item.name}`}
+                          onClick={() => void handleRemoveWatchItem(item)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className="watchlist-empty">
+                    <p>当前市场分类下暂无自选标的。</p>
+                    <button
+                      type="button"
+                      className="quick-chip"
+                      onClick={() => setWatchlistFilter("ALL")}
                     >
-                      <button
-                        type="button"
-                        className="watch-row-trigger"
-                        title={
-                          itemStale && itemQuote
-                            ? `上次更新 ${itemQuote.time} · ${itemEntry?.staleError}`
-                            : undefined
-                        }
-                        onClick={() => selectInstrument(item)}
-                      >
-                        <div className="watch-id">
-                          <div className="watch-name-row">
-                            <span className="watch-name">{item.name}</span>
-                            {itemStale ? (
-                              <span
-                                className="watch-stale-tag"
-                                title={itemEntry?.staleError ?? "报价刷新失败"}
-                              >
-                                旧
-                              </span>
-                            ) : null}
-                            {itemTriggered ? (
-                              <span className="watch-bell triggered">
-                                已触发
-                              </span>
-                            ) : itemEnabledAlerts > 0 ? (
-                              <span className="watch-bell">
-                                🔔 {itemEnabledAlerts}
-                              </span>
-                            ) : null}
-                          </div>
-                          <div className="watch-code">
-                            <span
-                              className={`watch-mkt ${item.market.toLowerCase()}`}
-                            >
-                              {marketShort(item.market)}
-                            </span>
-                            <span>{itemCode}</span>
-                          </div>
-                        </div>
-                        <div className={`watch-price num ${rowDir}`}>
-                          {itemQuote ? formatPrice(itemQuote.price) : "—"}
-                        </div>
-                        <div className={`watch-pct num ${rowDir}`}>
-                          {itemQuote
-                            ? formatSignedPercent(itemQuote.changePercent, 2)
-                            : "—"}
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        className="watch-remove"
-                        disabled={watchBusy !== null}
-                        title={`移出 ${item.name}`}
-                        aria-label={`移出 ${item.name}`}
-                        onClick={() => void handleRemoveWatchItem(item)}
-                      >
-                        ×
-                      </button>
-                    </div>
-                  );
-                })}
+                      查看全部自选（{watchlist.length}）
+                    </button>
+                  </div>
+                )}
               </div>
             </>
           ) : workspaceReady ? (
@@ -1420,7 +1530,7 @@ function App() {
               <div className="watchlist-empty">
                 <h3>自选列表为空</h3>
                 <p>
-                  可在顶部搜索任意沪深 A 股（如 600519 / 贵州茅台 / 300750），或点击下方将{" "}
+                  可在顶部搜索 A 股 / 北交所 / 港美股 / 指数 / ETF（如 600519 / 00700 / AAPL / 510300），或点击下方将{" "}
                   <strong className="mono">{code}</strong> 加入自选。
                 </p>
                 {activeInstrument ? (
@@ -1455,7 +1565,7 @@ function App() {
               </button>
             ) : quotesStore.lastRefreshAt ? (
               <span className="mono">
-                5 秒批量刷新 · {quotesStore.lastRefreshAt}
+                腾讯(沪深北港) + 新浪(美) · {quotesStore.lastRefreshAt}
               </span>
             ) : (
               <span>本地自选 · SQLite 持久化</span>
@@ -1490,32 +1600,64 @@ function App() {
                         {quote?.name ?? activeInstrument.name}
                       </h1>
                       <span className="stock-code">{code}</span>
-                      <span className="stock-market-pill">
-                        {marketLabel(activeInstrument.market)}
-                      </span>
+                      {activeBadge ? (
+                        <span
+                          className={`stock-market-pill mkt-${activeBadge.cssClass}`}
+                        >
+                          {activeBadge.full}
+                        </span>
+                      ) : null}
                       {activeInstrument.industry ? (
                         <span className="stock-market-pill">
                           {activeInstrument.industry}
                         </span>
                       ) : null}
+                      <span className="stock-market-pill mono">
+                        {formatTimezoneLabel(
+                          quote?.timezone ?? activeInstrument.timezone,
+                          activeSession,
+                        )}
+                      </span>
                     </div>
 
                     <div className="price-hero" aria-live="polite">
                       <span className={`price-value num ${quoteDirection}`}>
-                        {quote ? formatPrice(quote.price) : "—"}
+                        {quote
+                          ? formatMoneyPrice(
+                              quote.price,
+                              activeCurrency,
+                              activeDecimals,
+                            )
+                          : "—"}
                       </span>
                       <span
                         className={`price-change-group num ${quoteDirection}`}
                       >
                         <span>
-                          {quote ? formatSignedPrice(quote.change) : "—"}
+                          {quote
+                            ? formatSignedPrice(quote.change, activeDecimals)
+                            : "—"}
                         </span>
                         <span>
                           {quote
-                            ? formatSignedPercent(quote.changePercent, 3)
+                            ? formatSignedPercent(quote.changePercent, 2)
                             : ""}
                         </span>
                       </span>
+                      {quote?.extendedQuote ? (
+                        <span
+                          className={`ext-hours-chip mono ${directionClass(
+                            quote.extendedQuote.changePercent ??
+                              quote.extendedQuote.change,
+                          )}`}
+                          title={`${quote.extendedQuote.label}最新价 · ${quote.extendedQuote.time}`}
+                        >
+                          {formatExtendedHoursSummary(
+                            quote.extendedQuote,
+                            activeDecimals,
+                          )}
+                        </span>
+                      ) : null}
                     </div>
                   </div>
 
@@ -1526,7 +1668,7 @@ function App() {
                     >
                       <span className="prov-source-tag">
                         <span className="prov-dot" aria-hidden="true" />
-                        <span>{quote?.source ?? "腾讯行情"}</span>
+                        <span>{quote?.source ?? "实时行情"}</span>
                       </span>
                       <span className="prov-divider" aria-hidden="true" />
                       {staleErrorText && quote ? (
@@ -1535,7 +1677,7 @@ function App() {
                           className="stale-retry-btn mono"
                           title={staleErrorText}
                           onClick={() =>
-                            void loadQuote(code, selectionSeqRef.current)
+                            void loadQuote(activeKey, selectionSeqRef.current)
                           }
                         >
                           上次更新 {quote.time} · 刷新失败（点击重试）
@@ -1544,12 +1686,17 @@ function App() {
                         <span className="mono">
                           {quote ? (
                             <time
-                              dateTime={`${quote.tradingDate}T${quote.time}+08:00`}
+                              dateTime={`${quote.tradingDate}T${quote.time}`}
                             >
-                              {quote.tradingDate} {quote.time} (北京)
+                              {quote.tradingDate} {quote.time} (
+                              {formatProvenanceTimezoneShort(
+                                quote.timezone,
+                                activeSession,
+                              )}
+                              )
                             </time>
                           ) : quoteBusy ? (
-                            "正在连接腾讯行情…"
+                            "正在拉取实时行情…"
                           ) : (
                             "尚未刷新"
                           )}
@@ -1577,7 +1724,7 @@ function App() {
                         className="btn-secondary"
                         disabled={quoteBusy}
                         onClick={() =>
-                          void loadQuote(code, selectionSeqRef.current)
+                          void loadQuote(activeKey, selectionSeqRef.current)
                         }
                       >
                         {quoteBusy ? (
@@ -1631,21 +1778,27 @@ function App() {
                 {activeFocusEvent ? (
                   <div className="alert-focus-banner" role="status">
                     <span>
-                      ⚡ {activeFocusEvent.alertId === 0 ? "测试通知" : "预警触发"}：
-                      {activeFocusEvent.name}（{activeFocusEvent.tsCode}）在{" "}
+                      ⚡{" "}
+                      {activeFocusEvent.alertId === 0 ? "测试通知" : "预警触发"}
+                      ：{activeFocusEvent.name}（{activeFocusEvent.tsCode}）在{" "}
                       <strong className="mono">
                         {activeFocusEvent.triggeredAtText}
                       </strong>{" "}
                       现价{" "}
                       <strong className="mono">
-                        {formatPrice(activeFocusEvent.triggerPrice)}
-                      </strong>{" "}
-                      元
+                        {formatMoneyPrice(
+                          activeFocusEvent.triggerPrice,
+                          instrumentCurrency(activeFocusEvent),
+                          instrumentPriceDecimals(activeFocusEvent),
+                        )}
+                      </strong>
                       {activeFocusEvent.alertId === 0
                         ? "（通知与托盘定位验证）"
                         : ` 触及 ${formatAlertRuleThreshold(
                             activeFocusEvent.ruleType,
                             activeFocusEvent.threshold,
+                            instrumentCurrency(activeFocusEvent),
+                            instrumentPriceDecimals(activeFocusEvent),
                           )}（来源：${activeFocusEvent.source}）`}
                     </span>
                     <button
@@ -1665,50 +1818,62 @@ function App() {
                     <span className="metric-item">
                       <span className="metric-label">今开</span>
                       <span className={`metric-val num ${openDirection}`}>
-                        {formatPrice(quote?.open)}
+                        {formatPrice(quote?.open, activeDecimals)}
                       </span>
                     </span>
                     <span className="metric-item">
                       <span className="metric-label">昨收</span>
                       <span className="metric-val num">
-                        {formatPrice(quote?.previousClose)}
+                        {formatPrice(quote?.previousClose, activeDecimals)}
                       </span>
                     </span>
                     <span className="metric-item">
                       <span className="metric-label">最高</span>
                       <span className={`metric-val num ${highDirection}`}>
-                        {formatPrice(quote?.high)}
+                        {formatPrice(quote?.high, activeDecimals)}
                       </span>
                     </span>
                     <span className="metric-item">
                       <span className="metric-label">最低</span>
                       <span className={`metric-val num ${lowDirection}`}>
-                        {formatPrice(quote?.low)}
+                        {formatPrice(quote?.low, activeDecimals)}
                       </span>
                     </span>
                     <span className="metric-item">
                       <span className="metric-label">量比</span>
                       <span className="metric-val num">
-                        {formatPrice(quote?.volumeRatio)}
+                        {formatPrice(quote?.volumeRatio, 2)}
                       </span>
                     </span>
                   </div>
 
-                  <button
-                    type="button"
-                    className="orderbook-toggle"
-                    disabled={!quote}
-                    aria-expanded={orderbookOpen}
-                    onClick={() => setOrderbookOpen((open) => !open)}
-                  >
-                    <span>五档盘口</span>
-                    <span aria-hidden="true">{orderbookOpen ? "▴" : "▾"}</span>
-                  </button>
+                  {activeHasOrderbook ? (
+                    <button
+                      type="button"
+                      className="orderbook-toggle"
+                      disabled={!quote}
+                      aria-expanded={orderbookOpen}
+                      onClick={() => setOrderbookOpen((open) => !open)}
+                    >
+                      <span>五档盘口</span>
+                      <span aria-hidden="true">{orderbookOpen ? "▴" : "▾"}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="orderbook-toggle unsupported"
+                      disabled
+                      title="港股、美股及指数暂不提供 A 股五档盘口"
+                    >
+                      <span>无五档盘口</span>
+                    </button>
+                  )}
                 </div>
 
-                {orderbookOpen && quote ? (
+                {orderbookOpen && quote && activeHasOrderbook ? (
                   <OrderBookPopover
                     quote={quote}
+                    priceDecimals={activeDecimals}
                     onClose={() => setOrderbookOpen(false)}
                   />
                 ) : null}
@@ -1717,6 +1882,9 @@ function App() {
               {/* Daily K-Line Chart Region */}
               <DailyKlineChart
                 code={code}
+                activeKey={activeKey}
+                priceDecimals={activeDecimals}
+                hideAdjust={instrumentHidesAdjust(activeInstrument)}
                 bars={kline.bars}
                 loaded={kline.loaded}
                 updateMeta={kline.updateMeta}
@@ -1729,12 +1897,13 @@ function App() {
                 pageErrorReloadSource={kline.pageErrorReloadSource}
                 pageErrorReloadSourceLabel={kline.pageErrorReloadSourceLabel}
                 pageFeedback={kline.pageFeedback}
-                alerts={activeAlertsForCode}
+                alerts={activeAlertsForInstrument}
                 recentEvents={recentEvents}
                 onAdjustChange={handleAdjustChange}
                 onReload={() => {
                   const pin = kline.loaded?.pinnedSource ?? undefined;
                   void loadInitialKline(
+                    activeKey,
                     code,
                     kline.requestedAdjust,
                     selectionSeqRef.current,
@@ -1749,6 +1918,7 @@ function App() {
                     klineStateRef.current.bars.length,
                   );
                   void loadInitialKline(
+                    activeKey,
                     code,
                     kline.requestedAdjust,
                     selectionSeqRef.current,

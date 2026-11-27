@@ -3,14 +3,17 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, Utc};
 use rusqlite::Connection;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Notify, watch};
 
 use crate::{
-    alerts::{self, AlertEvent, AlertRuleType, CreateAlertInput, PriceAlert},
+    alerts::{
+        self, AlertEvent, AlertRuleType, AllMarketSessions, CreateAlertInput, MarketHolidayFlags,
+        PriceAlert,
+    },
     instrument::{Instrument, SAMPLE},
     kline_router::KlineRouter,
     tdx_mac::{self, Adjust, DailyKLinePage, parse_cutoff_date},
@@ -37,6 +40,7 @@ pub(crate) struct Workspace {
     alerts: Vec<PriceAlert>,
     recent_events: Vec<AlertEvent>,
     allow_after_hours_alerts: bool,
+    market_sessions: AllMarketSessions,
 }
 
 #[derive(Serialize)]
@@ -65,7 +69,12 @@ fn resolve_daily_kline_params(
     before: Option<&str>,
 ) -> Result<(Instrument, Adjust, usize, Option<NaiveDate>), String> {
     let instrument = Instrument::lookup(input)?;
-    let effective_adjust = adjust.unwrap_or(Adjust::Qfq);
+    let default_adjust = if instrument.kind == "etf" || instrument.kind == "index" {
+        Adjust::None
+    } else {
+        Adjust::Qfq
+    };
+    let effective_adjust = adjust.unwrap_or(default_adjust);
     let cutoff = match before.map(str::trim).filter(|value| !value.is_empty()) {
         Some(raw) => Some(parse_cutoff_date(raw).map_err(|error| error.to_string())?),
         None => None,
@@ -92,7 +101,7 @@ pub(crate) async fn fetch_daily_kline_routed(
         resolve_daily_kline_params(input, adjust, limit, before)?;
     let mut page = router
         .fetch(
-            instrument,
+            &instrument,
             effective_adjust,
             effective_limit,
             cutoff,
@@ -127,20 +136,34 @@ pub(crate) async fn open_workspace(state: State<'_, AppState>) -> Result<Workspa
         })
         .await?;
 
+    let market_sessions =
+        alerts::build_all_market_sessions(Utc::now(), MarketHolidayFlags::default());
+
     state.monitor_wake.notify_one();
 
     Ok(Workspace {
-        instrument: SAMPLE,
+        instrument: SAMPLE.clone(),
         watchlist,
         alerts,
         recent_events,
         allow_after_hours_alerts,
+        market_sessions,
     })
 }
 
 #[tauri::command]
-pub(crate) fn search_instruments(query: String, limit: Option<usize>) -> Vec<Instrument> {
-    Instrument::search(&query, limit.unwrap_or(12).clamp(1, 50))
+pub(crate) fn search_instruments(
+    query: String,
+    markets: Option<Vec<String>>,
+    kinds: Option<Vec<String>>,
+    limit: Option<usize>,
+) -> Vec<Instrument> {
+    Instrument::search_filtered(
+        &query,
+        markets.as_deref(),
+        kinds.as_deref(),
+        limit.unwrap_or(12).clamp(1, 50),
+    )
 }
 
 #[tauri::command]
@@ -148,7 +171,8 @@ pub(crate) async fn quote_stock(
     input: String,
     state: State<'_, AppState>,
 ) -> Result<Quote, String> {
-    tencent::fetch(&state.quote_client, Instrument::lookup(&input)?).await
+    let instrument = Instrument::lookup(&input)?;
+    tencent::fetch_any(&state.quote_client, &instrument).await
 }
 
 #[tauri::command]
@@ -167,7 +191,9 @@ pub(crate) async fn quote_batch(
     if instruments.is_empty() {
         return Ok(Vec::new());
     }
-    tencent::fetch_batch(&state.quote_client, &instruments).await
+    tencent::fetch_any_batch_detailed(&state.quote_client, &instruments)
+        .await
+        .map(|batch| batch.quotes)
 }
 
 #[tauri::command]
@@ -196,10 +222,10 @@ pub(crate) async fn follow_stock(
     state: State<'_, AppState>,
 ) -> Result<FollowResult, String> {
     let instrument = Instrument::lookup(&input)?;
-    let quote = tencent::fetch(&state.quote_client, instrument).await?;
+    let quote = tencent::fetch_any(&state.quote_client, &instrument).await?;
     let name = quote.name.clone();
     let watchlist = with_database(state.database_path.clone(), move |connection| {
-        watchlist::update(connection, |tx| watchlist::add(tx, instrument, &name))
+        watchlist::update(connection, |tx| watchlist::add(tx, &instrument, &name))
     })
     .await?;
     state.monitor_wake.notify_one();
@@ -213,7 +239,7 @@ pub(crate) async fn unfollow_stock(
 ) -> Result<Vec<WatchItem>, String> {
     let instrument = Instrument::lookup(&input)?;
     let watchlist = with_database(state.database_path.clone(), move |connection| {
-        watchlist::update(connection, |tx| watchlist::remove(tx, instrument))
+        watchlist::update(connection, |tx| watchlist::remove(tx, &instrument))
     })
     .await?;
     state.monitor_wake.notify_one();
@@ -239,9 +265,10 @@ pub(crate) async fn create_alert(
     state: State<'_, AppState>,
 ) -> Result<Vec<PriceAlert>, String> {
     let instrument = Instrument::lookup(&input)?;
+    let name = instrument.name.to_string();
     let create_input = CreateAlertInput {
         instrument,
-        name: instrument.name.to_string(),
+        name,
         rule_type,
         threshold,
         cooldown_seconds: cooldown_seconds.unwrap_or(alerts::DEFAULT_COOLDOWN_SECONDS),
@@ -319,11 +346,13 @@ pub(crate) async fn send_test_alert_notification(
     state: State<'_, AppState>,
 ) -> Result<AlertEvent, String> {
     let instrument = Instrument::lookup(&input)?;
-    let quote = tencent::fetch(&state.quote_client, instrument).await.ok();
+    let quote = tencent::fetch_any(&state.quote_client, &instrument)
+        .await
+        .ok();
     let now_bj = alerts::beijing_now();
 
     let (event, enabled_count) = with_database(state.database_path.clone(), move |connection| {
-        let event = alerts::record_test_event(connection, instrument, quote.as_ref(), now_bj)?;
+        let event = alerts::record_test_event(connection, &instrument, quote.as_ref(), now_bj)?;
         let enabled_count = alerts::list_enabled_alerts(connection)?.len();
         Ok((event, enabled_count))
     })
@@ -425,17 +454,18 @@ mod tests {
 
         fn fetch<'a>(
             &'a self,
-            instrument: Instrument,
+            instrument: &'a Instrument,
             adjust: Adjust,
             limit: usize,
             before: Option<NaiveDate>,
         ) -> SourceFuture<'a> {
             Box::pin(async move {
-                let market = Market::from_code(instrument.market).map_err(|e| e.to_string())?;
+                let market =
+                    Market::from_code(instrument.market.as_ref()).map_err(|e| e.to_string())?;
                 let before_str = before.map(|d| d.format("%Y-%m-%d").to_string());
                 tdx_mac::fetch_daily_kline_with_connector(
                     market,
-                    instrument.symbol,
+                    instrument.symbol.as_ref(),
                     limit,
                     before_str.as_deref(),
                     adjust,
@@ -459,7 +489,6 @@ mod tests {
         };
         let router = KlineRouter::new(vec![Box::new(FixtureMacSource { config })]);
 
-        // Initial page via alias lookup with blank `before` string treated as recent page.
         let page1 = fetch_daily_kline_routed("gegf", None, None, Some("   "), None, &router)
             .await
             .unwrap();
@@ -477,7 +506,6 @@ mod tests {
         assert_eq!(page1.next_before_date.as_deref(), Some("2023-08-07"));
         assert!(page1.has_more);
 
-        // Second page using next_before_date from page1.
         let page2 = fetch_daily_kline_routed(
             "002241.SZ",
             Some(Adjust::Qfq),
@@ -494,7 +522,6 @@ mod tests {
         assert!(page2.has_more);
         assert!(page2.bars.last().unwrap().trading_date < page1.bars.first().unwrap().trading_date);
 
-        // Cutoff older than all available fixture bars resolves cleanly to exhausted empty page.
         let exhausted = fetch_daily_kline_routed(
             "sz002241",
             Some(Adjust::Qfq),
@@ -516,15 +543,27 @@ mod tests {
     async fn daily_kline_command_validates_instrument_and_parameters() {
         let router = KlineRouter::new(vec![]);
 
-        // Phase 2 supports SH/SZ A-shares like 600519.SH, and rejects HK/US/unknown cleanly
-        let (inst, _, _, _) = resolve_daily_kline_params("600519.SH", None, None, None).unwrap();
+        let (inst, adj, _, _) = resolve_daily_kline_params("600519.SH", None, None, None).unwrap();
         assert_eq!(inst.symbol, "600519");
         assert_eq!(inst.market, "SH");
+        assert_eq!(adj, Adjust::Qfq);
 
-        let unsupported = fetch_daily_kline_routed("00700.HK", None, None, None, None, &router)
+        // ETFs and indices default to unadjusted (`none`)
+        let (etf, etf_adj, _, _) =
+            resolve_daily_kline_params("510300.SH", None, None, None).unwrap();
+        assert_eq!(etf.kind, "etf");
+        assert_eq!(etf_adj, Adjust::None);
+
+        let (idx, idx_adj, _, _) =
+            resolve_daily_kline_params("000001.SH", None, None, None).unwrap();
+        assert_eq!(idx.kind, "index");
+        assert_eq!(idx_adj, Adjust::None);
+
+        // HK / US / Global are physically blocked from MAC main until Phase 3B
+        let isolated = fetch_daily_kline_routed("00700.HK", None, None, None, None, &router)
             .await
             .unwrap_err();
-        assert!(unsupported.contains("沪深 A 股"));
+        assert!(isolated.contains("Phase 3B"));
 
         let bad_date =
             fetch_daily_kline_routed("002241", None, None, Some("not-a-date"), None, &router)

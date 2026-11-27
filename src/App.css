@@ -462,6 +462,26 @@ input:focus-visible {
   color: #92400e;
 }
 
+.watch-mkt.hk {
+  background: #fce7f3;
+  color: #9d174d;
+}
+
+.watch-mkt.us {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+.watch-mkt.idx {
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.watch-mkt.etf {
+  background: #dcfce7;
+  color: #166534;
+}
+
 .watch-price {
   text-align: right;
   font-size: 13px;
@@ -2136,4 +2156,153 @@ input:focus-visible {
   font-weight: 600;
   line-height: 14px;
   flex: 0 0 auto;
+}
+
+/* ================= PHASE 3A: MULTI-MARKET FILTERS, SESSIONS & BADGES ================= */
+.mkt-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  background: var(--panel-subtle);
+  border-bottom: 1px solid var(--border-soft);
+  flex-wrap: wrap;
+  flex: 0 0 auto;
+}
+
+.mkt-filter-btn {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid transparent;
+  transition: background 0.1s, color 0.1s, border-color 0.1s;
+}
+
+.mkt-filter-btn:hover {
+  background: #e9eff6;
+  color: var(--text);
+}
+
+.mkt-filter-btn.active {
+  background: var(--accent-soft);
+  border-color: #bfd6ef;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.watch-ext-sub {
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.header-session-pill {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.07);
+  color: #dbe8f8;
+}
+
+.session-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: #94a3b8;
+}
+
+.session-dot.open {
+  background: #22c55e;
+  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.28);
+}
+
+.session-dot.pre,
+.session-dot.post {
+  background: #38bdf8;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.25);
+}
+
+.session-dot.lunch {
+  background: #f59e0b;
+}
+
+.session-dot.closed {
+  background: #94a3b8;
+}
+
+.ext-hours-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--panel-subtle);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.ext-hours-chip.up {
+  background: var(--up-soft);
+  border-color: var(--up-border);
+  color: var(--up);
+}
+
+.ext-hours-chip.down {
+  background: var(--down-soft);
+  border-color: var(--down-border);
+  color: var(--down);
+}
+
+.orderbook-toggle.unsupported {
+  color: var(--text-muted);
+  border-color: var(--border);
+  background: var(--panel-subtle);
+  opacity: 0.78;
+}
+
+.chart-overlay.info {
+  color: var(--text);
+}
+
+.chart-overlay.info .chart-overlay-title {
+  color: var(--accent);
+}
+
+.stock-market-pill.mkt-hk {
+  background: #fce7f3;
+  border-color: #f9a8d4;
+  color: #9d174d;
+}
+
+.stock-market-pill.mkt-us {
+  background: #e0f2fe;
+  border-color: #7dd3fc;
+  color: #0369a1;
+}
+
+.stock-market-pill.mkt-etf {
+  background: #dcfce7;
+  border-color: #86efac;
+  color: #166534;
+}
+
+.stock-market-pill.mkt-bj {
+  background: #fef3c7;
+  border-color: #fcd34d;
+  color: #92400e;
 }

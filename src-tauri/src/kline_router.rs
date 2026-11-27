@@ -30,7 +30,7 @@ pub trait DailyKlineSource: Send + Sync {
     fn label(&self) -> &'static str;
     fn fetch<'a>(
         &'a self,
-        instrument: Instrument,
+        instrument: &'a Instrument,
         adjust: Adjust,
         limit: usize,
         before: Option<NaiveDate>,
@@ -52,19 +52,20 @@ impl DailyKlineSource for TdxMacSource {
 
     fn fetch<'a>(
         &'a self,
-        instrument: Instrument,
+        instrument: &'a Instrument,
         adjust: Adjust,
         limit: usize,
         before: Option<NaiveDate>,
     ) -> SourceFuture<'a> {
         Box::pin(async move {
-            let market = Market::from_code(instrument.market).map_err(|e| e.to_string())?;
+            let market =
+                Market::from_code(instrument.market.as_ref()).map_err(|e| e.to_string())?;
             let mut page = match before {
                 Some(cutoff) => {
                     let cutoff_str = cutoff.format("%Y-%m-%d").to_string();
                     tdx_mac::fetch_daily_kline_before(
                         market,
-                        instrument.symbol,
+                        instrument.symbol.as_ref(),
                         limit,
                         &cutoff_str,
                         adjust,
@@ -75,7 +76,7 @@ impl DailyKlineSource for TdxMacSource {
                 }
                 None => tdx_mac::fetch_daily_kline(
                     market,
-                    instrument.symbol,
+                    instrument.symbol.as_ref(),
                     limit,
                     adjust,
                     &self.config,
@@ -106,7 +107,7 @@ impl DailyKlineSource for EastMoneySource {
 
     fn fetch<'a>(
         &'a self,
-        instrument: Instrument,
+        instrument: &'a Instrument,
         adjust: Adjust,
         limit: usize,
         before: Option<NaiveDate>,
@@ -134,7 +135,7 @@ impl DailyKlineSource for SinaKlineSource {
 
     fn fetch<'a>(
         &'a self,
-        instrument: Instrument,
+        instrument: &'a Instrument,
         adjust: Adjust,
         limit: usize,
         before: Option<NaiveDate>,
@@ -162,7 +163,7 @@ impl DailyKlineSource for TencentKlineSource {
 
     fn fetch<'a>(
         &'a self,
-        instrument: Instrument,
+        instrument: &'a Instrument,
         adjust: Adjust,
         limit: usize,
         before: Option<NaiveDate>,
@@ -190,17 +191,18 @@ impl DailyKlineSource for TdxStdSource {
 
     fn fetch<'a>(
         &'a self,
-        instrument: Instrument,
+        instrument: &'a Instrument,
         adjust: Adjust,
         limit: usize,
         before: Option<NaiveDate>,
     ) -> SourceFuture<'a> {
         Box::pin(async move {
-            let market = Market::from_code(instrument.market).map_err(|e| e.to_string())?;
+            let market =
+                Market::from_code(instrument.market.as_ref()).map_err(|e| e.to_string())?;
             tdx_std::fetch_daily_kline(
                 market,
-                instrument.symbol,
-                instrument.name,
+                instrument.symbol.as_ref(),
+                instrument.name.as_ref(),
                 limit,
                 before,
                 adjust,
@@ -252,14 +254,16 @@ impl KlineRouter {
             .map(|src| src.as_ref())
     }
 
-    /// Routes a daily K-line request along the strict Phase 2 fallback chain:
-    /// - Initial (`before = None`): `tdx-mac -> eastmoney -> sina -> tencent -> tdx`
-    /// - Paged (`before = Some(...)`): `tdx-mac -> eastmoney -> tdx` (skipping `sina` & `tencent`)
-    /// - Pinned (`pinned_source = Some(id)`): directly queries only the requested source
-    ///   (used for explicit same-source reload after a mid-pagination source switch).
+    /// Routes a daily K-line request with strict market isolation:
+    /// - `SH / SZ / BJ` (stocks, indices, ETFs):
+    ///   - Initial (`before = None`): `tdx-mac -> eastmoney -> sina -> tencent -> tdx`
+    ///   - Paged (`before = Some(...)`): `tdx-mac -> eastmoney -> tdx` (skipping `sina` & `tencent`)
+    /// - `HK / US / CSI / GLOBAL`: PHYSICALLY BLOCKED from ever entering the A-share MAC main /
+    ///   Sina / Tencent / TDX-std chain (preventing 02202.HK -> 002202.SZ and 100.DJIA -> MarketSH
+    ///   dirty data); their MAC Ex (`ExKLine2`) / EastMoney / Yahoo chains land in Phase 3B.
     pub async fn fetch(
         &self,
-        instrument: Instrument,
+        instrument: &Instrument,
         adjust: Adjust,
         limit: usize,
         before: Option<NaiveDate>,
@@ -267,6 +271,15 @@ impl KlineRouter {
     ) -> Result<DailyKLinePage, String> {
         if limit == 0 {
             return Err("请求条数必须大于 0。".to_string());
+        }
+
+        // Physical market guard (Phase 3 Design §1.1 #2): never let HK / US / CSI / GLOBAL enter MAC main.
+        if !instrument.supports_a_share_kline() {
+            return Err(format!(
+                "「{} ({})」已隔离通达信 A 股主站防止跨市场串码；港美股、中证与海外指数的跨市场 K 线（MAC Ex / 东财 / Yahoo 兜底）将在 Phase 3B 接入，当前可正常查看实时报价与价位预警。",
+                instrument.name,
+                instrument.ts_code()
+            ));
         }
 
         if let Some(pin) = pinned_source.map(str::trim).filter(|s| !s.is_empty()) {
@@ -295,8 +308,6 @@ impl KlineRouter {
             };
             match source.fetch(instrument, adjust, limit, before).await {
                 Ok(page) => {
-                    // For paged requests, an explicit clean exhaustion (`bars = []`, `has_more = false`)
-                    // is authoritative and must NOT fall through to another source.
                     if before.is_some() && page.bars.is_empty() && !page.has_more {
                         return Ok(page);
                     }
@@ -346,7 +357,7 @@ mod tests {
 
         fn fetch<'a>(
             &'a self,
-            _instrument: Instrument,
+            _instrument: &'a Instrument,
             _adjust: Adjust,
             _limit: usize,
             _before: Option<NaiveDate>,
@@ -443,7 +454,7 @@ mod tests {
         ]);
 
         let page = router
-            .fetch(SAMPLE, Adjust::Hfq, 800, None, None)
+            .fetch(&SAMPLE, Adjust::Hfq, 800, None, None)
             .await
             .unwrap();
         assert_eq!(page.source, "tdx");
@@ -513,13 +524,12 @@ mod tests {
         ]);
 
         let page = router
-            .fetch(SAMPLE, Adjust::Qfq, 400, Some(cutoff), None)
+            .fetch(&SAMPLE, Adjust::Qfq, 400, Some(cutoff), None)
             .await
             .unwrap();
         assert_eq!(page.source, "tdx");
         assert_eq!(*calls.lock().unwrap(), vec!["tdx-mac", "eastmoney", "tdx"]);
 
-        // Clean exhaustion from tdx-mac returns immediately without falling through to eastmoney
         let exhaust_calls = Arc::new(Mutex::new(Vec::new()));
         let exhaust_router = KlineRouter::new(vec![
             Box::new(MockSource {
@@ -550,7 +560,7 @@ mod tests {
             }),
         ]);
         let exhausted = exhaust_router
-            .fetch(SAMPLE, Adjust::Qfq, 400, Some(cutoff), None)
+            .fetch(&SAMPLE, Adjust::Qfq, 400, Some(cutoff), None)
             .await
             .unwrap();
         assert!(exhausted.bars.is_empty());
@@ -596,20 +606,64 @@ mod tests {
             }),
         ]);
 
-        // Pinned source reloads directly from eastmoney without touching tdx-mac
         let pinned = router
-            .fetch(SAMPLE, Adjust::Hfq, 800, None, Some("eastmoney"))
+            .fetch(&SAMPLE, Adjust::Hfq, 800, None, Some("eastmoney"))
             .await
             .unwrap();
         assert_eq!(pinned.source, "eastmoney");
         assert_eq!(*calls.lock().unwrap(), vec!["eastmoney"]);
 
-        // Pinned sina surfaces actual_adjust = qfq while requested_adjust = hfq
         let pinned_sina = router
-            .fetch(SAMPLE, Adjust::Hfq, 800, None, Some("sina"))
+            .fetch(&SAMPLE, Adjust::Hfq, 800, None, Some("sina"))
             .await
             .unwrap();
         assert_eq!(pinned_sina.requested_adjust, Adjust::Hfq);
         assert_eq!(pinned_sina.actual_adjust, Adjust::Qfq);
+    }
+
+    #[tokio::test]
+    async fn isolates_hk_us_csi_and_global_from_a_share_mac_main_chain() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let router = KlineRouter::new(vec![Box::new(MockSource {
+            id: "tdx-mac",
+            label: "通达信 MAC",
+            calls: Arc::clone(&calls),
+            outcome: Ok(sample_page(
+                "tdx-mac",
+                "通达信 MAC",
+                Adjust::None,
+                Adjust::None,
+                vec![one_bar("2026-11-26")],
+                false,
+            )),
+        })]);
+
+        // HK (02202.HK must NEVER reach MAC main and collide with 002202.SZ), US, CSI, and GLOBAL (100.DJIA)
+        for code in ["02202.HK", "00700.HK", "AAPL.US", "930599.CSI", "100.DJIA"] {
+            let inst = Instrument::lookup(code).unwrap();
+            let err = router
+                .fetch(&inst, Adjust::None, 800, None, None)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("Phase 3B"),
+                "unexpected error for {code}: {err}"
+            );
+        }
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "tdx-mac must NEVER be invoked for HK/US/CSI/GLOBAL"
+        );
+
+        // BJ, SH index, and SH ETF DO pass through cleanly to the A-share chain
+        for code in ["920799.BJ", "000001.SH", "510300.SH"] {
+            let inst = Instrument::lookup(code).unwrap();
+            let page = router
+                .fetch(&inst, Adjust::None, 800, None, None)
+                .await
+                .unwrap();
+            assert_eq!(page.source, "tdx-mac");
+        }
+        assert_eq!(calls.lock().unwrap().len(), 3);
     }
 }

@@ -66,12 +66,17 @@ pub fn client() -> reqwest::Result<Client> {
 
 fn build_request(
     client: &Client,
-    instrument: Instrument,
+    instrument: &Instrument,
     limit: usize,
     timestamp_ms: u128,
-) -> reqwest::Result<Request> {
+) -> Result<Request, SinaKlineError> {
     let clamped = limit.clamp(1, MAX_LIMIT).to_string();
-    let symbol = instrument.sina_code();
+    let symbol = instrument
+        .sina_code()
+        .filter(|_| instrument.supports_a_share_kline())
+        .ok_or_else(|| {
+            SinaKlineError::InvalidParameter("新浪 A 股日 K 仅支持沪深北交所标的。".into())
+        })?;
     let url = format!("{BASE_URL}/callback_{timestamp_ms}/CN_MarketDataService.getKLineData");
     client
         .get(&url)
@@ -86,11 +91,12 @@ fn build_request(
         .header(header::REFERER, REFERER)
         .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
         .build()
+        .map_err(|e| SinaKlineError::Network(e.to_string()))
 }
 
 pub async fn fetch_daily_kline(
     client: &Client,
-    instrument: Instrument,
+    instrument: &Instrument,
     limit: usize,
     before: Option<NaiveDate>,
     requested_adjust: Adjust,
@@ -107,8 +113,7 @@ pub async fn fetch_daily_kline(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let req = build_request(client, instrument, limit, timestamp_ms)
-        .map_err(|e| SinaKlineError::Network(e.to_string()))?;
+    let req = build_request(client, instrument, limit, timestamp_ms)?;
     let resp = client.execute(req).await.map_err(|e| {
         if e.is_timeout() {
             SinaKlineError::Timeout
@@ -132,7 +137,7 @@ pub async fn fetch_daily_kline(
 
 async fn append_today_kline_best_effort(
     client: &Client,
-    instrument: Instrument,
+    instrument: &Instrument,
     page: &mut DailyKLinePage,
     limit: usize,
 ) {
@@ -152,7 +157,9 @@ async fn append_today_kline_best_effort(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let symbol = instrument.sina_code();
+    let Some(symbol) = instrument.sina_code() else {
+        return;
+    };
     let url = format!("{HQ_BASE_URL}rn={ts_ms}&list={symbol}");
     let Ok(req) = client
         .get(&url)
@@ -306,7 +313,7 @@ fn extract_json_array(body: &str) -> Result<&str, SinaKlineError> {
 
 pub fn parse_jsonp(
     body: &str,
-    instrument: Instrument,
+    instrument: &Instrument,
     requested_adjust: Adjust,
     limit: usize,
 ) -> Result<DailyKLinePage, SinaKlineError> {
@@ -418,7 +425,7 @@ mod tests {
     #[test]
     fn replays_captured_sina_jsonp_and_marks_fixed_qfq_without_paging() {
         let http = client().unwrap();
-        let req = build_request(&http, SAMPLE, 800, 1764200000000).unwrap();
+        let req = build_request(&http, &SAMPLE, 800, 1764200000000).unwrap();
         assert_eq!(
             req.url().as_str(),
             "https://quotes.sina.cn/cn/api/jsonp_v2.php/callback_1764200000000/CN_MarketDataService.getKLineData?symbol=sz002241&scale=240&ma=no&datalen=800"
@@ -426,7 +433,7 @@ mod tests {
         assert_eq!(req.headers()[header::REFERER], REFERER);
 
         // Requesting HFQ must surface requestedAdjust = hfq, actualAdjust = qfq!
-        let page = parse_jsonp(CAPTURED_JSONP, SAMPLE, Adjust::Hfq, 30).unwrap();
+        let page = parse_jsonp(CAPTURED_JSONP, &SAMPLE, Adjust::Hfq, 30).unwrap();
         assert_eq!(page.code, "002241.SZ");
         assert_eq!(page.source, "sina");
         assert_eq!(page.source_label, "新浪财经");
@@ -451,18 +458,18 @@ mod tests {
 
         // Rejects empty / null / malformed payloads
         assert_eq!(
-            parse_jsonp("callback_1(null);", SAMPLE, Adjust::Qfq, 10).unwrap_err(),
+            parse_jsonp("callback_1(null);", &SAMPLE, Adjust::Qfq, 10).unwrap_err(),
             SinaKlineError::NoData
         );
         assert!(matches!(
-            parse_jsonp("<html>blocked</html>", SAMPLE, Adjust::Qfq, 10),
+            parse_jsonp("<html>blocked</html>", &SAMPLE, Adjust::Qfq, 10),
             Err(SinaKlineError::Decode(_))
         ));
     }
 
     #[test]
     fn supplements_intraday_today_bar_from_sina_hq_keeping_shares_volume() {
-        let mut page = parse_jsonp(CAPTURED_JSONP, SAMPLE, Adjust::Qfq, 30).unwrap();
+        let mut page = parse_jsonp(CAPTURED_JSONP, &SAMPLE, Adjust::Qfq, 30).unwrap();
         assert_eq!(page.latest_trading_date.as_deref(), Some("2026-11-26"));
 
         let hq_text = "var hq_str_sz002241=\"歌尔股份,21.800,21.610,22.460,22.580,21.200,22.460,22.500,51754588,1125250176.000,40900,22.460,7800,22.450,100,22.440,12000,22.430,4300,22.420,30800,22.500,3700,22.510,4000,22.520,8200,22.530,8600,22.540,2026-11-27,13:11:57,00\";";
@@ -508,7 +515,7 @@ mod tests {
     async fn rejects_before_date_pagination_explicitly() {
         let http = client().unwrap();
         let cutoff = NaiveDate::from_ymd_opt(2026, 10, 15).unwrap();
-        let err = fetch_daily_kline(&http, SAMPLE, 30, Some(cutoff), Adjust::Qfq)
+        let err = fetch_daily_kline(&http, &SAMPLE, 30, Some(cutoff), Adjust::Qfq)
             .await
             .unwrap_err();
         assert_eq!(err, SinaKlineError::PagingUnsupported);
@@ -518,7 +525,7 @@ mod tests {
     #[ignore = "makes a read-only request to Sina"]
     async fn live_sina_daily_kline() {
         let http = client().unwrap();
-        let page = fetch_daily_kline(&http, SAMPLE, 15, None, Adjust::Qfq)
+        let page = fetch_daily_kline(&http, &SAMPLE, 15, None, Adjust::Qfq)
             .await
             .unwrap();
         assert!(!page.bars.is_empty());

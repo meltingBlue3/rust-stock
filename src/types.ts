@@ -5,6 +5,10 @@ export type Instrument = {
   name: string;
   cnspell?: string;
   industry?: string;
+  currency?: string;
+  priceDecimals?: number;
+  volumeUnit?: string;
+  timezone?: string;
 };
 
 export type AlertRuleType =
@@ -49,17 +53,43 @@ export type AlertEvent = {
   acknowledgedAt: string | null;
 };
 
+export type MarketSessionInfo = {
+  market: "CN" | "HK" | "US";
+  phase: "pre" | "open" | "lunch" | "post" | "closed";
+  label: string;
+  timezoneAbbr: string;
+  isTrading: boolean;
+  exchangeDate: string;
+  localTime: string;
+};
+
+export type AllMarketSessions = {
+  cn: MarketSessionInfo;
+  hk: MarketSessionInfo;
+  us: MarketSessionInfo;
+};
+
 export type Workspace = {
   instrument: Instrument;
   watchlist: Instrument[];
   alerts: PriceAlert[];
   recentEvents: AlertEvent[];
   allowAfterHoursAlerts: boolean;
+  marketSessions?: AllMarketSessions;
 };
 
 export type BookLevel = {
   price: number | null;
   lots: number | null;
+};
+
+export type ExtendedQuote = {
+  session: "pre" | "post" | "extended";
+  label: string;
+  price: number;
+  change: number | null;
+  changePercent: number | null;
+  time: string;
 };
 
 export type Quote = {
@@ -82,6 +112,12 @@ export type Quote = {
   volumeRatio: number | null;
   bids: BookLevel[];
   asks: BookLevel[];
+  currency?: string;
+  priceDecimals?: number;
+  volumeUnit?: string;
+  timezone?: string;
+  hasOrderbook?: boolean;
+  extendedQuote?: ExtendedQuote | null;
 };
 
 export type QuotesUpdatedPayload = {
@@ -92,6 +128,7 @@ export type QuotesUpdatedPayload = {
   fetchedAt: string;
   startedAt: number;
   tradingSession: boolean;
+  marketSessions?: AllMarketSessions;
 };
 
 export type QuotesRefreshErrorPayload = {
@@ -102,6 +139,7 @@ export type QuotesRefreshErrorPayload = {
 
 export type FocusAlertPayload = {
   tsCode: string;
+  instrumentKey?: string | null;
   eventId: number | null;
 };
 

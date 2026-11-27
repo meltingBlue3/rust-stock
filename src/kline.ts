@@ -121,6 +121,11 @@ const priceFormatter = new Intl.NumberFormat("zh-CN", {
   maximumFractionDigits: 2,
 });
 
+const priceFormatter3 = new Intl.NumberFormat("zh-CN", {
+  minimumFractionDigits: 3,
+  maximumFractionDigits: 3,
+});
+
 const integerFormatter = new Intl.NumberFormat("zh-CN", {
   maximumFractionDigits: 0,
 });
@@ -629,21 +634,36 @@ export function directionClass(
   return "flat";
 }
 
-export function formatPrice(value: number | null | undefined): string {
+export function formatPrice(
+  value: number | null | undefined,
+  decimals = 2,
+): string {
   if (value === null || value === undefined || !Number.isFinite(value)) {
     return "—";
   }
-  return priceFormatter.format(value);
+  if (decimals === 3) {
+    return priceFormatter3.format(value);
+  }
+  if (decimals === 2) {
+    return priceFormatter.format(value);
+  }
+  return new Intl.NumberFormat("zh-CN", {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  }).format(value);
 }
 
-export function formatSignedPrice(value: number | null | undefined): string {
+export function formatSignedPrice(
+  value: number | null | undefined,
+  decimals = 2,
+): string {
   if (value === null || value === undefined || !Number.isFinite(value)) {
     return "—";
   }
   if (Math.abs(value) < 1e-9) {
-    return "0.00";
+    return (0).toFixed(decimals);
   }
-  return `${value > 0 ? "+" : ""}${value.toFixed(2)}`;
+  return `${value > 0 ? "+" : ""}${value.toFixed(decimals)}`;
 }
 
 export function formatSignedPercent(

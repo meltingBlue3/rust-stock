@@ -77,11 +77,14 @@ pub fn client() -> reqwest::Result<Client> {
 
 fn build_request(
     client: &Client,
-    instrument: Instrument,
+    instrument: &Instrument,
     limit: usize,
-) -> reqwest::Result<Request> {
+) -> Result<Request, TencentKlineError> {
     let clamped = limit.clamp(1, MAX_LIMIT);
-    let param = format!("{},day,,,{},qfq", instrument.tencent_code(), clamped);
+    let tx_code = instrument.tencent_kline_code().ok_or_else(|| {
+        TencentKlineError::InvalidParameter("腾讯 A 股日 K 仅支持沪深北交所标的。".into())
+    })?;
+    let param = format!("{tx_code},day,,,{clamped},qfq");
     client
         .get(ENDPOINT)
         .query(&[("_var", VAR_NAME), ("param", param.as_str())])
@@ -89,11 +92,12 @@ fn build_request(
         .header(header::ACCEPT, "*/*")
         .header(header::REFERER, REFERER)
         .build()
+        .map_err(|e| TencentKlineError::Network(e.to_string()))
 }
 
 pub async fn fetch_daily_kline(
     client: &Client,
-    instrument: Instrument,
+    instrument: &Instrument,
     limit: usize,
     before: Option<NaiveDate>,
     requested_adjust: Adjust,
@@ -106,8 +110,7 @@ pub async fn fetch_daily_kline(
             "请求条数必须大于 0。".into(),
         ));
     }
-    let req = build_request(client, instrument, limit)
-        .map_err(|e| TencentKlineError::Network(e.to_string()))?;
+    let req = build_request(client, instrument, limit)?;
     let resp = client.execute(req).await.map_err(|e| {
         if e.is_timeout() {
             TencentKlineError::Timeout
@@ -141,7 +144,7 @@ fn value_as_f64(val: &Value) -> Option<f64> {
 
 pub fn parse_response(
     body: &str,
-    instrument: Instrument,
+    instrument: &Instrument,
     requested_adjust: Adjust,
     limit: usize,
 ) -> Result<DailyKLinePage, TencentKlineError> {
@@ -173,7 +176,9 @@ pub fn parse_response(
         return Err(TencentKlineError::NoData);
     }
 
-    let expected_key = instrument.tencent_code();
+    let expected_key = instrument
+        .tencent_kline_code()
+        .ok_or(TencentKlineError::WrongInstrument)?;
     let Some(stock_data) = parsed.data.get(&expected_key) else {
         return Err(TencentKlineError::WrongInstrument);
     };
@@ -289,7 +294,7 @@ mod tests {
     #[test]
     fn replays_captured_tencent_qfq_kline_including_dividend_metadata_row() {
         let http = client().unwrap();
-        let req = build_request(&http, SAMPLE, 800).unwrap();
+        let req = build_request(&http, &SAMPLE, 800).unwrap();
         assert_eq!(
             req.url().as_str(),
             "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?_var=kline_dayqfq&param=sz002241%2Cday%2C%2C%2C800%2Cqfq"
@@ -297,7 +302,7 @@ mod tests {
         assert_eq!(req.headers()[header::REFERER], REFERER);
 
         // Requesting unadjusted surfaces requestedAdjust = none, actualAdjust = qfq
-        let page = parse_response(CAPTURED_BODY, SAMPLE, Adjust::None, 50).unwrap();
+        let page = parse_response(CAPTURED_BODY, &SAMPLE, Adjust::None, 50).unwrap();
         assert_eq!(page.code, "002241.SZ");
         assert_eq!(page.source, "tencent");
         assert_eq!(page.source_label, "腾讯财经");
@@ -333,7 +338,7 @@ mod tests {
         // Rejects wrong instrument
         let moutai = Instrument::lookup("600519.SH").unwrap();
         assert_eq!(
-            parse_response(CAPTURED_BODY, moutai, Adjust::Qfq, 30).unwrap_err(),
+            parse_response(CAPTURED_BODY, &moutai, Adjust::Qfq, 30).unwrap_err(),
             TencentKlineError::WrongInstrument
         );
     }
@@ -342,7 +347,7 @@ mod tests {
     async fn rejects_before_date_pagination_explicitly() {
         let http = client().unwrap();
         let cutoff = NaiveDate::from_ymd_opt(2026, 10, 15).unwrap();
-        let err = fetch_daily_kline(&http, SAMPLE, 30, Some(cutoff), Adjust::Qfq)
+        let err = fetch_daily_kline(&http, &SAMPLE, 30, Some(cutoff), Adjust::Qfq)
             .await
             .unwrap_err();
         assert_eq!(err, TencentKlineError::PagingUnsupported);
@@ -352,7 +357,7 @@ mod tests {
     #[ignore = "makes a read-only request to Tencent K-line"]
     async fn live_tencent_daily_kline() {
         let http = client().unwrap();
-        let page = fetch_daily_kline(&http, SAMPLE, 15, None, Adjust::Qfq)
+        let page = fetch_daily_kline(&http, &SAMPLE, 15, None, Adjust::Qfq)
             .await
             .unwrap();
         assert!(!page.bars.is_empty());

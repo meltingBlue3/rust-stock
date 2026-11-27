@@ -5,14 +5,24 @@ import { beginStockSwitchKlineRequest, createEmptyKlineState } from "../src/klin
 import {
   createEmptyQuotesStore,
   formatAlertRuleThreshold,
+  formatExtendedHoursSummary,
+  formatMoneyPrice,
+  instrumentCurrency,
+  instrumentDefaultAdjust,
   instrumentDisplayCode,
+  instrumentHasOrderbook,
+  instrumentHidesAdjust,
   instrumentKey,
+  instrumentPriceDecimals,
   isQuoteNotOlder,
   markQuotesRefreshError,
+  marketBadgeInfo,
+  matchesWatchlistFilter,
   mergeQuoteBatch,
   mergeQuoteSingle,
+  selectMarketSessionForInstrument,
 } from "../src/quotes.ts";
-import type { Quote } from "../src/types.ts";
+import type { AllMarketSessions, Instrument, Quote } from "../src/types.ts";
 
 function makeQuote(overrides: Partial<Quote> = {}): Quote {
   return {
@@ -35,6 +45,12 @@ function makeQuote(overrides: Partial<Quote> = {}): Quote {
     volumeRatio: 1.15,
     bids: [{ price: 21.6, lots: 120 }],
     asks: [{ price: 21.61, lots: 95 }],
+    currency: "CNY",
+    priceDecimals: 2,
+    volumeUnit: "手",
+    timezone: "Asia/Shanghai",
+    hasOrderbook: true,
+    extendedQuote: null,
     ...overrides,
   };
 }
@@ -60,13 +76,11 @@ test("enforces (tradingDate, time) non-regression when merging single and batch 
   assert.equal(store.byKey["SZ:stock:002241"]?.quote.price, 21.75);
   assert.equal(store.byKey["SH:stock:600519"]?.quote.price, 1548.6);
 
-  // Delayed response with older time must NOT overwrite newer quote
   const olderTick = makeQuote({ tradingDate: "2026-11-27", time: "10:14:58", price: 21.5 });
   const afterOlder = mergeQuoteSingle(store, olderTick, "10:15:07", 2);
   assert.equal(afterOlder.byKey["SZ:stock:002241"]?.quote.price, 21.75);
   assert.equal(afterOlder.byKey["SZ:stock:002241"]?.quote.time, "10:15:05");
 
-  // Older trading date is rejected even if wall clock time looks later
   assert.equal(
     isQuoteNotOlder(
       { tradingDate: "2026-11-26", time: "15:00:00" },
@@ -75,7 +89,6 @@ test("enforces (tradingDate, time) non-regression when merging single and batch 
     false,
   );
 
-  // Same or newer timestamp updates cleanly
   const newerTick = makeQuote({ tradingDate: "2026-11-27", time: "10:15:10", price: 22.08 });
   store = mergeQuoteBatch(store, [newerTick], "10:15:11", true, [keys[0]], 3);
   assert.equal(store.byKey["SZ:stock:002241"]?.quote.price, 22.08);
@@ -127,7 +140,6 @@ test("marks omitted instruments stale on partial batch failure while updating re
   assert.equal(store.byKey[k2]?.staleError, null);
   assert.equal(store.lastRefreshError, null);
 
-  // Next tick requests both [k1, k2], but only k1 returns (k2 omitted due to partial chunk failure)
   const partial = mergeQuoteBatch(
     store,
     [makeQuote({ price: 22.12, time: "10:15:05" })],
@@ -139,7 +151,7 @@ test("marks omitted instruments stale on partial batch failure while updating re
   );
   assert.equal(partial.byKey[k1]?.quote.price, 22.12);
   assert.equal(partial.byKey[k1]?.staleError, null);
-  assert.equal(partial.byKey[k2]?.quote.price, 1471.27); // preserved!
+  assert.equal(partial.byKey[k2]?.quote.price, 1471.27);
   assert.equal(
     partial.byKey[k2]?.staleError,
     "本轮批量刷新有 1 只标的未返回报价。",
@@ -189,8 +201,130 @@ test("clears loaded K-line metadata cleanly on stock switch and formats alert ru
   assert.equal(switched.requestedAdjust, "hfq");
 
   assert.equal(instrumentDisplayCode({ market: "sz", symbol: "002241" }), "002241.SZ");
+  assert.equal(instrumentDisplayCode({ market: "GLOBAL", symbol: "100.NDX" }), "100.NDX");
   assert.equal(formatAlertRuleThreshold("price_above", 22), "≥ 22.00 元");
   assert.equal(formatAlertRuleThreshold("price_below", 19.5), "≤ 19.50 元");
   assert.equal(formatAlertRuleThreshold("change_pct_up", 3), "涨幅 ≥ 3.00%");
   assert.equal(formatAlertRuleThreshold("change_pct_down", 2.5), "跌幅 ≥ 2.50%");
+  assert.equal(formatAlertRuleThreshold("price_above", 4.162, "CNY", 3), "≥ 4.162 元");
+  assert.equal(formatAlertRuleThreshold("price_above", 360, "HKD", 2), "≥ HK$360.00");
+  assert.equal(formatAlertRuleThreshold("price_below", 350, "USD", 2), "≤ $350.00");
+  assert.equal(formatAlertRuleThreshold("price_above", 3600, "", 2), "≥ 3600.00 点");
+});
+
+test("filters multi-market watchlist, formats currencies/decimals/US extended hours, and maps sessions", () => {
+  const items: Instrument[] = [
+    { market: "SZ", kind: "stock", symbol: "000001", name: "平安银行" },
+    { market: "BJ", kind: "stock", symbol: "920799", name: "艾融软件" },
+    { market: "HK", kind: "stock", symbol: "00700", name: "腾讯控股" },
+    { market: "US", kind: "stock", symbol: "AAPL", name: "苹果公司" },
+    { market: "SH", kind: "index", symbol: "000001", name: "上证指数" },
+    { market: "GLOBAL", kind: "index", symbol: "100.NDX", name: "纳斯达克100" },
+    { market: "SH", kind: "etf", symbol: "510300", name: "沪深300ETF" },
+  ];
+
+  // Composite keys keep 000001.SZ and 000001.SH completely distinct
+  assert.notEqual(instrumentKey(items[0]), instrumentKey(items[4]));
+  assert.equal(instrumentKey(items[0]), "SZ:stock:000001");
+  assert.equal(instrumentKey(items[4]), "SH:index:000001");
+
+  // Watchlist market filters
+  assert.equal(items.filter((i) => matchesWatchlistFilter(i, "ALL")).length, 7);
+  assert.deepEqual(
+    items.filter((i) => matchesWatchlistFilter(i, "CN")).map((i) => i.symbol),
+    ["000001", "920799"],
+  );
+  assert.deepEqual(
+    items.filter((i) => matchesWatchlistFilter(i, "HK")).map((i) => i.symbol),
+    ["00700"],
+  );
+  assert.deepEqual(
+    items.filter((i) => matchesWatchlistFilter(i, "US")).map((i) => i.symbol),
+    ["AAPL"],
+  );
+  assert.deepEqual(
+    items.filter((i) => matchesWatchlistFilter(i, "IDX")).map((i) => i.symbol),
+    ["000001", "100.NDX"],
+  );
+  assert.deepEqual(
+    items.filter((i) => matchesWatchlistFilter(i, "ETF")).map((i) => i.symbol),
+    ["510300"],
+  );
+
+  // Precision, currency, orderbook, adjust & badge rules
+  assert.equal(formatMoneyPrice(4.162, "CNY", 3), "¥4.162");
+  assert.equal(formatMoneyPrice(352, "HKD", 2), "HK$352.00");
+  assert.equal(formatMoneyPrice(355.58, "USD", 2), "$355.58");
+  assert.equal(formatMoneyPrice(3606.49, "", 2), "3,606.49");
+
+  assert.equal(instrumentCurrency(items[2]), "HKD");
+  assert.equal(instrumentCurrency(items[3]), "USD");
+  assert.equal(instrumentCurrency(items[4]), "");
+  assert.equal(instrumentPriceDecimals(items[6]), 3);
+  assert.equal(instrumentHasOrderbook(items[0]), true);
+  assert.equal(instrumentHasOrderbook(items[1]), true);
+  assert.equal(instrumentHasOrderbook(items[6]), true);
+  assert.equal(instrumentHasOrderbook(items[2]), false);
+  assert.equal(instrumentHasOrderbook(items[3]), false);
+  assert.equal(instrumentHasOrderbook(items[4]), false);
+  assert.equal(instrumentDefaultAdjust(items[0]), "qfq");
+  assert.equal(instrumentDefaultAdjust(items[2]), "none");
+  assert.equal(instrumentDefaultAdjust(items[6]), "none");
+  assert.equal(instrumentHidesAdjust(items[6]), true);
+  assert.equal(instrumentHidesAdjust(items[4]), true);
+  assert.equal(instrumentHidesAdjust(items[0]), false);
+
+  assert.equal(marketBadgeInfo(items[1]).short, "北");
+  assert.equal(marketBadgeInfo(items[2]).short, "港");
+  assert.equal(marketBadgeInfo(items[3]).short, "美");
+  assert.equal(marketBadgeInfo(items[5]).short, "海外");
+  assert.equal(marketBadgeInfo(items[6]).short, "ETF");
+
+  // US extended-hours chip summary
+  assert.equal(
+    formatExtendedHoursSummary({
+      session: "pre",
+      label: "盘前",
+      price: 359.2,
+      change: 3.62,
+      changePercent: 1.02,
+      time: "Nov 27 05:02AM EST",
+    }),
+    "盘前 $359.20 (+1.02%) · Nov 27 05:02AM EST",
+  );
+
+  // Session selection per active instrument
+  const sessions: AllMarketSessions = {
+    cn: {
+      market: "CN",
+      phase: "closed",
+      label: "A股 休市 · CST",
+      timezoneAbbr: "CST",
+      isTrading: false,
+      exchangeDate: "2026-11-27",
+      localTime: "18:02:00",
+    },
+    hk: {
+      market: "HK",
+      phase: "lunch",
+      label: "港股 午休 12:00-13:00",
+      timezoneAbbr: "HKT",
+      isTrading: false,
+      exchangeDate: "2026-11-27",
+      localTime: "12:15:00",
+    },
+    us: {
+      market: "US",
+      phase: "pre",
+      label: "美股 盘前 · EST",
+      timezoneAbbr: "EST",
+      isTrading: true,
+      exchangeDate: "2026-11-27",
+      localTime: "05:02:00",
+    },
+  };
+  assert.equal(selectMarketSessionForInstrument(sessions, items[0])?.market, "CN");
+  assert.equal(selectMarketSessionForInstrument(sessions, items[2])?.market, "HK");
+  assert.equal(selectMarketSessionForInstrument(sessions, items[3])?.market, "US");
+  assert.equal(selectMarketSessionForInstrument(sessions, items[5])?.market, "US");
 });

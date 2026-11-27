@@ -16,7 +16,7 @@ pub(crate) struct WatchItem {
 
 impl WatchItem {
     pub(crate) fn instrument(&self) -> Option<Instrument> {
-        Instrument::from_parts(&self.market, &self.symbol)
+        Instrument::from_key(&self.market, &self.kind, &self.symbol)
     }
 }
 
@@ -31,11 +31,22 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
         0 => {
             transaction.execute_batch(include_str!("../migrations/001_watchlist.sql"))?;
             transaction.execute_batch(include_str!("../migrations/002_alerts.sql"))?;
+            transaction.execute_batch(include_str!(
+                "../migrations/003_phase3_market_expansion.sql"
+            ))?;
         }
         1 => {
             transaction.execute_batch(include_str!("../migrations/002_alerts.sql"))?;
+            transaction.execute_batch(include_str!(
+                "../migrations/003_phase3_market_expansion.sql"
+            ))?;
         }
-        2 => (),
+        2 => {
+            transaction.execute_batch(include_str!(
+                "../migrations/003_phase3_market_expansion.sql"
+            ))?;
+        }
+        3 => (),
         other => bail!("当前应用无法读取版本为 {other} 的本地数据库"),
     }
     transaction.commit()?;
@@ -60,7 +71,7 @@ pub(crate) fn list(connection: &Connection) -> Result<Vec<WatchItem>> {
 
 pub(crate) fn add(
     transaction: &Transaction<'_>,
-    instrument: Instrument,
+    instrument: &Instrument,
     quoted_name: &str,
 ) -> Result<()> {
     transaction.execute(
@@ -68,20 +79,24 @@ pub(crate) fn add(
          VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM watchlist))
          ON CONFLICT (market, kind, symbol) WHERE removed_at IS NULL DO NOTHING",
         params![
-            instrument.market,
-            instrument.kind,
-            instrument.symbol,
+            instrument.market.as_ref(),
+            instrument.kind.as_ref(),
+            instrument.symbol.as_ref(),
             quoted_name
         ],
     )?;
     Ok(())
 }
 
-pub(crate) fn remove(transaction: &Transaction<'_>, instrument: Instrument) -> Result<()> {
+pub(crate) fn remove(transaction: &Transaction<'_>, instrument: &Instrument) -> Result<()> {
     transaction.execute(
         "UPDATE watchlist SET removed_at = CURRENT_TIMESTAMP
          WHERE market = ?1 AND kind = ?2 AND symbol = ?3 AND removed_at IS NULL",
-        params![instrument.market, instrument.kind, instrument.symbol],
+        params![
+            instrument.market.as_ref(),
+            instrument.kind.as_ref(),
+            instrument.symbol.as_ref()
+        ],
     )?;
     Ok(())
 }
@@ -111,10 +126,10 @@ mod tests {
             let version: u32 = connection
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 2);
+            assert_eq!(version, 3);
             assert!(list(&connection).unwrap().is_empty());
-            update(&mut connection, |tx| add(tx, SAMPLE, SAMPLE.name)).unwrap();
-            update(&mut connection, |tx| add(tx, SAMPLE, SAMPLE.name)).unwrap();
+            update(&mut connection, |tx| add(tx, &SAMPLE, SAMPLE.name.as_ref())).unwrap();
+            update(&mut connection, |tx| add(tx, &SAMPLE, SAMPLE.name.as_ref())).unwrap();
         }
         {
             let mut connection = open(&path).unwrap();
@@ -125,11 +140,11 @@ mod tests {
             assert_eq!(entries[0].kind, "stock");
             assert_eq!(entries[0].name, SAMPLE.name);
             assert_eq!(entries[0].instrument().unwrap().symbol, "002241");
-            update(&mut connection, |tx| remove(tx, SAMPLE)).unwrap();
+            update(&mut connection, |tx| remove(tx, &SAMPLE)).unwrap();
         }
         let mut connection = open(&path).unwrap();
         assert!(list(&connection).unwrap().is_empty());
-        update(&mut connection, |tx| add(tx, SAMPLE, SAMPLE.name)).unwrap();
+        update(&mut connection, |tx| add(tx, &SAMPLE, SAMPLE.name.as_ref())).unwrap();
         let history: (i64, i64) = connection
             .query_row(
                 "SELECT COUNT(*), COUNT(removed_at) FROM watchlist",
@@ -142,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_phase1_v1_database_to_v2_preserving_watchlist() {
+    fn upgrades_phase1_v1_and_phase2_v2_databases_to_v3_and_stores_multimarket_keys() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("stock.sqlite3");
         {
@@ -156,19 +171,62 @@ mod tests {
             .unwrap();
         }
 
-        let upgraded = open(&path).unwrap();
+        let mut upgraded = open(&path).unwrap();
         let version: u32 = upgraded
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let items = list(&upgraded).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].symbol, "002241");
 
-        // Confirm v2 tables exist and are queryable
-        let alert_count: i64 = upgraded
-            .query_row("SELECT COUNT(*) FROM price_alerts", [], |row| row.get(0))
+        // Confirm v2 & v3 tables exist and are queryable
+        for table in [
+            "price_alerts",
+            "tick_cache_meta",
+            "tick_cache_rows",
+            "followed_funds",
+            "market_calendar_cache",
+        ] {
+            let count: i64 = upgraded
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+
+        // Composite key (market, kind, symbol) stores colliding & multi-market instruments cleanly
+        for code in [
+            "000001.SZ",
+            "000001.SH",
+            "02202.HK",
+            "002202.SZ",
+            "920799.BJ",
+            "AAPL.US",
+            "510300.SH",
+            "100.NDX",
+        ] {
+            let inst = Instrument::lookup(code).unwrap();
+            update(&mut upgraded, |tx| add(tx, &inst, inst.name.as_ref())).unwrap();
+        }
+        let all = list(&upgraded).unwrap();
+        assert_eq!(all.len(), 9);
+        assert!(all.iter().all(|item| item.instrument().is_some()));
+        // Verify 000001.SZ and 000001.SH round-trip to distinct Instrument identities
+        let sz_000001 = all
+            .iter()
+            .find(|i| i.market == "SZ" && i.symbol == "000001")
+            .unwrap()
+            .instrument()
             .unwrap();
-        assert_eq!(alert_count, 0);
+        let sh_000001 = all
+            .iter()
+            .find(|i| i.market == "SH" && i.symbol == "000001")
+            .unwrap()
+            .instrument()
+            .unwrap();
+        assert_eq!(sz_000001.storage_key(), "SZ:stock:000001");
+        assert_eq!(sh_000001.storage_key(), "SH:index:000001");
     }
 }

@@ -1332,14 +1332,14 @@ mod tests {
                 other => panic!("unexpected MAC start offset {other}"),
             };
             let result =
-                decode_raw_frame(frame, Market::Sz, SAMPLE.symbol, KLINE_TYPE_DAILY, start);
+                decode_raw_frame(frame, Market::Sz, &SAMPLE.symbol, KLINE_TYPE_DAILY, start);
             async move { result }
         };
 
         // Page 1: recent 800 daily QFQ bars (spans start=0 and start=699 across the 699-bar server cap).
         let page1 = paginate_daily_bars(
             Market::Sz,
-            SAMPLE.symbol,
+            &SAMPLE.symbol,
             Adjust::Qfq,
             expected.page1_limit,
             None,
@@ -1368,7 +1368,7 @@ mod tests {
         );
         let page2 = paginate_daily_bars(
             Market::Sz,
-            SAMPLE.symbol,
+            &SAMPLE.symbol,
             Adjust::Qfq,
             expected.page2_limit,
             Some(cutoff),
@@ -1459,7 +1459,7 @@ mod tests {
         let qfq_chunk = decode_raw_frame(
             QFQ_START699_FRAME,
             Market::Sz,
-            SAMPLE.symbol,
+            &SAMPLE.symbol,
             KLINE_TYPE_DAILY,
             699,
         )
@@ -1467,7 +1467,7 @@ mod tests {
         let none_chunk = decode_raw_frame(
             NONE_START699_FRAME,
             Market::Sz,
-            SAMPLE.symbol,
+            &SAMPLE.symbol,
             KLINE_TYPE_DAILY,
             699,
         )
@@ -1521,7 +1521,7 @@ mod tests {
         let (mut client, mut server) = tokio::io::duplex(65_536);
         let req = MacSymbolBarsRequest::daily(
             Market::Sz,
-            SAMPLE.symbol,
+            SAMPLE.symbol.as_ref(),
             0,
             MAC_REQUEST_PAGE_SIZE,
             Adjust::Qfq,
@@ -1542,7 +1542,7 @@ mod tests {
         let direct = decode_raw_frame(
             QFQ_START0_FRAME,
             Market::Sz,
-            SAMPLE.symbol,
+            &SAMPLE.symbol,
             KLINE_TYPE_DAILY,
             0,
         )
@@ -1555,7 +1555,7 @@ mod tests {
         // 1. Exhausted history when cutoff precedes earliest available bar -> Ok(empty, has_more=false).
         let exhausted = paginate_daily_bars(
             Market::Sz,
-            SAMPLE.symbol,
+            &SAMPLE.symbol,
             Adjust::Qfq,
             400,
             Some(NaiveDate::from_ymd_opt(2020, 1, 1).unwrap()),
@@ -1565,14 +1565,14 @@ mod tests {
                     0 => decode_raw_frame(
                         QFQ_START0_FRAME,
                         Market::Sz,
-                        SAMPLE.symbol,
+                        &SAMPLE.symbol,
                         KLINE_TYPE_DAILY,
                         0,
                     ),
                     699 => decode_raw_frame(
                         QFQ_START699_FRAME,
                         Market::Sz,
-                        SAMPLE.symbol,
+                        &SAMPLE.symbol,
                         KLINE_TYPE_DAILY,
                         699,
                     ),
@@ -1597,7 +1597,7 @@ mod tests {
         // 2. Empty response from the very first offset -> Err(NoData) (source failure, not exhausted history).
         let no_data = paginate_daily_bars(
             Market::Sz,
-            SAMPLE.symbol,
+            &SAMPLE.symbol,
             Adjust::Qfq,
             400,
             None,
@@ -1623,7 +1623,7 @@ mod tests {
         let mut calls = 0usize;
         let dup_err = paginate_daily_bars(
             Market::Sz,
-            SAMPLE.symbol,
+            &SAMPLE.symbol,
             Adjust::Qfq,
             800,
             None,
@@ -1634,7 +1634,7 @@ mod tests {
                     let mut reply = decode_raw_frame(
                         QFQ_START0_FRAME,
                         Market::Sz,
-                        SAMPLE.symbol,
+                        &SAMPLE.symbol,
                         KLINE_TYPE_DAILY,
                         0,
                     )?;
@@ -1651,7 +1651,7 @@ mod tests {
         // 4. Server ignoring start offset (echoing start=0 when offset=699) returns WrongOffset.
         let wrong_offset_page = paginate_daily_bars(
             Market::Sz,
-            SAMPLE.symbol,
+            &SAMPLE.symbol,
             Adjust::Qfq,
             800,
             None,
@@ -1660,7 +1660,7 @@ mod tests {
                 decode_raw_frame(
                     QFQ_START0_FRAME,
                     Market::Sz,
-                    SAMPLE.symbol,
+                    &SAMPLE.symbol,
                     KLINE_TYPE_DAILY,
                     0,
                 )
@@ -1680,7 +1680,7 @@ mod tests {
         let mut bad_method = QFQ_START0_FRAME[..64].to_vec();
         bad_method[10..12].copy_from_slice(&0x0523u16.to_le_bytes());
         assert_eq!(
-            decode_raw_frame(&bad_method, Market::Sz, SAMPLE.symbol, KLINE_TYPE_DAILY, 0)
+            decode_raw_frame(&bad_method, Market::Sz, &SAMPLE.symbol, KLINE_TYPE_DAILY, 0)
                 .unwrap_err(),
             MacError::WrongMethod {
                 expected: KMSG_MACSYMBOLBARS,
@@ -1701,7 +1701,7 @@ mod tests {
         bad_zlib[14..16].copy_from_slice(&64u16.to_le_bytes());
         bad_zlib.extend_from_slice(&[0xff, 0x00, 0xaa, 0x55]);
         assert!(matches!(
-            decode_raw_frame(&bad_zlib, Market::Sz, SAMPLE.symbol, KLINE_TYPE_DAILY, 0),
+            decode_raw_frame(&bad_zlib, Market::Sz, &SAMPLE.symbol, KLINE_TYPE_DAILY, 0),
             Err(MacError::Decompress(_))
         ));
 
@@ -1709,7 +1709,7 @@ mod tests {
             decode_raw_frame(
                 &QFQ_START0_FRAME[..100],
                 Market::Sz,
-                SAMPLE.symbol,
+                &SAMPLE.symbol,
                 KLINE_TYPE_DAILY,
                 0
             )
@@ -1721,7 +1721,7 @@ mod tests {
             decode_raw_frame(
                 QFQ_START0_FRAME,
                 Market::Sh,
-                SAMPLE.symbol,
+                &SAMPLE.symbol,
                 KLINE_TYPE_DAILY,
                 0
             ),
@@ -1732,7 +1732,7 @@ mod tests {
             Err(MacError::WrongInstrument { .. })
         ));
         assert_eq!(
-            decode_raw_frame(QFQ_START0_FRAME, Market::Sz, SAMPLE.symbol, 5, 0).unwrap_err(),
+            decode_raw_frame(QFQ_START0_FRAME, Market::Sz, &SAMPLE.symbol, 5, 0).unwrap_err(),
             MacError::WrongPeriod {
                 expected: 5,
                 actual: KLINE_TYPE_DAILY as u8,
@@ -1742,7 +1742,7 @@ mod tests {
             decode_raw_frame(
                 QFQ_START0_FRAME,
                 Market::Sz,
-                SAMPLE.symbol,
+                &SAMPLE.symbol,
                 KLINE_TYPE_DAILY,
                 699
             )
@@ -1834,7 +1834,7 @@ mod tests {
         let page = fetch_daily_from_candidates_with(
             &[stalled_addr, healthy_addr.clone()],
             Market::Sz,
-            SAMPLE.symbol,
+            &SAMPLE.symbol,
             DEFAULT_INITIAL_LIMIT,
             None,
             Adjust::Qfq,
@@ -1864,10 +1864,10 @@ mod tests {
     #[ignore = "makes a read-only request to TDX MAC"]
     async fn live_tdx_mac_daily_kline_pages() {
         let config = MacClientConfig::default();
-        let market = Market::from_code(SAMPLE.market).unwrap();
+        let market = Market::from_code(&SAMPLE.market).unwrap();
         let page1 = fetch_daily_kline(
             market,
-            SAMPLE.symbol,
+            &SAMPLE.symbol,
             DEFAULT_INITIAL_LIMIT,
             Adjust::Qfq,
             &config,
@@ -1887,7 +1887,7 @@ mod tests {
             .expect("page1 must provide next_before_date");
         let page2 = fetch_daily_kline_before(
             market,
-            SAMPLE.symbol,
+            &SAMPLE.symbol,
             DEFAULT_PAGE_LIMIT,
             next_before,
             Adjust::Qfq,
@@ -1912,7 +1912,7 @@ mod tests {
         // Also check unadjusted on the same recent window to confirm QFQ adjustment is active.
         let page1_none = fetch_daily_kline(
             market,
-            SAMPLE.symbol,
+            &SAMPLE.symbol,
             DEFAULT_INITIAL_LIMIT,
             Adjust::None,
             &config,
@@ -1926,7 +1926,7 @@ mod tests {
         // Verify real upstream end-of-history (prior to 002241.SZ IPO on 2008-05-22).
         let before_ipo = fetch_daily_kline_before(
             market,
-            SAMPLE.symbol,
+            &SAMPLE.symbol,
             DEFAULT_PAGE_LIMIT,
             "2008-05-01",
             Adjust::Qfq,

@@ -82,7 +82,7 @@ pub fn fqt_from_adjust(adjust: Adjust) -> &'static str {
 
 fn build_request(
     client: &Client,
-    instrument: Instrument,
+    instrument: &Instrument,
     adjust: Adjust,
     limit: usize,
     before: Option<NaiveDate>,
@@ -122,7 +122,7 @@ fn build_request(
 
 pub async fn fetch_daily_kline(
     client: &Client,
-    instrument: Instrument,
+    instrument: &Instrument,
     limit: usize,
     before: Option<NaiveDate>,
     adjust: Adjust,
@@ -157,7 +157,7 @@ pub async fn fetch_daily_kline(
 
 pub fn parse_response(
     bytes: &[u8],
-    instrument: Instrument,
+    instrument: &Instrument,
     adjust: Adjust,
     limit: usize,
     before: Option<NaiveDate>,
@@ -331,7 +331,7 @@ mod tests {
         let http = client().unwrap();
         let moutai = Instrument::lookup("600519.SH").unwrap();
 
-        let req_qfq = build_request(&http, SAMPLE, Adjust::Qfq, 800, None, 1764200000000).unwrap();
+        let req_qfq = build_request(&http, &SAMPLE, Adjust::Qfq, 800, None, 1764200000000).unwrap();
         let url_qfq = req_qfq.url().as_str();
         assert!(url_qfq.starts_with(ENDPOINT));
         assert!(url_qfq.contains("secid=0.002241"));
@@ -342,8 +342,15 @@ mod tests {
         assert_eq!(req_qfq.headers()[header::REFERER], REFERER);
 
         let cutoff = NaiveDate::from_ymd_opt(2023, 8, 7).unwrap();
-        let req_hfq =
-            build_request(&http, moutai, Adjust::Hfq, 400, Some(cutoff), 1764200000001).unwrap();
+        let req_hfq = build_request(
+            &http,
+            &moutai,
+            Adjust::Hfq,
+            400,
+            Some(cutoff),
+            1764200000001,
+        )
+        .unwrap();
         let url_hfq = req_hfq.url().as_str();
         assert!(url_hfq.contains("secid=1.600519"));
         assert!(url_hfq.contains("fqt=2"));
@@ -356,7 +363,7 @@ mod tests {
     #[test]
     fn parses_eastmoney_fixture_normalizes_volume_and_handles_paging_and_errors() {
         // Limit 6 with 7 bars in fixture -> trims oldest, sets has_more = true
-        let page = parse_response(SAMPLE_JSON, SAMPLE, Adjust::Qfq, 6, None).unwrap();
+        let page = parse_response(SAMPLE_JSON, &SAMPLE, Adjust::Qfq, 6, None).unwrap();
         assert_eq!(page.code, "002241.SZ");
         assert_eq!(page.name, "歌尔股份");
         assert_eq!(page.source, "eastmoney");
@@ -384,7 +391,7 @@ mod tests {
         let exhausted = parse_response(
             r#"{"rc":0,"code":0,"data":{"code":"002241","market":0,"name":"歌尔股份","klines":[]}}"#
                 .as_bytes(),
-            SAMPLE,
+            &SAMPLE,
             Adjust::None,
             400,
             Some(old_cutoff),
@@ -397,7 +404,7 @@ mod tests {
         // Bad paged responses MUST return Err (NOT clean exhaustion) so KlineRouter falls back to `tdx`:
         // 1) Server ignored `end` and returned only newer dates
         assert!(matches!(
-            parse_response(SAMPLE_JSON, SAMPLE, Adjust::Qfq, 400, Some(old_cutoff)),
+            parse_response(SAMPLE_JSON, &SAMPLE, Adjust::Qfq, 400, Some(old_cutoff)),
             Err(EastMoneyError::Decode(_))
         ));
         // 2) Malformed kline rows
@@ -405,7 +412,7 @@ mod tests {
             parse_response(
                 r#"{"rc":0,"code":0,"data":{"code":"002241","market":0,"name":"歌尔股份","klines":["corrupted,row"]}}"#
                     .as_bytes(),
-                SAMPLE,
+                &SAMPLE,
                 Adjust::Qfq,
                 400,
                 Some(old_cutoff),
@@ -416,7 +423,7 @@ mod tests {
         assert!(matches!(
             parse_response(
                 br#"{"rc":0,"code":0,"data":{"code":"","market":0,"name":"","klines":[]}}"#,
-                SAMPLE,
+                &SAMPLE,
                 Adjust::Qfq,
                 400,
                 Some(old_cutoff),
@@ -428,7 +435,7 @@ mod tests {
         assert!(matches!(
             parse_response(
                 br#"{"rc":0,"data":{"code":"002241","market":0}}"#,
-                SAMPLE,
+                &SAMPLE,
                 Adjust::Qfq,
                 400,
                 Some(old_cutoff),
@@ -438,7 +445,7 @@ mod tests {
         assert_eq!(
             parse_response(
                 br#"{"rc":0,"data":{"code":"002241","market":1,"klines":[]}}"#,
-                SAMPLE,
+                &SAMPLE,
                 Adjust::Qfq,
                 400,
                 Some(old_cutoff),
@@ -452,7 +459,7 @@ mod tests {
         // Wrong instrument code rejected
         let moutai = Instrument::lookup("600519.SH").unwrap();
         assert!(matches!(
-            parse_response(SAMPLE_JSON, moutai, Adjust::Qfq, 10, None),
+            parse_response(SAMPLE_JSON, &moutai, Adjust::Qfq, 10, None),
             Err(EastMoneyError::WrongInstrument { .. })
         ));
 
@@ -460,7 +467,7 @@ mod tests {
         assert!(matches!(
             parse_response(
                 br#"{"rc":102,"code":0,"data":null}"#,
-                SAMPLE,
+                &SAMPLE,
                 Adjust::Qfq,
                 10,
                 None
@@ -470,7 +477,7 @@ mod tests {
 
         // HTML bot/error page rejected
         assert!(matches!(
-            parse_response(b"<html>blocked</html>", SAMPLE, Adjust::Qfq, 10, None),
+            parse_response(b"<html>blocked</html>", &SAMPLE, Adjust::Qfq, 10, None),
             Err(EastMoneyError::Decode(_))
         ));
     }
@@ -479,7 +486,7 @@ mod tests {
     #[ignore = "makes a read-only request to Eastmoney"]
     async fn live_eastmoney_daily_kline() {
         let http = client().unwrap();
-        let page = fetch_daily_kline(&http, SAMPLE, 20, None, Adjust::Qfq)
+        let page = fetch_daily_kline(&http, &SAMPLE, 20, None, Adjust::Qfq)
             .await
             .unwrap();
         assert!(!page.bars.is_empty());

@@ -1,13 +1,14 @@
 pub mod alerts;
 mod commands;
 pub mod eastmoney;
-mod instrument;
+pub mod instrument;
 pub mod kline_router;
 mod monitor;
 pub mod sina_kline;
+pub mod sina_quote;
 pub mod tdx_mac;
 pub mod tdx_std;
-mod tencent;
+pub mod tencent;
 pub mod tencent_kline;
 mod tray;
 mod watchlist;

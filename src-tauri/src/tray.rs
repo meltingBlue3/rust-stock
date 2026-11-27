@@ -20,6 +20,7 @@ const MENU_QUIT: &str = "tray-quit";
 #[serde(rename_all = "camelCase")]
 pub struct FocusAlertEvent {
     pub ts_code: String,
+    pub instrument_key: Option<String>,
     pub event_id: Option<i64>,
 }
 
@@ -31,11 +32,20 @@ pub fn show_and_focus_main_window(app: &AppHandle) {
     }
 }
 
-pub fn focus_alert_target(app: &AppHandle, ts_code: String, event_id: Option<i64>) {
+pub fn focus_alert_target(
+    app: &AppHandle,
+    ts_code: String,
+    instrument_key: Option<String>,
+    event_id: Option<i64>,
+) {
     show_and_focus_main_window(app);
     let _ = app.emit(
         "focus-alert-instrument",
-        FocusAlertEvent { ts_code, event_id },
+        FocusAlertEvent {
+            ts_code,
+            instrument_key,
+            event_id,
+        },
     );
 }
 
@@ -52,7 +62,7 @@ fn tooltip_text(enabled_alert_count: usize) -> String {
     if enabled_alert_count > 0 {
         format!("Rust Stock · 监控 {enabled_alert_count} 条预警")
     } else {
-        "Rust Stock · A 股看盘（后台运行中）".to_string()
+        "Rust Stock · 多市场看盘（后台运行中）".to_string()
     }
 }
 
@@ -73,7 +83,7 @@ fn build_tray_menu(
             "⚡ {} ({}) {} · 定位",
             event.name,
             event.ts_code,
-            event.rule_type.format_threshold(event.threshold)
+            event.formatted_threshold()
         );
         let jump_item = MenuItem::with_id(app, MENU_JUMP_ALERT, jump_label, true, None::<&str>)?;
         Menu::with_items(
@@ -100,13 +110,16 @@ pub fn setup_tray(
     enabled_alert_count: usize,
     latest_event: Option<&AlertEvent>,
 ) -> tauri::Result<()> {
-    // Register native notification click handler so tapping a Windows Toast
-    // wakes the window and jumps directly to the triggered stock.
     let action_handle = app.clone();
     let _ = app.notification().on_action(move |performed| {
         let extra_ts_code = performed
             .notification()
             .and_then(|n| n.extra().get("tsCode"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let extra_key = performed
+            .notification()
+            .and_then(|n| n.extra().get("instrumentKey"))
             .and_then(|v| v.as_str())
             .map(str::to_string);
         let extra_event_id = performed
@@ -115,12 +128,17 @@ pub fn setup_tray(
             .and_then(|v| v.as_i64());
 
         if let Some(ts_code) = extra_ts_code {
-            focus_alert_target(&action_handle, ts_code, extra_event_id);
+            focus_alert_target(&action_handle, ts_code, extra_key, extra_event_id);
         } else if let Some(state) = action_handle.try_state::<AppState>()
             && let Ok(guard) = state.latest_alert_event.lock()
             && let Some(event) = guard.as_ref()
         {
-            focus_alert_target(&action_handle, event.ts_code.clone(), Some(event.id));
+            focus_alert_target(
+                &action_handle,
+                event.ts_code.clone(),
+                Some(event.storage_key()),
+                Some(event.id),
+            );
         } else {
             show_and_focus_main_window(&action_handle);
         }
@@ -152,7 +170,12 @@ pub fn setup_tray(
                     .try_state::<AppState>()
                     .and_then(|state| state.latest_alert_event.lock().ok().and_then(|g| g.clone()));
                 if let Some(alert_event) = target {
-                    focus_alert_target(app, alert_event.ts_code, Some(alert_event.id));
+                    focus_alert_target(
+                        app,
+                        alert_event.ts_code.clone(),
+                        Some(alert_event.storage_key()),
+                        Some(alert_event.id),
+                    );
                 } else {
                     show_and_focus_main_window(app);
                 }
@@ -194,16 +217,16 @@ pub fn send_alert_notification(app: &AppHandle, event: &AlertEvent) {
         Some(pct) => format!("（{pct:.2}%）"),
         None => String::new(),
     };
+    let price_str = event.formatted_trigger_price();
     let body = if event.alert_id == 0 {
         format!(
-            "现价 {:.2} 元{change_str} · 行情时间 {}（点击通知或托盘菜单可定位至 {}）。",
-            event.trigger_price, event.quote_time, event.ts_code
+            "现价 {price_str}{change_str} · 行情时间 {}（点击通知或托盘菜单可定位至 {}）。",
+            event.quote_time, event.ts_code
         )
     } else {
         format!(
-            "现价 {:.2} 元{change_str} 已触及 {} · 来源：{}（{}）。",
-            event.trigger_price,
-            event.rule_type.format_threshold(event.threshold),
+            "现价 {price_str}{change_str} 已触及 {} · 来源：{}（{}）。",
+            event.formatted_threshold(),
             event.source,
             event.quote_time
         )
@@ -215,6 +238,7 @@ pub fn send_alert_notification(app: &AppHandle, event: &AlertEvent) {
         .title(title)
         .body(body)
         .extra("tsCode", &event.ts_code)
+        .extra("instrumentKey", event.storage_key())
         .extra("eventId", event.id)
         .show();
 }
