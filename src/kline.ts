@@ -7,9 +7,23 @@ export const DOWN_VOLUME_COLOR = "rgba(12, 148, 99, 0.52)";
 
 export const DEFAULT_INITIAL_LIMIT = 800;
 export const DEFAULT_PAGE_LIMIT = 400;
+export const MAX_DEEP_BARS = 8000;
 export const INITIAL_VISIBLE_BARS = 90;
 export const RIGHT_LOGICAL_GAP = 3;
 export const LEFT_EDGE_TRIGGER_BARS = 15;
+
+/**
+ * Computes the reload bar count when switching to a fallback source mid-pagination,
+ * preserving all already-browsed history plus the earlier page that triggered the switch.
+ */
+export function computeSourceSwitchReloadLimit(
+  loadedBarCount: number,
+  initialLimit = DEFAULT_INITIAL_LIMIT,
+  pageLimit = DEFAULT_PAGE_LIMIT,
+): number {
+  const safeLoaded = Math.max(0, Math.floor(loadedBarCount));
+  return Math.min(MAX_DEEP_BARS, Math.max(initialLimit, safeLoaded + pageLimit));
+}
 
 export const ADJUST_OPTIONS: ReadonlyArray<{ value: Adjust; label: string }> = [
   { value: "qfq", label: "前复权" },
@@ -240,15 +254,21 @@ export function applyInitialKlineSuccess(
 
 /**
  * On initial/switch failure: preserves existing `bars` and `loaded` ONLY when
- * refreshing the exact same loaded adjust口径; otherwise clears both `bars` and
- * `loaded` so stale adjust/source/as-of metadata is never shown.
+ * refreshing the exact same instrument code AND loaded adjust口径; otherwise clears
+ * both `bars` and `loaded` so stale stock/adjust/source/as-of metadata is never shown.
  */
 export function applyInitialKlineFailure(
   prev: KlineViewState,
   adjust: Adjust,
   errorMessage: string,
+  targetCode?: string,
 ): KlineViewState {
+  const sameInstrument =
+    targetCode === undefined ||
+    (prev.loaded !== null &&
+      prev.loaded.code.toUpperCase() === targetCode.trim().toUpperCase());
   const canKeepExisting =
+    sameInstrument &&
     prev.bars.length > 0 &&
     prev.loaded !== null &&
     prev.loaded.requestedAdjust === adjust &&

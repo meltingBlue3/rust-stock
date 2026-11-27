@@ -12,6 +12,7 @@ import {
   checkPageAppendCompatibility,
   computeInitialLogicalRange,
   computeNextLogicalRangeAfterPrepend,
+  computeSourceSwitchReloadLimit,
   createEmptyKlineState,
   directionClass,
   formatAdjustLabel,
@@ -163,17 +164,35 @@ test("separates pending/failed adjust requests from loaded series metadata witho
   assert.equal(failedHfq.initialError, "通达信 MAC 请求超时。");
   assert.equal(hasLoadedAdjustMismatch(failedHfq.loaded), false);
 
-  // 4. Failed same-adjust refresh preserves matching loaded bars & metadata non-destructively
+  // 4. Failed same-adjust refresh on the SAME stock preserves matching loaded bars & metadata
   const pendingRefresh = beginInitialKlineRequest(state, "qfq");
   const failedRefresh = applyInitialKlineFailure(
     pendingRefresh,
     "qfq",
     "连接失败",
+    "002241.SZ",
   );
   assert.equal(failedRefresh.bars.length, 10);
   assert.equal(failedRefresh.loaded?.actualAdjust, "qfq");
   assert.equal(failedRefresh.initialError, "连接失败");
   assert.equal(hasLoadedAdjustMismatch(failedRefresh.loaded), false);
+
+  // 4b. Failed load for a DIFFERENT stock with the same adjust MUST NOT preserve the previous stock's bars
+  const failedOtherStock = applyInitialKlineFailure(
+    pendingRefresh,
+    "qfq",
+    "全部日 K 数据源均不可用",
+    "600519.SH",
+  );
+  assert.equal(failedOtherStock.bars.length, 0);
+  assert.equal(failedOtherStock.loaded, null);
+  assert.equal(failedOtherStock.initialError, "全部日 K 数据源均不可用");
+
+  // 4c. Mid-pagination source-switch reload preserves all already-browsed bars + next page
+  assert.equal(computeSourceSwitchReloadLimit(0), 800);
+  assert.equal(computeSourceSwitchReloadLimit(800), 1200);
+  assert.equal(computeSourceSwitchReloadLimit(1200), 1600);
+  assert.equal(computeSourceSwitchReloadLimit(7900), 8000);
 
   // 5. True server mismatch (requested hfq, server actually returned qfq) IS reported
   const trueMismatch = applyInitialKlineSuccess(

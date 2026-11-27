@@ -186,7 +186,10 @@ pub fn parse_response(
     let Some(data) = parsed.data else {
         return Err(EastMoneyError::NoData);
     };
-    if !data.code.is_empty() && !data.code.eq_ignore_ascii_case(instrument.symbol) {
+    if data.code.trim().is_empty() {
+        return Err(EastMoneyError::NoData);
+    }
+    if !data.code.eq_ignore_ascii_case(instrument.symbol) {
         return Err(EastMoneyError::WrongInstrument {
             expected: instrument.symbol.to_string(),
             actual: data.code,
@@ -194,14 +197,19 @@ pub fn parse_response(
     }
 
     let mut by_date: BTreeMap<NaiveDate, DailyBar> = BTreeMap::new();
+    let mut parsed_valid_count = 0usize;
+    let mut skipped_invalid_count = 0usize;
     for line in &data.klines {
         if let Some((date, bar)) = parse_kline_row(line) {
+            parsed_valid_count += 1;
             if let Some(cutoff) = before
                 && date > cutoff
             {
                 continue;
             }
             by_date.entry(date).or_insert(bar);
+        } else {
+            skipped_invalid_count += 1;
         }
     }
 
@@ -212,6 +220,20 @@ pub fn parse_response(
     };
 
     if by_date.is_empty() {
+        // Distinguish authoritative empty history (server confirmed instrument code and returned
+        // zero klines for `before`) from malformed/corrupted payloads or responses where the
+        // server ignored `end` and returned only newer dates. Only clean exhaustion returns Ok;
+        // bad responses return Err so `KlineRouter` can fall back to `tdx`.
+        if !data.klines.is_empty() {
+            if parsed_valid_count == 0 && skipped_invalid_count > 0 {
+                return Err(EastMoneyError::Decode(
+                    "东方财富返回了无法解析的 K 线行".into(),
+                ));
+            }
+            return Err(EastMoneyError::Decode(
+                "东方财富分页响应未按截止日期过滤".into(),
+            ));
+        }
         if before.is_some() {
             return Ok(DailyKLinePage {
                 code: instrument.ts_code(),
@@ -377,13 +399,50 @@ mod tests {
         assert_eq!(last.turnover_rate, Some(1.74));
         assert!(last.volume_ratio.is_some());
 
-        // Cutoff filtering & exhausted page
-        let old_cutoff = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
-        let exhausted =
-            parse_response(SAMPLE_JSON, SAMPLE, Adjust::None, 400, Some(old_cutoff)).unwrap();
+        // Authoritative clean exhaustion: server confirms matching symbol and empty klines
+        let old_cutoff = NaiveDate::from_ymd_opt(2008, 5, 1).unwrap();
+        let exhausted = parse_response(
+            r#"{"rc":0,"code":0,"data":{"code":"002241","name":"歌尔股份","klines":[]}}"#
+                .as_bytes(),
+            SAMPLE,
+            Adjust::None,
+            400,
+            Some(old_cutoff),
+        )
+        .unwrap();
         assert!(exhausted.bars.is_empty());
         assert!(!exhausted.has_more);
         assert_eq!(exhausted.actual_adjust, Adjust::None);
+
+        // Bad paged responses MUST return Err (NOT clean exhaustion) so KlineRouter falls back to `tdx`:
+        // 1) Server ignored `end` and returned only newer dates
+        assert!(matches!(
+            parse_response(SAMPLE_JSON, SAMPLE, Adjust::Qfq, 400, Some(old_cutoff)),
+            Err(EastMoneyError::Decode(_))
+        ));
+        // 2) Malformed kline rows
+        assert!(matches!(
+            parse_response(
+                r#"{"rc":0,"code":0,"data":{"code":"002241","name":"歌尔股份","klines":["corrupted,row"]}}"#
+                    .as_bytes(),
+                SAMPLE,
+                Adjust::Qfq,
+                400,
+                Some(old_cutoff),
+            ),
+            Err(EastMoneyError::Decode(_))
+        ));
+        // 3) Missing code with empty klines (soft-blocked shell response)
+        assert!(matches!(
+            parse_response(
+                br#"{"rc":0,"code":0,"data":{"code":"","name":"","klines":[]}}"#,
+                SAMPLE,
+                Adjust::Qfq,
+                400,
+                Some(old_cutoff),
+            ),
+            Err(EastMoneyError::NoData)
+        ));
 
         // Wrong instrument code rejected
         let moutai = Instrument::lookup("600519.SH").unwrap();

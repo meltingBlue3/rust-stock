@@ -251,6 +251,21 @@ pub fn evaluate_alerts(
         let Some(quote) = quotes_by_key.get(&alert.storage_key()) else {
             continue;
         };
+        // During an active trading session, ignore stale previous-day closing quotes
+        // (e.g. before today's first tick arrives at 09:15) so they neither fire false alerts
+        // nor consume today's `once_per_day` / cooldown budget.
+        if is_trading_session && quote.trading_date != today_str {
+            continue;
+        }
+        // Even in after-hours verification mode, never trigger on a quote strictly older
+        // than the alert's last triggered date.
+        if alert
+            .last_triggered_date
+            .as_deref()
+            .is_some_and(|last_date| quote.trading_date.as_str() < last_date)
+        {
+            continue;
+        }
         let Some(effective_price) = quote.effective_price() else {
             continue;
         };
@@ -422,14 +437,70 @@ pub fn delete_alert(connection: &mut Connection, id: i64) -> Result<Vec<PriceAle
     Ok(alerts)
 }
 
-pub fn record_trigger(connection: &mut Connection, hit: &AlertTriggerHit) -> Result<AlertEvent> {
+/// Atomically verifies the alert is still active, enabled, and not yet triggered inside
+/// the cooldown / `once_per_day` window before persisting the trigger and event.
+///
+/// Returns `Ok(None)` if the user disabled or deleted the alert (or another tick already
+/// triggered it) while the network quote fetch was in flight.
+pub fn record_trigger(
+    connection: &mut Connection,
+    hit: &AlertTriggerHit,
+) -> Result<Option<(AlertEvent, usize)>> {
+    struct LiveAlertState {
+        enabled: i64,
+        removed_at: Option<String>,
+        cooldown_seconds: i64,
+        once_per_day: i64,
+        last_triggered_at: Option<i64>,
+        last_triggered_date: Option<String>,
+    }
+
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
+    let live_row = tx
+        .query_row(
+            "SELECT enabled, removed_at, cooldown_seconds, once_per_day,
+                    last_triggered_at, last_triggered_date
+             FROM price_alerts WHERE id = ?1",
+            params![hit.alert.id],
+            |row| {
+                Ok(LiveAlertState {
+                    enabled: row.get(0)?,
+                    removed_at: row.get(1)?,
+                    cooldown_seconds: row.get(2)?,
+                    once_per_day: row.get(3)?,
+                    last_triggered_at: row.get(4)?,
+                    last_triggered_date: row.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+
+    let Some(live) = live_row else {
+        return Ok(None);
+    };
+    if live.removed_at.is_some() || live.enabled == 0 {
+        return Ok(None);
+    }
+    if live.once_per_day != 0 {
+        if live.last_triggered_date.as_deref() == Some(hit.triggered_date.as_str()) {
+            return Ok(None);
+        }
+    } else if let Some(prev_ts) = live.last_triggered_at
+        && hit.triggered_at.saturating_sub(prev_ts) < live.cooldown_seconds.max(0)
+    {
+        return Ok(None);
+    }
+
+    let updated = tx.execute(
         "UPDATE price_alerts
          SET last_triggered_at = ?1, last_triggered_date = ?2
-         WHERE id = ?3 AND removed_at IS NULL",
+         WHERE id = ?3 AND removed_at IS NULL AND enabled = 1",
         params![hit.triggered_at, hit.triggered_date, hit.alert.id],
     )?;
+    if updated == 0 {
+        return Ok(None);
+    }
+
     tx.execute(
         "INSERT INTO alert_events
          (alert_id, market, kind, symbol, name, rule_type, threshold,
@@ -460,8 +531,13 @@ pub fn record_trigger(connection: &mut Connection, hit: &AlertTriggerHit) -> Res
         params![event_id],
         map_event_row,
     )?;
+    let enabled_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM price_alerts WHERE removed_at IS NULL AND enabled = 1",
+        [],
+        |row| row.get(0),
+    )?;
     tx.commit()?;
-    Ok(event)
+    Ok(Some((event, enabled_count.max(0) as usize)))
 }
 
 pub fn record_test_event(
@@ -722,7 +798,8 @@ mod tests {
             1
         );
 
-        // 4. once_per_day deduplicates same day and recovers on next trading day
+        // 4. once_per_day deduplicates same day, ignores stale previous-day quote on new day,
+        //    and triggers once a fresh trading_date quote arrives on the next trading day.
         let mut once_alert = sample_alert(AlertRuleType::PriceAbove, 22.00, true);
         once_alert.last_triggered_at = Some(morning.timestamp());
         once_alert.last_triggered_date = Some("2026-11-27".into());
@@ -730,9 +807,28 @@ mod tests {
         assert!(
             evaluate_alerts(&[once_alert.clone()], &quotes, later_same_day, true, false).is_empty()
         );
-        let next_trading_day = dt_bj(2026, 11, 30, 9, 30, 0);
+        // Monday 09:15 with Friday's stale quote (`trading_date = "2026-11-27"`) must NOT fire
+        // or consume Monday's once_per_day quota!
+        let next_day_open = dt_bj(2026, 11, 30, 9, 15, 0);
+        assert!(
+            evaluate_alerts(&[once_alert.clone()], &quotes, next_day_open, true, false).is_empty()
+        );
+        // Once Monday's fresh quote (`trading_date = "2026-11-30"`) arrives, it fires cleanly.
+        let mut next_day_quotes = HashMap::new();
+        let mut fresh_monday = sample_quote(22.15, Some(22.16), Some(22.14), 22.08);
+        fresh_monday.trading_date = "2026-11-30".into();
+        fresh_monday.time = "09:30:05".into();
+        next_day_quotes.insert(fresh_monday.storage_key(), fresh_monday);
+        let next_trading_day = dt_bj(2026, 11, 30, 9, 30, 5);
         assert_eq!(
-            evaluate_alerts(&[once_alert], &quotes, next_trading_day, true, false).len(),
+            evaluate_alerts(
+                &[once_alert],
+                &next_day_quotes,
+                next_trading_day,
+                true,
+                false
+            )
+            .len(),
             1
         );
 
@@ -828,9 +924,18 @@ mod tests {
                 triggered_date: "2026-11-27".into(),
                 triggered_at_text: "10:18:04".into(),
             };
-            let event = record_trigger(&mut conn, &hit).unwrap();
+            let (event, enabled_count) = record_trigger(&mut conn, &hit).unwrap().unwrap();
             assert_eq!(event.trigger_price, 22.08);
+            assert_eq!(enabled_count, 1);
             assert!(event.acknowledged_at.is_none());
+
+            // Concurrent duplicate hit inside cooldown must be rejected atomically without inserting an event
+            let dup_hit = AlertTriggerHit {
+                triggered_at: hit.triggered_at + 10,
+                ..hit.clone()
+            };
+            assert!(record_trigger(&mut conn, &dup_hit).unwrap().is_none());
+            assert_eq!(list_recent_events(&conn, 10).unwrap().len(), 1);
 
             let events = acknowledge_event(&mut conn, event.id).unwrap();
             assert!(events[0].acknowledged_at.is_some());
@@ -849,8 +954,33 @@ mod tests {
             assert!(!toggled[0].enabled);
             assert!(list_enabled_alerts(&conn).unwrap().is_empty());
 
+            // In-flight trigger evaluated before user disabled the alert MUST NOT fire or persist an event
+            let stale_disabled_hit = AlertTriggerHit {
+                alert: alerts[0].clone(),
+                trigger_price: 22.30,
+                change_percent: Some(2.2),
+                quote_time: "2026-11-27 10:30:00".into(),
+                source: "腾讯行情".into(),
+                triggered_at: 1_795_660_200,
+                triggered_date: "2026-11-27".into(),
+                triggered_at_text: "10:30:00".into(),
+            };
+            assert!(
+                record_trigger(&mut conn, &stale_disabled_hit)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(list_recent_events(&conn, 10).unwrap().len(), 1);
+
             let after_delete = delete_alert(&mut conn, alert_id).unwrap();
             assert!(after_delete.is_empty());
+            // In-flight trigger after deletion also returns None
+            assert!(
+                record_trigger(&mut conn, &stale_disabled_hit)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(list_recent_events(&conn, 10).unwrap().len(), 1);
             let total_rows: i64 = conn
                 .query_row("SELECT COUNT(*) FROM price_alerts", [], |r| r.get(0))
                 .unwrap();

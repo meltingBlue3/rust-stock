@@ -123,10 +123,27 @@ pub async fn fetch(client: &Client, instrument: Instrument) -> Result<Quote, Str
     parse_single(&bytes, instrument).map_err(|error| error.to_string())
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchQuoteResult {
+    pub quotes: Vec<Quote>,
+    pub requested_keys: Vec<String>,
+    pub missing_keys: Vec<String>,
+    pub partial_error: Option<String>,
+}
+
 pub async fn fetch_batch(
     client: &Client,
     instruments: &[Instrument],
 ) -> Result<Vec<Quote>, String> {
+    fetch_batch_detailed(client, instruments)
+        .await
+        .map(|batch| batch.quotes)
+}
+
+pub async fn fetch_batch_detailed(
+    client: &Client,
+    instruments: &[Instrument],
+) -> Result<BatchQuoteResult, String> {
     let mut unique = Vec::with_capacity(instruments.len());
     let mut seen = HashSet::with_capacity(instruments.len());
     for &instrument in instruments {
@@ -135,9 +152,15 @@ pub async fn fetch_batch(
         }
     }
     if unique.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BatchQuoteResult {
+            quotes: Vec::new(),
+            requested_keys: Vec::new(),
+            missing_keys: Vec::new(),
+            partial_error: None,
+        });
     }
 
+    let requested_keys: Vec<String> = unique.iter().map(|i| i.storage_key()).collect();
     let mut all_quotes = Vec::with_capacity(unique.len());
     let mut last_error: Option<String> = None;
 
@@ -192,7 +215,27 @@ pub async fn fetch_batch(
         return Err(err);
     }
 
-    Ok(all_quotes)
+    let returned_keys: HashSet<String> = all_quotes.iter().map(Quote::storage_key).collect();
+    let missing_keys: Vec<String> = requested_keys
+        .iter()
+        .filter(|key| !returned_keys.contains(*key))
+        .cloned()
+        .collect();
+    let partial_error =
+        if !missing_keys.is_empty() {
+            Some(last_error.unwrap_or_else(|| {
+                format!("本轮批量刷新有 {} 只标的未返回报价。", missing_keys.len())
+            }))
+        } else {
+            last_error
+        };
+
+    Ok(BatchQuoteResult {
+        quotes: all_quotes,
+        requested_keys,
+        missing_keys,
+        partial_error,
+    })
 }
 
 fn parse_single(bytes: &[u8], instrument: Instrument) -> Result<Quote, ParseError> {

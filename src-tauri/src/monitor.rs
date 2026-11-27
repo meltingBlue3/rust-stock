@@ -22,6 +22,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 #[serde(rename_all = "camelCase")]
 pub struct QuotesUpdatedEvent {
     pub quotes: Vec<Quote>,
+    pub requested_keys: Vec<String>,
+    pub missing_keys: Vec<String>,
+    pub partial_error: Option<String>,
     pub fetched_at: String,
     pub trading_session: bool,
 }
@@ -106,7 +109,6 @@ pub fn spawn_monitor(
                 continue;
             };
 
-            let enabled_count = snapshot.enabled_alerts.len();
             let now_bj = alerts::beijing_now();
             let is_holiday = holiday_cache.is_holiday(&quote_client, now_bj).await;
             let is_trading = alerts::is_a_share_trading_time(now_bj, is_holiday);
@@ -124,12 +126,15 @@ pub fn spawn_monitor(
             }
 
             let time_text = now_bj.format("%H:%M:%S").to_string();
-            match tencent::fetch_batch(&quote_client, &snapshot.instruments).await {
-                Ok(quotes) => {
+            match tencent::fetch_batch_detailed(&quote_client, &snapshot.instruments).await {
+                Ok(batch) => {
                     let _ = app.emit(
                         "quotes-updated",
                         QuotesUpdatedEvent {
-                            quotes: quotes.clone(),
+                            quotes: batch.quotes.clone(),
+                            requested_keys: batch.requested_keys,
+                            missing_keys: batch.missing_keys,
+                            partial_error: batch.partial_error,
                             fetched_at: time_text,
                             trading_session: is_trading,
                         },
@@ -138,7 +143,8 @@ pub fn spawn_monitor(
                     if !snapshot.enabled_alerts.is_empty()
                         && (is_trading || snapshot.allow_after_hours)
                     {
-                        let quotes_by_key: HashMap<String, Quote> = quotes
+                        let quotes_by_key: HashMap<String, Quote> = batch
+                            .quotes
                             .into_iter()
                             .map(|quote| (quote.storage_key(), quote))
                             .collect();
@@ -162,13 +168,13 @@ pub fn spawn_monitor(
                             })
                             .await;
 
-                            if let Ok(Ok(event)) = persisted {
+                            if let Ok(Ok(Some((event, live_enabled_count)))) = persisted {
                                 if let Ok(mut guard) = latest_alert_event.lock() {
                                     *guard = Some(event.clone());
                                 }
                                 let _ = app.emit("alert-triggered", &event);
                                 tray::send_alert_notification(&app, &event);
-                                tray::refresh_tray(&app, enabled_count, Some(&event));
+                                tray::refresh_tray(&app, live_enabled_count, Some(&event));
                             }
                         }
                     }

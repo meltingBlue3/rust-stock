@@ -97,10 +97,54 @@ test("preserves last valid quotes on network refresh failure and clears stale ma
     [makeQuote({ price: 22.01, time: "10:20:11" })],
     "10:20:12",
     true,
+    [key],
+    null,
   );
   assert.equal(recovered.byKey[key]?.quote.price, 22.01);
   assert.equal(recovered.byKey[key]?.staleError, null);
   assert.equal(recovered.lastRefreshError, null);
+});
+
+test("marks omitted instruments stale on partial batch failure while updating returned ones", () => {
+  let store = createEmptyQuotesStore();
+  const goertek = makeQuote({ price: 22.0, time: "10:15:00" });
+  const moutai = makeQuote({
+    code: "sh600519",
+    tsCode: "600519.SH",
+    market: "SH",
+    symbol: "600519",
+    name: "贵州茅台",
+    price: 1471.27,
+    time: "10:15:00",
+  });
+  const k1 = instrumentKey(goertek);
+  const k2 = instrumentKey(moutai);
+
+  store = mergeQuoteBatch(store, [goertek, moutai], "10:15:01", true, [k1, k2]);
+  assert.equal(store.byKey[k1]?.staleError, null);
+  assert.equal(store.byKey[k2]?.staleError, null);
+  assert.equal(store.lastRefreshError, null);
+
+  // Next tick requests both [k1, k2], but only k1 returns (k2 omitted due to partial chunk failure)
+  const partial = mergeQuoteBatch(
+    store,
+    [makeQuote({ price: 22.12, time: "10:15:05" })],
+    "10:15:06",
+    true,
+    [k1, k2],
+    "本轮批量刷新有 1 只标的未返回报价。",
+  );
+  assert.equal(partial.byKey[k1]?.quote.price, 22.12);
+  assert.equal(partial.byKey[k1]?.staleError, null);
+  assert.equal(partial.byKey[k2]?.quote.price, 1471.27); // preserved!
+  assert.equal(
+    partial.byKey[k2]?.staleError,
+    "本轮批量刷新有 1 只标的未返回报价。",
+  );
+  assert.equal(
+    partial.lastRefreshError,
+    "本轮批量刷新有 1 只标的未返回报价。",
+  );
 });
 
 test("clears loaded K-line metadata cleanly on stock switch and formats alert rules", () => {

@@ -80,12 +80,21 @@ export function mergeQuoteBatch(
   quotes: readonly Quote[],
   fetchedAt: string,
   tradingSession: boolean,
+  requestedKeys?: readonly string[],
+  partialError?: string | null,
 ): QuotesStore {
   const nextByKey: Record<string, QuoteEntry> = { ...store.byKey };
+  const returnedKeys = new Set<string>();
+
   for (const quote of quotes) {
     const key = instrumentKey(quote);
+    returnedKeys.add(key);
     const existing = nextByKey[key];
     if (existing && !isQuoteNotOlder(quote, existing.quote)) {
+      nextByKey[key] = {
+        ...existing,
+        staleError: null,
+      };
       continue;
     }
     nextByKey[key] = {
@@ -94,11 +103,37 @@ export function mergeQuoteBatch(
       staleError: null,
     };
   }
+
+  let missingCount = 0;
+  if (requestedKeys && requestedKeys.length > 0) {
+    const missingReason =
+      partialError?.trim() || "本轮批量刷新未返回最新报价";
+    for (const key of requestedKeys) {
+      if (returnedKeys.has(key)) {
+        continue;
+      }
+      missingCount += 1;
+      const existing = nextByKey[key];
+      if (existing) {
+        nextByKey[key] = {
+          ...existing,
+          staleError: missingReason,
+        };
+      }
+    }
+  }
+
+  const nextRefreshError =
+    missingCount > 0
+      ? partialError?.trim() ||
+        `本轮批量刷新有 ${missingCount} 只标的未返回报价（点击重试）`
+      : partialError?.trim() || null;
+
   return {
     byKey: nextByKey,
     batchSeq: store.batchSeq + 1,
     lastRefreshAt: fetchedAt,
-    lastRefreshError: null,
+    lastRefreshError: nextRefreshError,
     tradingSession,
   };
 }

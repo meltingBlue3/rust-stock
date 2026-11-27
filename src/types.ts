@@ -86,6 +86,9 @@ export type Quote = {
 
 export type QuotesUpdatedPayload = {
   quotes: Quote[];
+  requestedKeys?: string[];
+  missingKeys?: string[];
+  partialError?: string | null;
   fetchedAt: string;
   tradingSession: boolean;
 };

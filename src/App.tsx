@@ -16,6 +16,7 @@ import {
   applyInitialKlineSuccess,
   beginInitialKlineRequest,
   beginStockSwitchKlineRequest,
+  computeSourceSwitchReloadLimit,
   createEmptyKlineState,
   directionClass,
   formatAdjustLabel,
@@ -218,8 +219,10 @@ function App() {
   // Search autocomplete state
   const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState<Instrument[]>([]);
+  const [searchResultsQuery, setSearchResultsQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchHighlight, setSearchHighlight] = useState(0);
+  const [searchError, setSearchError] = useState("");
 
   // Alert & close confirmation modal state
   const [alertModalOpen, setAlertModalOpen] = useState(false);
@@ -245,6 +248,7 @@ function App() {
   // Unified request ownership: `selectionSeqRef` binds quote and K-line together
   // per active stock selection so superseded slow responses can never cross-wire.
   const selectionSeqRef = useRef(0);
+  const searchSubmitSeqRef = useRef(0);
   const quoteReqSeqRef = useRef(0);
   const klineReqSeqRef = useRef(0);
   const klineStateRef = useRef(kline);
@@ -296,10 +300,17 @@ function App() {
     async (items: Instrument[]) => {
       if (items.length === 0) return;
       const inputs = items.map((item) => instrumentDisplayCode(item));
+      const requestedKeys = items.map((item) => instrumentKey(item));
       try {
         const quotes = await invoke<Quote[]>("quote_batch", { inputs });
         setQuotesStore((prev) =>
-          mergeQuoteBatch(prev, quotes, nowTimeString(), prev.tradingSession),
+          mergeQuoteBatch(
+            prev,
+            quotes,
+            nowTimeString(),
+            prev.tradingSession,
+            requestedKeys,
+          ),
         );
       } catch (error) {
         setQuotesStore((prev) =>
@@ -316,6 +327,7 @@ function App() {
       adjust: Adjust,
       selectionId: number,
       pinnedSource?: string,
+      limitOverride?: number,
     ) => {
       const reqId = ++klineReqSeqRef.current;
       const isCurrent = () =>
@@ -328,7 +340,7 @@ function App() {
         const page = await invoke<DailyKLinePage>("daily_kline", {
           input,
           adjust,
-          limit: DEFAULT_INITIAL_LIMIT,
+          limit: limitOverride ?? DEFAULT_INITIAL_LIMIT,
           source: pinnedSource ?? null,
         });
         if (!isCurrent()) return;
@@ -336,7 +348,7 @@ function App() {
       } catch (error) {
         if (!isCurrent()) return;
         setKline((prev) =>
-          applyInitialKlineFailure(prev, adjust, String(error)),
+          applyInitialKlineFailure(prev, adjust, String(error), input),
         );
       }
     },
@@ -352,6 +364,7 @@ function App() {
       setActiveInstrument(target);
       setOrderbookOpen(false);
       setSearchOpen(false);
+      setSearchError("");
       setQuoteError("");
       setKline((prev) => beginStockSwitchKlineRequest(prev, adjust));
 
@@ -494,6 +507,8 @@ function App() {
               event.payload.quotes,
               event.payload.fetchedAt,
               event.payload.tradingSession,
+              event.payload.requestedKeys,
+              event.payload.partialError,
             ),
           );
         },
@@ -616,6 +631,7 @@ function App() {
     const trimmed = query.trim();
     if (!workspaceReady || !trimmed) {
       setSearchResults([]);
+      setSearchResultsQuery("");
       setSearchHighlight(0);
       return;
     }
@@ -628,11 +644,15 @@ function App() {
         (results) => {
           if (cancelled) return;
           setSearchResults(results);
+          setSearchResultsQuery(trimmed);
           setSearchHighlight(0);
           setSearchOpen(true);
         },
         () => {
-          if (!cancelled) setSearchResults([]);
+          if (!cancelled) {
+            setSearchResults([]);
+            setSearchResultsQuery("");
+          }
         },
       );
     }, 80);
@@ -768,50 +788,79 @@ function App() {
     const trimmed = input.trim();
     if (!workspaceReady || !trimmed) return;
 
-    if (searchResults.length > 0) {
+    // Only reuse cached autocomplete results if they belong to this exact input string
+    // (avoids picking stale dropdown results when pressing Enter before debounce fires).
+    if (searchResults.length > 0 && searchResultsQuery === trimmed) {
       const picked =
         searchResults[
           Math.min(searchHighlight, searchResults.length - 1)
         ] ?? searchResults[0];
       setQuery("");
       setSearchResults([]);
+      setSearchResultsQuery("");
       setSearchOpen(false);
       selectInstrument(picked);
       return;
     }
+
+    const submitSeq = ++searchSubmitSeqRef.current;
+    const baseSelectionId = selectionSeqRef.current;
+    const isStillValid = () =>
+      searchSubmitSeqRef.current === submitSeq &&
+      selectionSeqRef.current === baseSelectionId;
 
     try {
       const found = await invoke<Instrument[]>("search_instruments", {
         query: trimmed,
         limit: 1,
       });
+      if (!isStillValid()) return;
       if (found.length > 0) {
         setQuery("");
+        setSearchResults([]);
+        setSearchResultsQuery("");
         setSearchOpen(false);
         selectInstrument(found[0]);
         return;
       }
     } catch {
-      // Fall through to direct quote lookup for clear Chinese validation error
+      if (!isStillValid()) return;
+      // Fall through to direct quote lookup for alias forms like `600519.SS` or clear Chinese error
     }
 
-    const selectionId = ++selectionSeqRef.current;
-    const nextQuote = await loadQuote(trimmed, selectionId);
-    if (nextQuote && selectionSeqRef.current === selectionId) {
+    setQuoteBusy(true);
+    setSearchError("");
+    try {
+      const nextQuote = await invoke<Quote>("quote_stock", { input: trimmed });
+      if (!isStillValid()) return;
+      setQuoteBusy(false);
+      const selectionId = ++selectionSeqRef.current;
+      const adjust = klineStateRef.current.requestedAdjust;
       const resolved: Instrument = {
         market: nextQuote.market,
         kind: nextQuote.kind,
         symbol: nextQuote.symbol,
         name: nextQuote.name,
       };
-      setActiveInstrument(resolved);
-      setQuery("");
-      setSearchOpen(false);
-      void loadInitialKline(
-        nextQuote.tsCode,
-        klineStateRef.current.requestedAdjust,
-        selectionId,
+      setQuotesStore((prev) =>
+        mergeQuoteSingle(prev, nextQuote, nowTimeString()),
       );
+      setActiveInstrument(resolved);
+      setOrderbookOpen(false);
+      setQuery("");
+      setSearchResults([]);
+      setSearchResultsQuery("");
+      setSearchOpen(false);
+      setQuoteError("");
+      // Clear previous stock's K-line bars & loaded metadata immediately so an in-flight or failed
+      // K-line load can never leave the previous stock's chart visible under the newly selected title.
+      setKline((prev) => beginStockSwitchKlineRequest(prev, adjust));
+      void loadInitialKline(nextQuote.tsCode, adjust, selectionId);
+    } catch (error) {
+      if (isStillValid()) {
+        setQuoteBusy(false);
+        setSearchError(String(error));
+      }
     }
   }
 
@@ -1283,7 +1332,9 @@ function App() {
                   const key = instrumentKey(item);
                   const itemCode = instrumentDisplayCode(item);
                   const isActive = itemCode === code;
-                  const itemQuote = quotesStore.byKey[key]?.quote ?? null;
+                  const itemEntry = quotesStore.byKey[key];
+                  const itemQuote = itemEntry?.quote ?? null;
+                  const itemStale = Boolean(itemEntry?.staleError);
                   const rowDir = directionClass(
                     itemQuote?.changePercent ?? itemQuote?.change,
                   );
@@ -1295,17 +1346,30 @@ function App() {
                   return (
                     <div
                       key={key}
-                      className={`watch-row ${isActive ? "active" : ""}`}
+                      className={`watch-row ${isActive ? "active" : ""} ${itemStale ? "stale" : ""}`}
                       role="listitem"
                     >
                       <button
                         type="button"
                         className="watch-row-trigger"
+                        title={
+                          itemStale && itemQuote
+                            ? `上次更新 ${itemQuote.time} · ${itemEntry?.staleError}`
+                            : undefined
+                        }
                         onClick={() => selectInstrument(item)}
                       >
                         <div className="watch-id">
                           <div className="watch-name-row">
                             <span className="watch-name">{item.name}</span>
+                            {itemStale ? (
+                              <span
+                                className="watch-stale-tag"
+                                title={itemEntry?.staleError ?? "报价刷新失败"}
+                              >
+                                旧
+                              </span>
+                            ) : null}
                             {itemTriggered ? (
                               <span className="watch-bell triggered">
                                 已触发
@@ -1545,14 +1609,17 @@ function App() {
                   </div>
                 </div>
 
-                {quoteError && !quote ? (
+                {searchError || (quoteError && !quote) ? (
                   <div className="quote-error-bar" role="alert">
-                    <span>{quoteError}</span>
+                    <span>{searchError || quoteError}</span>
                     <button
                       type="button"
                       className="quote-error-close"
                       aria-label="关闭提示"
-                      onClick={() => setQuoteError("")}
+                      onClick={() => {
+                        setSearchError("");
+                        setQuoteError("");
+                      }}
                     >
                       ×
                     </button>
@@ -1670,14 +1737,18 @@ function App() {
                     selectionSeqRef.current,
                   )
                 }
-                onReloadWithSource={(source) =>
+                onReloadWithSource={(source) => {
+                  const targetLimit = computeSourceSwitchReloadLimit(
+                    klineStateRef.current.bars.length,
+                  );
                   void loadInitialKline(
                     code,
                     kline.requestedAdjust,
                     selectionSeqRef.current,
                     source,
-                  )
-                }
+                    targetLimit,
+                  );
+                }}
                 onLoadEarlier={(origin) => void loadEarlierKline(origin)}
                 onOpenAlerts={() => {
                   setAlertError("");

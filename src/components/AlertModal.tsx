@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { formatPrice } from "../kline.ts";
 import {
@@ -72,13 +72,18 @@ export function AlertModal({
   const [listScope, setListScope] = useState<"current" | "all">("current");
   const [localError, setLocalError] = useState("");
 
+  const quoteRef = useRef(quote);
+  quoteRef.current = quote;
+
+  // Initialize draft only when the modal opens or switches to a different stock,
+  // so 5-second background quote pushes never overwrite the user's in-progress draft.
   useEffect(() => {
     if (!open) return;
     setRuleType("price_above");
-    setThresholdText(defaultThresholdFor("price_above", quote));
+    setThresholdText(defaultThresholdFor("price_above", quoteRef.current));
     setDedupMode("cooldown");
     setLocalError("");
-  }, [open, tsCode, quote?.price]);
+  }, [open, tsCode]);
 
   if (!open) return null;
 
