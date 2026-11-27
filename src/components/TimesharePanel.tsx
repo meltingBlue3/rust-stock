@@ -102,17 +102,15 @@ export function TimesharePanel({
   const points = bundle?.points ?? [];
   const hasPoints = points.length > 0;
 
-  const hasInflowSeries = Boolean(
-    ticks?.supported && ticks.netInflowSeries.length > 0,
-  );
-
+  const coverageWarning = ticks?.coverageWarning;
+  const chartStale = hasPoints && Boolean(state.timeshareError);
+  const ticksStale = Boolean(ticks?.totalTicks && state.ticksError);
+  const inflowSeries = ticks?.netInflowSeries;
   const alignedInflow = useMemo(
-    () =>
-      hasInflowSeries && ticks
-        ? alignNetInflowToTimeshare(points, ticks.netInflowSeries)
-        : [],
-    [hasInflowSeries, points, ticks],
+    () => (inflowSeries?.length ? alignNetInflowToTimeshare(points, inflowSeries) : []),
+    [points, inflowSeries],
   );
+  const hasInflowSeries = alignedInflow.some(Boolean);
 
   const dividers = useMemo(
     () => (bundle ? findTimeshareDividers(bundle) : []),
@@ -147,6 +145,12 @@ export function TimesharePanel({
   );
 
   const cacheBadge = formatCacheStatusBadge(ticks?.cacheMeta);
+  const ticksUpdatedAt =
+    ticksStale && ticks
+      ? new Date(ticks.cacheMeta.fetchedAt * 1000).toLocaleTimeString("zh-CN", {
+          hour12: false,
+        })
+      : null;
 
   // Observe canvas stage container dimensions (handles window resize and tick-pane toggle).
   useEffect(() => {
@@ -410,7 +414,10 @@ export function TimesharePanel({
         let started = false;
         for (let i = 0; i < alignedInflow.length; i += 1) {
           const item = alignedInflow[i];
-          if (!item) continue;
+          if (!item) {
+            started = false;
+            continue;
+          }
           const x = xForSlot(i);
           const y = yForInflow(getter(item));
           if (!started) {
@@ -455,7 +462,7 @@ export function TimesharePanel({
       ctx.textBaseline = "top";
       let lx = padLeft + 6;
       const legendItems: Array<[string, string]> = [
-        ["净流入:", "#64748b"],
+        [coverageWarning ? "样本净流入" : "净流入", "#64748b"],
         ["超大单", TIER_COLORS[1]],
         ["大单", TIER_COLORS[2]],
         ["中单", TIER_COLORS[3]],
@@ -501,13 +508,7 @@ export function TimesharePanel({
       }
       ctx.textAlign = "right";
       const endLabel =
-        bundle.market === "HK"
-          ? "16:00"
-          : bundle.market === "US" && bundle.timezone === "Asia/Shanghai"
-            ? "05:00"
-            : bundle.market === "US"
-              ? "16:00"
-              : "15:00";
+        bundle.market === "HK" || bundle.market === "US" ? "16:00" : "15:00";
       ctx.fillText(
         points.length >= totalSlots
           ? points[points.length - 1].time
@@ -564,6 +565,7 @@ export function TimesharePanel({
   }, [
     alignedInflow,
     bundle,
+    coverageWarning,
     dividers,
     effectiveDecimals,
     hasInflowSeries,
@@ -612,7 +614,7 @@ export function TimesharePanel({
   const isHovering = hoverIndex !== null;
 
   return (
-    <div className="chart-panel timeshare-panel" aria-label="分时走势与全量分笔">
+    <div className="chart-panel timeshare-panel" aria-label="分时走势与分笔成交">
       {/* Row 1: Unified Period Selector (`分时` active + one-click switch back to any K-line period) */}
       <div className="chart-toolbar chart-toolbar-periods">
         <div className="chart-tb-left">
@@ -698,7 +700,7 @@ export function TimesharePanel({
             </span>
           )}
 
-          {ticks?.supported ? (
+          {ticks?.supported && ticks.totalTicks > 0 && !ticksStale ? (
             <span
               className={`ts-cache-pill ${cacheBadge.variant}`}
               title={`分笔来源：${ticks.sourceLabel || "—"} · ${ticks.totalTicks} 笔`}
@@ -725,7 +727,7 @@ export function TimesharePanel({
             className="ts-force-btn"
             disabled={state.loadingTimeshare || state.loadingTicks}
             onClick={onForceRefresh}
-            title="跳过 5 分钟 SQLite 缓存，直连上游强刷分时与全量分笔"
+            title="跳过 5 分钟 SQLite 缓存，直连上游强刷分时与分笔"
           >
             ⚡ 强刷直取
           </button>
@@ -825,9 +827,9 @@ export function TimesharePanel({
                   {formatPrice(bundle.summary.low, effectiveDecimals)}
                 </strong>
               </span>
-              {ticks?.supported ? (
+              {ticks?.supported && ticks.totalTicks > 0 ? (
                 <span>
-                  主力净流入{" "}
+                  {coverageWarning ? "样本主力净流入" : "主力净流入"}{" "}
                   <strong className={directionClass(ticks.mainNetInflow)}>
                     {formatSignedCompactMoney(
                       ticks.mainNetInflow,
@@ -840,6 +842,26 @@ export function TimesharePanel({
           ) : null}
         </div>
       </div>
+
+      {chartStale || ticksStale || coverageWarning ? (
+        <div className="ts-data-status" role="status">
+          {chartStale ? (
+            <span title={state.timeshareError}>
+              分时刷新失败，保留上次数据
+              {state.lastUpdatedAt ? <>（{state.lastUpdatedAt}）</> : null}
+            </span>
+          ) : null}
+          {ticksStale ? (
+            <span title={state.ticksError}>
+              分笔刷新失败，保留上次数据
+              {ticksUpdatedAt ? <>（{ticksUpdatedAt}）</> : null}
+            </span>
+          ) : null}
+          {coverageWarning ? (
+            <span>部分分笔 · {coverageWarning}，统计仅涵盖已返回的成交。</span>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Main Split Body: Left Timeshare Canvas + Right Collapsible Tick-by-Tick Pane */}
       <div className="ts-body">
@@ -860,7 +882,7 @@ export function TimesharePanel({
               >
                 {bundle.isMultiDay
                   ? `${activePoint.date.slice(5)} ${activePoint.time}`
-                  : `${isHovering ? "" : "最新 "}${activePoint.time}`}
+                  : `${isHovering || chartStale ? "" : "最新 "}${activePoint.time}`}
               </span>
               <span className="ohlcv-field">
                 <span className="k">价</span>
@@ -895,7 +917,7 @@ export function TimesharePanel({
               </span>
               {activeInflow ? (
                 <span className="ohlcv-field">
-                  <span className="k">主力</span>
+                  <span className="k">{coverageWarning ? "样本主力" : "主力"}</span>
                   <span
                     className={`v num ${directionClass(activeInflow.mainNet)}`}
                   >
@@ -942,14 +964,13 @@ export function TimesharePanel({
 
         {/* Right Collapsible Tick-by-Tick Transactions Pane */}
         {state.tickPaneOpen ? (
-          <aside className="tick-side-pane" aria-label="全量分笔成交与大单统计">
+          <aside className="tick-side-pane" aria-label="分笔成交与大单统计">
             <div className="tick-pane-header">
               <div className="tick-pane-title">
-                <span>分笔成交</span>
+                <span>{coverageWarning ? "分笔样本" : "分笔成交"}</span>
                 {ticks?.supported ? (
                   <span className="tick-count-pill mono">
                     {qtyFormat.format(ticks.totalTicks)} 笔
-                    {ticks.truncated ? " (上限5万)" : ""}
                   </span>
                 ) : null}
               </div>
@@ -966,7 +987,7 @@ export function TimesharePanel({
                     "指数类标的不提供逐笔买卖成交数据。"}
                 </p>
               </div>
-            ) : state.ticksError && !ticks ? (
+            ) : state.ticksError && !ticks?.totalTicks ? (
               <div className="tick-empty-state error">
                 <p className="tick-empty-title">分笔加载失败</p>
                 <p className="tick-empty-desc">{state.ticksError}</p>
@@ -977,6 +998,10 @@ export function TimesharePanel({
                 >
                   重试拉取分笔
                 </button>
+              </div>
+            ) : ticks && ticks.totalTicks === 0 ? (
+              <div className="tick-empty-state">
+                <p className="tick-empty-title">所选交易日暂无分笔</p>
               </div>
             ) : ticks ? (
               <>
@@ -1160,7 +1185,7 @@ export function TimesharePanel({
             ) : (
               <div className="tick-empty-state">
                 <span className="spinner" aria-hidden="true" />
-                <p className="tick-empty-desc">正在加载全量分笔成交…</p>
+                <p className="tick-empty-desc">正在加载分笔成交…</p>
               </div>
             )}
           </aside>
@@ -1194,7 +1219,7 @@ export function TimesharePanel({
         </div>
         <div className="chart-footer-right">
           <span className="chart-footer-hint">
-            蓝线股价 · 琥珀线均价 · 虚线昨收 · 全量分笔升序统计（5分钟缓存）
+            蓝线股价 · 琥珀线均价 · 虚线昨收 · 分笔缓存 5 分钟
           </span>
         </div>
       </div>

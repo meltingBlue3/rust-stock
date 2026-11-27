@@ -88,6 +88,50 @@ pub struct TimeshareRouter {
     pub yahoo_client: Client,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeshareQuoteHint {
+    trading_date: String,
+    previous_close: Option<f64>,
+}
+
+fn live_minute_is_plausible(
+    instrument: &Instrument,
+    date: NaiveDate,
+    last_minute: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let Ok(timezone) = instrument.timezone.parse::<chrono_tz::Tz>() else {
+        return false;
+    };
+    let Ok(last_minute) = chrono::NaiveTime::parse_from_str(last_minute, "%H:%M") else {
+        return false;
+    };
+    let local = (now + ChronoDuration::minutes(1)).with_timezone(&timezone);
+    date.and_time(last_minute) <= local.naive_local()
+        && date == now.with_timezone(&timezone).date_naive()
+}
+
+fn session_pre_close(
+    quote: &TimeshareQuoteHint,
+    session_date: NaiveDate,
+    holidays: Option<&HashSet<NaiveDate>>,
+) -> Option<f64> {
+    let quote_date = NaiveDate::parse_from_str(&quote.trading_date, "%Y-%m-%d").ok()?;
+    if quote_date != session_date
+        || matches!(session_date.weekday(), Weekday::Sat | Weekday::Sun)
+        || holidays.is_some_and(|days| days.contains(&session_date))
+    {
+        return None;
+    }
+    Some(
+        quote
+            .previous_close
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(0.0),
+    )
+}
+
 impl TimeshareRouter {
     pub fn live(
         tdx_std: TdxStdConfig,
@@ -107,12 +151,40 @@ impl TimeshareRouter {
         }
     }
 
+    async fn current_session_pre_close(
+        &self,
+        instrument: &Instrument,
+        today: NaiveDate,
+        hint: Option<&TimeshareQuoteHint>,
+        holidays: Option<&HashSet<NaiveDate>>,
+    ) -> Option<f64> {
+        if matches!(today.weekday(), Weekday::Sat | Weekday::Sun)
+            || holidays.is_some_and(|days| days.contains(&today))
+        {
+            return None;
+        }
+        if let Some(pre_close) = hint.and_then(|quote| session_pre_close(quote, today, holidays)) {
+            return Some(pre_close);
+        }
+        let quote = tencent::fetch_any(&self.tencent_client, instrument)
+            .await
+            .ok()?;
+        session_pre_close(
+            &TimeshareQuoteHint {
+                trading_date: quote.trading_date?,
+                previous_close: quote.previous_close,
+            },
+            today,
+            holidays,
+        )
+    }
+
     pub async fn fetch(
         &self,
         instrument: &Instrument,
         trade_date: Option<NaiveDate>,
         days: u8,
-        pre_close_hint: Option<f64>,
+        quote_hint: Option<TimeshareQuoteHint>,
         holidays: Option<&HashSet<NaiveDate>>,
     ) -> Result<TimeshareBundle, String> {
         let clamped_days = days.clamp(1, 5);
@@ -122,27 +194,17 @@ impl TimeshareRouter {
                     instrument,
                     trade_date,
                     clamped_days,
-                    pre_close_hint,
+                    quote_hint.as_ref(),
                     holidays,
                 )
                 .await
             }
-            "HK" | "US" => {
-                self.fetch_hk_us(
+            "HK" | "US" | "CSI" => {
+                self.fetch_extended(
                     instrument,
                     trade_date,
                     clamped_days,
-                    pre_close_hint,
-                    holidays,
-                )
-                .await
-            }
-            "CSI" => {
-                self.fetch_csi(
-                    instrument,
-                    trade_date,
-                    clamped_days,
-                    pre_close_hint,
+                    quote_hint.as_ref(),
                     holidays,
                 )
                 .await
@@ -160,7 +222,7 @@ impl TimeshareRouter {
         instrument: &Instrument,
         trade_date: Option<NaiveDate>,
         days: u8,
-        pre_close_hint: Option<f64>,
+        quote_hint: Option<&TimeshareQuoteHint>,
         holidays: Option<&HashSet<NaiveDate>>,
     ) -> Result<TimeshareBundle, String> {
         let market = Market::from_code(instrument.market.as_ref()).map_err(|e| e.to_string())?;
@@ -215,6 +277,12 @@ impl TimeshareRouter {
             }
 
             // Fallback: walk backwards across trading dates using TDX standard `GetHistoryMinuteTimeData`.
+            let current_pre_close = if trade_date.is_none() {
+                self.current_session_pre_close(instrument, today_cn, quote_hint, holidays)
+                    .await
+            } else {
+                None
+            };
             let anchor = trade_date.unwrap_or(today_cn);
             let candidates = enumerate_candidate_trading_dates(anchor, 15, holidays);
             let mut collected: Vec<RawDayInput> = Vec::new();
@@ -223,15 +291,34 @@ impl TimeshareRouter {
                 if collected.len() >= usize::from(days) {
                     break;
                 }
-                let res = if cand == today_cn && trade_date.is_none() {
-                    tdx_std::fetch_minute_time_data(market, sym, &self.tdx_std).await
+                let live = if cand == today_cn && current_pre_close.is_some() {
+                    tdx_std::fetch_minute_time_data(market, sym, &self.tdx_std)
+                        .await
+                        .ok()
+                        .filter(|(points, _)| {
+                            points.last().is_some_and(|point| {
+                                live_minute_is_plausible(
+                                    instrument,
+                                    cand,
+                                    &point.time,
+                                    chrono::Utc::now(),
+                                )
+                            })
+                        })
                 } else {
-                    tdx_std::fetch_history_minute_time_data(market, sym, cand, &self.tdx_std).await
+                    None
+                };
+                let res = match live {
+                    Some(day) => Ok(day),
+                    None => {
+                        tdx_std::fetch_history_minute_time_data(market, sym, cand, &self.tdx_std)
+                            .await
+                    }
                 };
                 if let Ok((pts, host)) = res {
                     used_host = Some(host);
                     let pc = if cand == today_cn {
-                        pre_close_hint.unwrap_or(0.0)
+                        current_pre_close.unwrap_or(0.0)
                     } else {
                         0.0
                     };
@@ -298,22 +385,16 @@ impl TimeshareRouter {
                 .await
             {
                 Ok((pts, host)) => {
-                    let mut pre_close = pre_close_hint.unwrap_or(0.0);
-                    if pre_close <= 0.0 {
-                        // Try lightweight pre_close lookup from TDX MAC tick charts for that date
-                        if let Ok((mac_rep, _)) = tdx_mac::fetch_tick_charts(
-                            market,
-                            sym,
-                            Some(target_date),
-                            1,
-                            &self.tdx_mac,
-                        )
-                        .await
-                            && mac_rep.pre_close > 0.0
-                        {
-                            pre_close = mac_rep.pre_close;
-                        }
-                    }
+                    let pre_close = tdx_mac::fetch_tick_charts(
+                        market,
+                        sym,
+                        Some(target_date),
+                        1,
+                        &self.tdx_mac,
+                    )
+                    .await
+                    .map(|(reply, _)| reply.pre_close)
+                    .unwrap_or(0.0);
                     let day = RawDayInput {
                         date: target_date.format("%Y-%m-%d").to_string(),
                         pre_close,
@@ -390,47 +471,50 @@ impl TimeshareRouter {
 
         // Single today (`trade_date = None, days = 1`):
         // TDX standard `GetMinuteTimeData` (0x0537) primary -> MAC `MACTickCharts` -> Tencent `minute/query` -> EastMoney `trends2`.
-        match tdx_std::fetch_minute_time_data(market, sym, &self.tdx_std).await {
-            Ok((pts, host)) => {
-                let mut effective_date = today_cn.format("%Y-%m-%d").to_string();
-                let mut pre_close = pre_close_hint.unwrap_or(0.0);
-                if pre_close <= 0.0
-                    && let Ok(quote) = tencent::fetch_any(&self.tencent_client, instrument).await
+        if let Some(pre_close) = self
+            .current_session_pre_close(instrument, today_cn, quote_hint, holidays)
+            .await
+        {
+            match tdx_std::fetch_minute_time_data(market, sym, &self.tdx_std).await {
+                Ok((pts, host))
+                    if pts.last().is_some_and(|point| {
+                        live_minute_is_plausible(
+                            instrument,
+                            today_cn,
+                            &point.time,
+                            chrono::Utc::now(),
+                        )
+                    }) =>
                 {
-                    if let Some(pc) = quote.previous_close.filter(|v| *v > 0.0) {
-                        pre_close = pc;
-                    }
-                    if let Some(td) = quote.trading_date.filter(|d| !d.is_empty()) {
-                        effective_date = td;
-                    }
+                    let day = RawDayInput {
+                        date: today_cn.to_string(),
+                        pre_close,
+                        points: pts
+                            .into_iter()
+                            .map(|p| RawPointInput {
+                                time: p.time,
+                                price: p.price,
+                                avg: p.avg,
+                                volume: p.volume,
+                                amount: 0.0,
+                            })
+                            .collect(),
+                    };
+                    return Ok(build_timeshare_bundle(
+                        instrument,
+                        None,
+                        1,
+                        tdx_std::SOURCE_ID,
+                        tdx_std::SOURCE_LABEL,
+                        Some(host),
+                        "Asia/Shanghai",
+                        vec![day],
+                        None,
+                    ));
                 }
-                let day = RawDayInput {
-                    date: effective_date,
-                    pre_close,
-                    points: pts
-                        .into_iter()
-                        .map(|p| RawPointInput {
-                            time: p.time,
-                            price: p.price,
-                            avg: p.avg,
-                            volume: p.volume,
-                            amount: 0.0,
-                        })
-                        .collect(),
-                };
-                return Ok(build_timeshare_bundle(
-                    instrument,
-                    None,
-                    1,
-                    tdx_std::SOURCE_ID,
-                    tdx_std::SOURCE_LABEL,
-                    Some(host),
-                    "Asia/Shanghai",
-                    vec![day],
-                    None,
-                ));
+                Ok(_) => errors.push("通达信标准分时的分钟时间尚未与当前交易日对齐".into()),
+                Err(err) => errors.push(format!("通达信标准分时：{err}")),
             }
-            Err(err) => errors.push(format!("通达信标准分时：{err}")),
         }
 
         match tdx_mac::fetch_tick_charts(market, sym, None, 1, &self.tdx_mac).await {
@@ -472,11 +556,7 @@ impl TimeshareRouter {
         match tencent::fetch_minute_timeshare(&self.tencent_client, instrument).await {
             Ok(reply) => {
                 let day = RawDayInput {
-                    date: if reply.date.is_empty() {
-                        today_cn.format("%Y-%m-%d").to_string()
-                    } else {
-                        reply.date
-                    },
+                    date: reply.date,
                     pre_close: reply.pre_close,
                     points: reply
                         .points
@@ -531,137 +611,94 @@ impl TimeshareRouter {
         }
     }
 
-    async fn fetch_hk_us(
+    async fn fetch_extended(
         &self,
         instrument: &Instrument,
         trade_date: Option<NaiveDate>,
         days: u8,
-        pre_close_hint: Option<f64>,
+        quote_hint: Option<&TimeshareQuoteHint>,
         holidays: Option<&HashSet<NaiveDate>>,
     ) -> Result<TimeshareBundle, String> {
-        // Physical isolation guard: HK/US NEVER enter TDX MAC main (`0x123e`) or TDX standard (`0x0537`).
-        let ex_tz = if instrument.market == "US" {
-            "Asia/Shanghai"
+        // These markets are isolated from TDX standard and the MAC main market.
+        let today = market_today_date(instrument);
+        let anchor = trade_date.unwrap_or(today);
+        let exact_date = days == 1 && trade_date.is_some();
+        let current_pre_close = if trade_date.is_none() {
+            self.current_session_pre_close(instrument, today, quote_hint, holidays)
+                .await
         } else {
-            instrument.timezone
+            None
         };
-        let market_today = market_today_date(instrument);
-        let mut errors: Vec<String> = Vec::new();
+        let candidates = if exact_date {
+            vec![anchor]
+        } else {
+            enumerate_candidate_trading_dates(anchor, if days > 1 { 15 } else { 7 }, holidays)
+        };
 
-        if days > 1 {
-            let anchor = trade_date.unwrap_or(market_today);
-            let candidates = enumerate_candidate_trading_dates(anchor, 15, holidays);
-            let mut collected: Vec<RawDayInput> = Vec::new();
-            let mut used_host: Option<String> = None;
-
-            for cand in candidates {
-                if collected.len() >= usize::from(days) {
-                    break;
-                }
-                if cand == market_today
-                    && trade_date.is_none()
-                    && let Ok((rep, host)) =
-                        tdx_mac_ex::fetch_tick_chart(instrument, &self.tdx_mac_ex).await
-                {
-                    used_host = Some(host);
-                    collected.push(RawDayInput {
-                        date: cand.format("%Y-%m-%d").to_string(),
-                        pre_close: pre_close_hint.unwrap_or(0.0),
-                        points: rep
-                            .points
-                            .into_iter()
-                            .map(|p| RawPointInput {
-                                time: p.time,
-                                price: p.price,
-                                avg: p.avg,
-                                volume: p.volume,
-                                amount: 0.0,
-                            })
-                            .collect(),
-                    });
-                    continue;
-                }
-                if let Ok((rep, host)) =
-                    tdx_mac_ex::fetch_history_tick_chart(instrument, cand, &self.tdx_mac_ex).await
-                {
-                    used_host = Some(host);
-                    let date_str = if rep.date.is_empty() {
-                        cand.format("%Y-%m-%d").to_string()
-                    } else {
-                        rep.date
-                    };
-                    collected.push(RawDayInput {
-                        date: date_str,
-                        pre_close: rep.pre_close,
-                        points: rep
-                            .points
-                            .into_iter()
-                            .map(|p| RawPointInput {
-                                time: p.time,
-                                price: p.price,
-                                avg: p.avg,
-                                volume: p.volume,
-                                amount: 0.0,
-                            })
-                            .collect(),
-                    });
-                }
-            }
-
-            if !collected.is_empty() {
-                collected.reverse();
-                fill_missing_pre_closes(&mut collected);
-                return Ok(build_timeshare_bundle(
+        let mut collected = Vec::new();
+        let mut used_host = None;
+        let mut errors = Vec::new();
+        for date in candidates {
+            match self
+                .fetch_ex_day(
                     instrument,
-                    trade_date,
-                    days,
-                    tdx_mac_ex::SOURCE_ID,
-                    tdx_mac_ex::SOURCE_LABEL,
-                    used_host,
-                    ex_tz,
-                    collected,
-                    None,
-                ));
-            }
-            errors.push("通达信扩展行情多日分时无返回".to_string());
-
-            if let Ok((reply, host)) =
-                eastmoney::fetch_trends2(&self.eastmoney_client, instrument, days).await
+                    date,
+                    current_pre_close.filter(|_| date == today),
+                )
+                .await
             {
-                let grouped = group_trends2_by_day(reply.points, reply.pre_close, days);
-                return Ok(build_timeshare_bundle(
-                    instrument,
-                    trade_date,
-                    days,
-                    eastmoney::SOURCE_ID,
-                    eastmoney::SOURCE_LABEL,
-                    Some(host),
-                    instrument.timezone,
-                    grouped,
-                    Some(reply.name),
-                ));
+                Ok((day, host)) => {
+                    used_host.get_or_insert(host);
+                    collected.push(day);
+                    if collected.len() == usize::from(days) {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let connection_failed = matches!(
+                        err,
+                        tdx_mac_ex::MacExError::Timeout
+                            | tdx_mac_ex::MacExError::Connect(_)
+                            | tdx_mac_ex::MacExError::Io(_)
+                            | tdx_mac_ex::MacExError::Handshake(_)
+                    );
+                    if errors.is_empty() || connection_failed {
+                        errors.push(format!("通达信扩展行情：{err}"));
+                    }
+                    if connection_failed {
+                        break;
+                    }
+                }
             }
+        }
+        if !collected.is_empty() {
+            return Ok(build_timeshare_bundle(
+                instrument,
+                trade_date,
+                days,
+                tdx_mac_ex::SOURCE_ID,
+                tdx_mac_ex::SOURCE_LABEL,
+                used_host,
+                instrument.timezone,
+                collected,
+                None,
+            ));
+        }
+        if exact_date {
             return Err(format!(
-                "获取 {} 多日分时失败（{}）。",
+                "{} 在 {anchor} 无历史分时数据（{}）。",
                 instrument.ts_code(),
                 errors.join("；")
             ));
         }
 
-        // Single historical date
-        if let Some(target_date) = trade_date {
-            match tdx_mac_ex::fetch_history_tick_chart(instrument, target_date, &self.tdx_mac_ex)
-                .await
-            {
-                Ok((rep, host)) => {
+        if days == 1 && instrument.market != "CSI" {
+            match tencent::fetch_minute_timeshare(&self.tencent_client, instrument).await {
+                Ok(reply) => {
                     let day = RawDayInput {
-                        date: if rep.date.is_empty() {
-                            target_date.format("%Y-%m-%d").to_string()
-                        } else {
-                            rep.date
-                        },
-                        pre_close: rep.pre_close,
-                        points: rep
+                        date: reply.date,
+                        pre_close: reply.pre_close,
+                        points: reply
                             .points
                             .into_iter()
                             .map(|p| RawPointInput {
@@ -669,290 +706,7 @@ impl TimeshareRouter {
                                 price: p.price,
                                 avg: p.avg,
                                 volume: p.volume,
-                                amount: 0.0,
-                            })
-                            .collect(),
-                    };
-                    return Ok(build_timeshare_bundle(
-                        instrument,
-                        Some(target_date),
-                        1,
-                        tdx_mac_ex::SOURCE_ID,
-                        tdx_mac_ex::SOURCE_LABEL,
-                        Some(host),
-                        ex_tz,
-                        vec![day],
-                        None,
-                    ));
-                }
-                Err(err) => {
-                    return Err(format!(
-                        "{} 在 {} 无历史分时数据（通达信扩展行情：{err}）。",
-                        instrument.ts_code(),
-                        target_date.format("%Y-%m-%d")
-                    ));
-                }
-            }
-        }
-
-        // Single today: TDX MAC Ex `0x248b` -> Tencent minute/UsMinute -> EastMoney trends2
-        match tdx_mac_ex::fetch_tick_chart(instrument, &self.tdx_mac_ex).await {
-            Ok((rep, host)) => {
-                let mut pre_close = pre_close_hint.unwrap_or(0.0);
-                let mut effective_date = market_today.format("%Y-%m-%d").to_string();
-                if pre_close <= 0.0
-                    && let Ok(quote) = tencent::fetch_any(&self.tencent_client, instrument).await
-                {
-                    if let Some(pc) = quote.previous_close.filter(|v| *v > 0.0) {
-                        pre_close = pc;
-                    }
-                    if let Some(td) = quote.trading_date.filter(|d| !d.is_empty()) {
-                        effective_date = td;
-                    }
-                }
-                let day = RawDayInput {
-                    date: effective_date,
-                    pre_close,
-                    points: rep
-                        .points
-                        .into_iter()
-                        .map(|p| RawPointInput {
-                            time: p.time,
-                            price: p.price,
-                            avg: p.avg,
-                            volume: p.volume,
-                            amount: 0.0,
-                        })
-                        .collect(),
-                };
-                return Ok(build_timeshare_bundle(
-                    instrument,
-                    None,
-                    1,
-                    tdx_mac_ex::SOURCE_ID,
-                    tdx_mac_ex::SOURCE_LABEL,
-                    Some(host),
-                    ex_tz,
-                    vec![day],
-                    None,
-                ));
-            }
-            Err(err) => errors.push(format!("通达信扩展行情：{err}")),
-        }
-
-        match tencent::fetch_minute_timeshare(&self.tencent_client, instrument).await {
-            Ok(reply) => {
-                let day = RawDayInput {
-                    date: if reply.date.is_empty() {
-                        market_today.format("%Y-%m-%d").to_string()
-                    } else {
-                        reply.date
-                    },
-                    pre_close: reply.pre_close,
-                    points: reply
-                        .points
-                        .into_iter()
-                        .map(|p| RawPointInput {
-                            time: p.time,
-                            price: p.price,
-                            avg: p.avg,
-                            volume: p.volume,
-                            amount: p.amount,
-                        })
-                        .collect(),
-                };
-                return Ok(build_timeshare_bundle(
-                    instrument,
-                    None,
-                    1,
-                    "tencent-minute",
-                    "腾讯分时",
-                    Some("web.ifzq.gtimg.cn".to_string()),
-                    instrument.timezone,
-                    vec![day],
-                    Some(reply.name),
-                ));
-            }
-            Err(err) => errors.push(format!("腾讯分时：{err}")),
-        }
-
-        match eastmoney::fetch_trends2(&self.eastmoney_client, instrument, 1).await {
-            Ok((reply, host)) => {
-                let grouped = group_trends2_by_day(reply.points, reply.pre_close, 1);
-                Ok(build_timeshare_bundle(
-                    instrument,
-                    None,
-                    1,
-                    eastmoney::SOURCE_ID,
-                    eastmoney::SOURCE_LABEL,
-                    Some(host),
-                    instrument.timezone,
-                    grouped,
-                    Some(reply.name),
-                ))
-            }
-            Err(err) => {
-                errors.push(format!("东方财富分时：{err}"));
-                Err(format!(
-                    "获取 {} 当日分时失败（{}）。",
-                    instrument.ts_code(),
-                    errors.join("；")
-                ))
-            }
-        }
-    }
-
-    async fn fetch_csi(
-        &self,
-        instrument: &Instrument,
-        trade_date: Option<NaiveDate>,
-        days: u8,
-        pre_close_hint: Option<f64>,
-        holidays: Option<&HashSet<NaiveDate>>,
-    ) -> Result<TimeshareBundle, String> {
-        let today_cn = market_today_date(instrument);
-        let mut errors: Vec<String> = Vec::new();
-
-        if days > 1 {
-            let anchor = trade_date.unwrap_or(today_cn);
-            let candidates = enumerate_candidate_trading_dates(anchor, 15, holidays);
-            let mut collected: Vec<RawDayInput> = Vec::new();
-            let mut used_host: Option<String> = None;
-
-            for cand in candidates {
-                if collected.len() >= usize::from(days) {
-                    break;
-                }
-                if cand == today_cn
-                    && trade_date.is_none()
-                    && let Ok((rep, host)) =
-                        tdx_mac_ex::fetch_tick_chart(instrument, &self.tdx_mac_ex).await
-                {
-                    used_host = Some(host);
-                    collected.push(RawDayInput {
-                        date: cand.format("%Y-%m-%d").to_string(),
-                        pre_close: pre_close_hint.unwrap_or(0.0),
-                        points: rep
-                            .points
-                            .into_iter()
-                            .map(|p| RawPointInput {
-                                time: p.time,
-                                price: p.price,
-                                avg: p.avg,
-                                volume: p.volume,
-                                amount: 0.0,
-                            })
-                            .collect(),
-                    });
-                    continue;
-                }
-                if let Ok((rep, host)) =
-                    tdx_mac_ex::fetch_history_tick_chart(instrument, cand, &self.tdx_mac_ex).await
-                {
-                    used_host = Some(host);
-                    collected.push(RawDayInput {
-                        date: if rep.date.is_empty() {
-                            cand.format("%Y-%m-%d").to_string()
-                        } else {
-                            rep.date
-                        },
-                        pre_close: rep.pre_close,
-                        points: rep
-                            .points
-                            .into_iter()
-                            .map(|p| RawPointInput {
-                                time: p.time,
-                                price: p.price,
-                                avg: p.avg,
-                                volume: p.volume,
-                                amount: 0.0,
-                            })
-                            .collect(),
-                    });
-                }
-            }
-            if !collected.is_empty() {
-                collected.reverse();
-                fill_missing_pre_closes(&mut collected);
-                return Ok(build_timeshare_bundle(
-                    instrument,
-                    trade_date,
-                    days,
-                    tdx_mac_ex::SOURCE_ID,
-                    tdx_mac_ex::SOURCE_LABEL,
-                    used_host,
-                    "Asia/Shanghai",
-                    collected,
-                    None,
-                ));
-            }
-            errors.push("通达信扩展行情无多日数据".to_string());
-        } else if let Some(target_date) = trade_date {
-            match tdx_mac_ex::fetch_history_tick_chart(instrument, target_date, &self.tdx_mac_ex)
-                .await
-            {
-                Ok((rep, host)) => {
-                    let day = RawDayInput {
-                        date: if rep.date.is_empty() {
-                            target_date.format("%Y-%m-%d").to_string()
-                        } else {
-                            rep.date
-                        },
-                        pre_close: rep.pre_close,
-                        points: rep
-                            .points
-                            .into_iter()
-                            .map(|p| RawPointInput {
-                                time: p.time,
-                                price: p.price,
-                                avg: p.avg,
-                                volume: p.volume,
-                                amount: 0.0,
-                            })
-                            .collect(),
-                    };
-                    return Ok(build_timeshare_bundle(
-                        instrument,
-                        Some(target_date),
-                        1,
-                        tdx_mac_ex::SOURCE_ID,
-                        tdx_mac_ex::SOURCE_LABEL,
-                        Some(host),
-                        "Asia/Shanghai",
-                        vec![day],
-                        None,
-                    ));
-                }
-                Err(err) => {
-                    return Err(format!(
-                        "{} 在 {} 无历史分时数据（通达信扩展行情：{err}）。",
-                        instrument.ts_code(),
-                        target_date.format("%Y-%m-%d")
-                    ));
-                }
-            }
-        } else {
-            match tdx_mac_ex::fetch_tick_chart(instrument, &self.tdx_mac_ex).await {
-                Ok((rep, host)) => {
-                    let mut pre_close = pre_close_hint.unwrap_or(0.0);
-                    if pre_close <= 0.0
-                        && let Ok(quote) =
-                            tencent::fetch_any(&self.tencent_client, instrument).await
-                    {
-                        pre_close = quote.previous_close.unwrap_or(0.0);
-                    }
-                    let day = RawDayInput {
-                        date: today_cn.format("%Y-%m-%d").to_string(),
-                        pre_close,
-                        points: rep
-                            .points
-                            .into_iter()
-                            .map(|p| RawPointInput {
-                                time: p.time,
-                                price: p.price,
-                                avg: p.avg,
-                                volume: p.volume,
-                                amount: 0.0,
+                                amount: p.amount,
                             })
                             .collect(),
                     };
@@ -960,43 +714,76 @@ impl TimeshareRouter {
                         instrument,
                         None,
                         1,
-                        tdx_mac_ex::SOURCE_ID,
-                        tdx_mac_ex::SOURCE_LABEL,
-                        Some(host),
-                        "Asia/Shanghai",
+                        "tencent-minute",
+                        "腾讯分时",
+                        Some("web.ifzq.gtimg.cn".to_string()),
+                        instrument.timezone,
                         vec![day],
-                        None,
+                        Some(reply.name),
                     ));
                 }
-                Err(err) => errors.push(format!("通达信扩展行情：{err}")),
+                Err(err) => errors.push(format!("腾讯分时：{err}")),
             }
         }
 
-        // Fallback: EastMoney trends2 (`90.*`)
         match eastmoney::fetch_trends2(&self.eastmoney_client, instrument, days).await {
             Ok((reply, host)) => {
-                let grouped = group_trends2_by_day(reply.points, reply.pre_close, days);
-                Ok(build_timeshare_bundle(
-                    instrument,
-                    trade_date,
-                    days,
-                    eastmoney::SOURCE_ID,
-                    eastmoney::SOURCE_LABEL,
-                    Some(host),
-                    "Asia/Shanghai",
-                    grouped,
-                    Some(reply.name),
-                ))
+                let mut grouped = group_trends2_by_day(reply.points, reply.pre_close, days);
+                if let Some(date) = trade_date {
+                    let cutoff = date.to_string();
+                    grouped.retain(|day| day.date <= cutoff);
+                }
+                if !grouped.is_empty() {
+                    return Ok(build_timeshare_bundle(
+                        instrument,
+                        trade_date,
+                        days,
+                        eastmoney::SOURCE_ID,
+                        eastmoney::SOURCE_LABEL,
+                        Some(host),
+                        instrument.timezone,
+                        grouped,
+                        Some(reply.name),
+                    ));
+                }
+                errors.push("东方财富无匹配日期分时".to_string());
             }
-            Err(err) => {
-                errors.push(format!("东方财富分时：{err}"));
-                Err(format!(
-                    "获取中证指数 {} 分时失败（{}）。",
-                    instrument.ts_code(),
-                    errors.join("；")
-                ))
+            Err(err) => errors.push(format!("东方财富分时：{err}")),
+        }
+
+        Err(format!(
+            "获取 {} 分时失败（{}）。",
+            instrument.ts_code(),
+            errors.join("；")
+        ))
+    }
+
+    async fn fetch_ex_day(
+        &self,
+        instrument: &Instrument,
+        date: NaiveDate,
+        current_pre_close: Option<f64>,
+    ) -> Result<(RawDayInput, String), tdx_mac_ex::MacExError> {
+        if let Some(pre_close) = current_pre_close
+            && let Ok((reply, host)) =
+                tdx_mac_ex::fetch_tick_chart(instrument, &self.tdx_mac_ex).await
+        {
+            let last = reply.points.last().expect("validated nonempty response");
+            let clock = if instrument.market == "US" {
+                tdx_mac_ex::us_exchange_time(date, &last.time)
+            } else {
+                Some(last.time.clone())
+            };
+            if clock.is_some_and(|clock| {
+                live_minute_is_plausible(instrument, date, &clock, chrono::Utc::now())
+            }) {
+                return Ok((ex_day(date.to_string(), pre_close, reply.points), host));
             }
         }
+
+        let (reply, host) =
+            tdx_mac_ex::fetch_history_tick_chart(instrument, date, &self.tdx_mac_ex).await?;
+        Ok((ex_day(reply.date, reply.pre_close, reply.points), host))
     }
 
     async fn fetch_global(
@@ -1038,11 +825,7 @@ impl TimeshareRouter {
             match tencent::fetch_minute_timeshare(&self.tencent_client, instrument).await {
                 Ok(reply) => {
                     let day = RawDayInput {
-                        date: if reply.date.is_empty() {
-                            market_today_date(instrument).format("%Y-%m-%d").to_string()
-                        } else {
-                            reply.date
-                        },
+                        date: reply.date,
                         pre_close: reply.pre_close,
                         points: reply
                             .points
@@ -1196,6 +979,23 @@ fn session_layout_for(instrument: &Instrument) -> (u16, Option<String>) {
     }
 }
 
+fn ex_day(date: String, pre_close: f64, points: Vec<tdx_mac_ex::RawExTickPoint>) -> RawDayInput {
+    RawDayInput {
+        date,
+        pre_close,
+        points: points
+            .into_iter()
+            .map(|p| RawPointInput {
+                time: p.time,
+                price: p.price,
+                avg: p.avg,
+                volume: p.volume,
+                amount: 0.0,
+            })
+            .collect(),
+    }
+}
+
 fn fill_missing_pre_closes(days_asc: &mut [RawDayInput]) {
     let mut prev_close: Option<f64> = None;
     for day in days_asc.iter_mut() {
@@ -1306,6 +1106,26 @@ pub fn build_timeshare_bundle(
     mut raw_days: Vec<RawDayInput>,
     name_override: Option<String>,
 ) -> TimeshareBundle {
+    let timezone = if instrument.market == "US" && source == tdx_mac_ex::SOURCE_ID {
+        for day in &mut raw_days {
+            let date = NaiveDate::parse_from_str(&day.date, "%Y-%m-%d").ok();
+            day.points.retain_mut(|point| {
+                let Some(time) =
+                    date.and_then(|date| tdx_mac_ex::us_exchange_time(date, &point.time))
+                else {
+                    return false;
+                };
+                point.time = time;
+                true
+            });
+        }
+        instrument.timezone
+    } else {
+        timezone
+    };
+    for day in &mut raw_days {
+        day.points.sort_by(|a, b| a.time.cmp(&b.time));
+    }
     raw_days.retain(|d| !d.points.is_empty());
     raw_days.sort_by(|a, b| a.date.cmp(&b.date));
     fill_missing_pre_closes(&mut raw_days);
@@ -1508,6 +1328,72 @@ pub fn merge_intraday_points(
 mod tests {
     use super::*;
     use crate::instrument::SAMPLE;
+
+    #[test]
+    fn validates_dated_quotes_and_rejects_stale_full_curves_at_the_open() {
+        use chrono::TimeZone;
+
+        let friday = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let monday = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let saturday = friday.succ_opt().unwrap();
+        let mut quote = TimeshareQuoteHint {
+            trading_date: friday.to_string(),
+            previous_close: Some(21.61),
+        };
+        assert_eq!(session_pre_close(&quote, monday, None), None);
+        assert_eq!(session_pre_close(&quote, friday, None), Some(21.61));
+        assert_eq!(
+            session_pre_close(&quote, friday, Some(&HashSet::from([friday]))),
+            None
+        );
+        quote.trading_date = saturday.to_string();
+        assert_eq!(session_pre_close(&quote, saturday, None), None);
+        quote.trading_date = monday.to_string();
+        quote.previous_close = None;
+        assert_eq!(session_pre_close(&quote, monday, None), Some(0.0));
+
+        let open = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 30, 1, 31, 0)
+            .unwrap();
+        assert!(live_minute_is_plausible(&SAMPLE, monday, "09:31", open));
+        assert!(!live_minute_is_plausible(&SAMPLE, monday, "15:00", open));
+        assert!(!live_minute_is_plausible(&SAMPLE, friday, "09:31", open));
+    }
+
+    #[test]
+    fn us_extended_chart_replays_midnight_in_exchange_order() {
+        let us = Instrument::lookup("AAPL.US").unwrap();
+        let frame = include_bytes!("../tests/fixtures/ex-us-aapl-hist-tickchart.frame.bin");
+        let reply = tdx_mac_ex::decode_raw_ex_history_tick_chart_frame(frame).unwrap();
+        let open = reply.points.first().unwrap().price;
+        let close = reply.points.last().unwrap().price;
+        let raw_day = ex_day(reply.date, reply.pre_close, reply.points);
+        let bundle = build_timeshare_bundle(
+            &us,
+            None,
+            1,
+            tdx_mac_ex::SOURCE_ID,
+            tdx_mac_ex::SOURCE_LABEL,
+            None,
+            us.timezone,
+            vec![raw_day],
+            None,
+        );
+
+        assert_eq!(bundle.timezone, "America/New_York");
+        assert_eq!(bundle.trade_dates, ["2026-11-25"]);
+        assert_eq!(bundle.points.first().unwrap().time, "09:31");
+        assert_eq!(bundle.points.last().unwrap().time, "16:00");
+        assert!(bundle.points.windows(2).all(|w| w[0].time < w[1].time));
+        assert_eq!(
+            bundle.summary.open,
+            Some(round_ties_even(open, bundle.price_decimals))
+        );
+        assert_eq!(
+            bundle.summary.close,
+            Some(round_ties_even(close, bundle.price_decimals))
+        );
+    }
 
     #[test]
     fn skips_weekends_and_holidays_when_enumerating_multiday_candidates() {

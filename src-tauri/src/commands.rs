@@ -16,7 +16,7 @@ use crate::{
     tdx_mac::{self, Adjust, DailyKLinePage},
     tencent::{self, Quote},
     ticks::{TickBundle, TickRouter},
-    timeshare::{TimeshareBundle, TimeshareRouter},
+    timeshare::{TimeshareBundle, TimeshareQuoteHint, TimeshareRouter},
     tray,
     watchlist::{self, WatchItem},
 };
@@ -285,21 +285,44 @@ fn parse_optional_trade_date(raw: Option<&str>) -> Result<Option<chrono::NaiveDa
         .map_err(|_| format!("无效的交易日期「{trimmed}」，请使用 YYYY-MM-DD 格式。"))
 }
 
+async fn cached_holidays(
+    state: &AppState,
+    instrument: &Instrument,
+) -> Option<std::collections::HashSet<chrono::NaiveDate>> {
+    let kind =
+        alerts::MarketSessionKind::from_instrument_parts(&instrument.market, &instrument.symbol)?;
+    with_database(state.database_path.clone(), move |conn| {
+        alerts::cached_market_holidays(conn, kind, chrono::Utc::now().timestamp())
+    })
+    .await
+    .ok()
+}
+
 #[tauri::command]
 pub(crate) async fn timeshare_series(
     input: String,
     trade_date: Option<String>,
     days: Option<u8>,
-    pre_close: Option<f64>,
+    quote_hint: Option<TimeshareQuoteHint>,
     state: State<'_, AppState>,
 ) -> Result<TimeshareBundle, String> {
     let instrument = Instrument::lookup(&input)?;
     let parsed_date = parse_optional_trade_date(trade_date.as_deref())?;
     let eff_days = days.unwrap_or(1).clamp(1, 5);
-    let hint = pre_close.filter(|v| v.is_finite() && *v > 0.0);
+    let holidays = if parsed_date.is_none() || eff_days > 1 {
+        cached_holidays(&state, &instrument).await
+    } else {
+        None
+    };
     state
         .timeshare_router
-        .fetch(&instrument, parsed_date, eff_days, hint, None)
+        .fetch(
+            &instrument,
+            parsed_date,
+            eff_days,
+            quote_hint,
+            holidays.as_ref(),
+        )
         .await
 }
 
@@ -317,11 +340,19 @@ pub(crate) async fn tick_transactions(
     let eff_days = days.unwrap_or(1).clamp(1, 5);
     let parsed_explicit = explicit_dates
         .map(|list| {
-            list.into_iter()
-                .filter_map(|s| tdx_mac::parse_cutoff_date(&s).ok())
-                .collect::<Vec<_>>()
+            list.iter()
+                .map(|date| {
+                    parse_optional_trade_date(Some(date))?
+                        .ok_or_else(|| "分笔交易日不能为空。".to_string())
+                })
+                .collect::<Result<Vec<_>, String>>()
         })
-        .filter(|v| !v.is_empty());
+        .transpose()?;
+    let holidays = if parsed_explicit.is_none() && eff_days > 1 {
+        cached_holidays(&state, &instrument).await
+    } else {
+        None
+    };
     state
         .tick_router
         .fetch_with_cache(
@@ -331,7 +362,7 @@ pub(crate) async fn tick_transactions(
             eff_days,
             skip_cache.unwrap_or(false),
             parsed_explicit.as_deref(),
-            None,
+            holidays.as_ref(),
         )
         .await
 }

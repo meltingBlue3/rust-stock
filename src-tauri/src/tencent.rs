@@ -847,6 +847,22 @@ pub fn parse_minute_response(
     bytes: &[u8],
     instrument: &Instrument,
 ) -> Result<TencentMinuteReply, ParseError> {
+    let candidates = tencent_minute_candidates(instrument);
+    if candidates.is_empty() {
+        return Err(ParseError::UnsupportedMarket);
+    }
+    parse_minute_response_for_codes(
+        bytes,
+        instrument,
+        candidates.iter().map(|(_, code)| code.as_str()),
+    )
+}
+
+fn parse_minute_response_for_codes<'a>(
+    bytes: &[u8],
+    instrument: &Instrument,
+    codes: impl IntoIterator<Item = &'a str>,
+) -> Result<TencentMinuteReply, ParseError> {
     let root: Value = serde_json::from_slice(bytes).map_err(|_| ParseError::Fields)?;
     if root.get("code").and_then(Value::as_i64).unwrap_or(-1) != 0 {
         return Err(ParseError::NoQuote);
@@ -854,8 +870,11 @@ pub fn parse_minute_response(
     let Some(data_map) = root.get("data").and_then(Value::as_object) else {
         return Err(ParseError::NoQuote);
     };
-    let Some((key, entry)) = data_map.iter().next() else {
-        return Err(ParseError::NoQuote);
+    let Some((code, entry)) = codes
+        .into_iter()
+        .find_map(|code| data_map.get(code).map(|entry| (code, entry)))
+    else {
+        return Err(ParseError::WrongCode);
     };
     let Some(data_obj) = entry.get("data") else {
         return Err(ParseError::NoQuote);
@@ -876,9 +895,13 @@ pub fn parse_minute_response(
         raw_date.to_string()
     };
 
+    if chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").is_err() {
+        return Err(ParseError::NoQuote);
+    }
+
     let qt_arr = entry
         .get("qt")
-        .and_then(|q| q.get(key))
+        .and_then(|q| q.get(code))
         .and_then(Value::as_array);
     let name = qt_arr
         .and_then(|arr| arr.get(1))
@@ -1025,7 +1048,7 @@ pub async fn fetch_minute_timeshare(
                 continue;
             }
         };
-        match parse_minute_response(&bytes, instrument) {
+        match parse_minute_response_for_codes(&bytes, instrument, [code.as_str()]) {
             Ok(reply) => return Ok(reply),
             Err(err) => last_err = Some(err.to_string()),
         }
@@ -1582,6 +1605,25 @@ mod tests {
         let ixic = parse_minute_response(MIN_IXIC, &ixic_inst).unwrap();
         assert!((ixic.pre_close - 23733.54).abs() < 1e-2);
         assert_eq!(ixic.points.len(), 391);
+    }
+
+    #[test]
+    fn minute_parser_rejects_a_different_symbol_and_selects_the_requested_key() {
+        let cn = include_bytes!("../tests/fixtures/tencent-minute-sz002241.json");
+        let hk = include_bytes!("../tests/fixtures/tencent-minute-hk00700.json");
+        let instrument = Instrument::lookup("00700.HK").unwrap();
+        assert!(matches!(
+            parse_minute_response(cn, &instrument),
+            Err(ParseError::WrongCode)
+        ));
+        let mut combined: Value = serde_json::from_slice(cn).unwrap();
+        let hk_data: Value = serde_json::from_slice(hk).unwrap();
+        // A lexically earlier, unrelated key must never win.
+        combined["data"]["aa-unrelated"] = combined["data"]["sz002241"].clone();
+        combined["data"]["hk00700"] = hk_data["data"]["hk00700"].clone();
+        let selected =
+            parse_minute_response(&serde_json::to_vec(&combined).unwrap(), &instrument).unwrap();
+        assert_eq!(selected, parse_minute_response(hk, &instrument).unwrap());
     }
 
     #[tokio::test]

@@ -330,6 +330,7 @@ export type TickBundle = {
   volumeUnit: string;
   priceDecimals: number;
   truncated: boolean;
+  coverageWarning: string | null;
   totalTicks: number;
   totalAmount: number;
   totalNetInflow: number;

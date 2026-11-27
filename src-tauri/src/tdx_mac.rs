@@ -295,6 +295,8 @@ pub enum MacError {
     },
     #[error("通达信 MAC 返回了不匹配的周期（期望 {expected}，实际 {actual}）。")]
     WrongPeriod { expected: u16, actual: u8 },
+    #[error("通达信 MAC 返回了不匹配的交易日（期望 {expected}，实际 {actual}）。")]
+    WrongTradeDate { expected: String, actual: String },
     #[error("通达信 MAC 返回了不匹配的分页偏移（期望 {expected}，实际 {actual}）。")]
     WrongOffset { expected: u32, actual: u32 },
     #[error("通达信 MAC 在偏移 {start} 返回了全量重复的历史分片。")]
@@ -1843,6 +1845,16 @@ pub async fn fetch_tick_charts(
             if reply.days.is_empty() {
                 return Err(MacError::NoData);
             }
+            if let Some(date) = query_date {
+                let expected = date.to_string();
+                let actual = &reply.days.last().expect("nonempty").date;
+                if (req_days == 1 && *actual != expected) || *actual > expected {
+                    return Err(MacError::WrongTradeDate {
+                        expected,
+                        actual: actual.clone(),
+                    });
+                }
+            }
             Ok(reply)
         }
     })
@@ -1889,8 +1901,17 @@ pub async fn fetch_full_transactions(
                 .await
                 .map_err(|_| MacError::Timeout)??;
                 let reply = parse_transactions_payload(&payload, market, &sym)?;
-                if echoed_date.is_none() && reply.query_date != 0 {
-                    echoed_date = format_packed_ymd(reply.query_date);
+                if reply.query_date != 0 {
+                    let actual =
+                        format_packed_ymd(reply.query_date).ok_or(MacError::InvalidRecord)?;
+                    if let Some(expected) = query_date
+                        .map(|date| date.to_string())
+                        .or_else(|| echoed_date.clone())
+                        && actual != expected
+                    {
+                        return Err(MacError::WrongTradeDate { expected, actual });
+                    }
+                    echoed_date = Some(actual);
                 }
                 let page_len = reply.ticks.len();
                 if page_len == 0 {

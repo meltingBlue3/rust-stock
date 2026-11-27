@@ -105,6 +105,7 @@ pub struct TickBundle {
     pub volume_unit: String,
     pub price_decimals: u8,
     pub truncated: bool,
+    pub coverage_warning: Option<String>,
     pub total_ticks: usize,
     pub total_amount: f64,
     pub total_net_inflow: f64,
@@ -190,6 +191,7 @@ pub fn build_unsupported_tick_bundle(instrument: &Instrument) -> TickBundle {
         volume_unit: instrument.volume_unit.to_string(),
         price_decimals: instrument.price_decimals,
         truncated: false,
+        coverage_warning: None,
         total_ticks: 0,
         total_amount: 0.0,
         total_net_inflow: 0.0,
@@ -382,12 +384,33 @@ pub fn build_tick_bundle(
     host: Option<String>,
     cache_meta: TickCacheMeta,
 ) -> TickBundle {
-    let mut truncated = false;
-    if raw_ticks.len() > MAX_FULL_TICKS {
-        let drop_front = raw_ticks.len() - MAX_FULL_TICKS;
-        raw_ticks.drain(0..drop_front);
-        truncated = true;
+    if instrument.market == "US" && source == tdx_mac_ex::SOURCE_ID {
+        // Cache rows keep wire timestamps. Fresh and cached rows share this conversion.
+        raw_ticks.retain_mut(|row| {
+            let date = NaiveDate::parse_from_str(&row.date, "%Y-%m-%d").ok();
+            let Some(time) = date.and_then(|date| tdx_mac_ex::us_exchange_time(date, &row.time))
+            else {
+                return false;
+            };
+            row.time = time;
+            true
+        });
     }
+    raw_ticks.sort_by(|a, b| (&a.date, &a.time).cmp(&(&b.date, &b.time)));
+
+    // Paged sources already trim at this limit, so reaching it cannot prove completeness.
+    let truncated = raw_ticks.len() >= MAX_FULL_TICKS;
+    if raw_ticks.len() > MAX_FULL_TICKS {
+        raw_ticks.drain(0..raw_ticks.len() - MAX_FULL_TICKS);
+    }
+    let mut coverage = Vec::new();
+    if source == tdx_mac_ex::SOURCE_ID {
+        coverage.push("通达信扩展行情只提供一批分笔，无法确认全天覆盖");
+    }
+    if truncated {
+        coverage.push("已达到 50,000 笔上限");
+    }
+    let coverage_warning = (!coverage.is_empty()).then(|| coverage.join("。"));
 
     let multiplier = tick_volume_multiplier(instrument);
     let decimals = instrument.price_decimals;
@@ -437,6 +460,7 @@ pub fn build_tick_bundle(
         volume_unit: instrument.volume_unit.to_string(),
         price_decimals: decimals,
         truncated,
+        coverage_warning,
         total_ticks,
         total_amount,
         total_net_inflow,
@@ -602,9 +626,7 @@ impl TickRouter {
 
         let clamped_days = days.clamp(1, 5);
         let market_today = market_today_date(instrument);
-        let target_dates: Vec<NaiveDate> = if let Some(list) = explicit_dates
-            && !list.is_empty()
-        {
+        let target_dates: Vec<NaiveDate> = if let Some(list) = explicit_dates {
             let mut sorted = list.to_vec();
             sorted.sort();
             sorted.dedup();
@@ -634,7 +656,7 @@ impl TickRouter {
         // Otherwise when scanning candidates for multi-day, iterate newest->oldest until `clamped_days` found.
         let scanning_candidates = explicit_dates.is_none() && clamped_days > 1;
 
-        for cand in target_dates {
+        for &cand in &target_dates {
             if scanning_candidates && per_day_results.len() >= usize::from(clamped_days) {
                 break;
             }
@@ -747,6 +769,15 @@ impl TickRouter {
         // Ensure strictly ascending day order (`oldest -> newest`)
         per_day_results.sort_by_key(|item| item.date);
 
+        let missing_dates: Vec<_> = if scanning_candidates {
+            Vec::new()
+        } else {
+            target_dates
+                .iter()
+                .filter(|&&date| !per_day_results.iter().any(|item| item.date == date))
+                .map(ToString::to_string)
+                .collect()
+        };
         let mut all_ticks = Vec::new();
         let mut trade_dates = Vec::with_capacity(per_day_results.len());
         let mut all_cache_hit = true;
@@ -786,7 +817,7 @@ impl TickRouter {
         };
         let row_count = all_ticks.len().min(MAX_FULL_TICKS);
 
-        Ok(build_tick_bundle(
+        let mut bundle = build_tick_bundle(
             instrument,
             all_ticks,
             trade_dates,
@@ -803,7 +834,15 @@ impl TickRouter {
                 row_count,
                 source: primary_source.clone(),
             },
-        ))
+        );
+        if !missing_dates.is_empty() {
+            let missing = format!("缺少 {} 的分笔", missing_dates.join("、"));
+            bundle.coverage_warning = Some(match bundle.coverage_warning {
+                Some(warning) => format!("{warning}。{missing}"),
+                None => missing,
+            });
+        }
+        Ok(bundle)
     }
 
     async fn fetch_single_day_upstream(
@@ -839,25 +878,6 @@ impl TickRouter {
                         Ok(_) => errors.push("通达信标准当日分笔返回空".into()),
                         Err(err) => errors.push(format!("通达信标准当日分笔：{err}")),
                     }
-                    match tdx_mac::fetch_full_transactions(market, sym, None, &self.tdx_mac).await {
-                        Ok((ticks, echoed_date, host)) if !ticks.is_empty() => {
-                            let eff_date = echoed_date.unwrap_or(date_str);
-                            let rows = ticks
-                                .into_iter()
-                                .map(|t| RawTickInput {
-                                    date: eff_date.clone(),
-                                    time: t.time,
-                                    price: t.price,
-                                    volume: t.volume,
-                                    trade_num: t.trade_num,
-                                    side: t.side,
-                                })
-                                .collect();
-                            return Ok((rows, tdx_mac::SOURCE_ID.to_string(), Some(host)));
-                        }
-                        Ok(_) => errors.push("通达信 MAC 当日分笔返回空".into()),
-                        Err(err) => errors.push(format!("通达信 MAC 当日分笔：{err}")),
-                    }
                 } else {
                     match tdx_std::fetch_history_full_transactions_with_trans(
                         market,
@@ -885,27 +905,25 @@ impl TickRouter {
                         Ok(_) => errors.push("通达信标准历史分笔返回空".into()),
                         Err(err) => errors.push(format!("通达信标准历史分笔：{err}")),
                     }
-                    match tdx_mac::fetch_full_transactions(market, sym, Some(date), &self.tdx_mac)
-                        .await
-                    {
-                        Ok((ticks, echoed_date, host)) if !ticks.is_empty() => {
-                            let eff_date = echoed_date.unwrap_or(date_str);
-                            let rows = ticks
-                                .into_iter()
-                                .map(|t| RawTickInput {
-                                    date: eff_date.clone(),
-                                    time: t.time,
-                                    price: t.price,
-                                    volume: t.volume,
-                                    trade_num: t.trade_num,
-                                    side: t.side,
-                                })
-                                .collect();
-                            return Ok((rows, tdx_mac::SOURCE_ID.to_string(), Some(host)));
-                        }
-                        Ok(_) => errors.push("通达信 MAC 历史分笔返回空".into()),
-                        Err(err) => errors.push(format!("通达信 MAC 历史分笔：{err}")),
+                }
+                match tdx_mac::fetch_full_transactions(market, sym, Some(date), &self.tdx_mac).await
+                {
+                    Ok((ticks, _, host)) if !ticks.is_empty() => {
+                        let rows = ticks
+                            .into_iter()
+                            .map(|t| RawTickInput {
+                                date: date_str.clone(),
+                                time: t.time,
+                                price: t.price,
+                                volume: t.volume,
+                                trade_num: t.trade_num,
+                                side: t.side,
+                            })
+                            .collect();
+                        return Ok((rows, tdx_mac::SOURCE_ID.to_string(), Some(host)));
                     }
+                    Ok(_) => errors.push("通达信 MAC 分笔返回空".into()),
+                    Err(err) => errors.push(format!("通达信 MAC 分笔：{err}")),
                 }
                 Err(format!(
                     "获取 {} 在 {} 的分笔成交失败（{}）。",
@@ -920,16 +938,11 @@ impl TickRouter {
                     .await
                 {
                     Ok((reply, host)) => {
-                        let eff_date = if reply.date.is_empty() {
-                            date_str
-                        } else {
-                            reply.date
-                        };
                         let rows = reply
                             .ticks
                             .into_iter()
                             .map(|t| RawTickInput {
-                                date: eff_date.clone(),
+                                date: date_str.clone(),
                                 time: t.time,
                                 price: t.price,
                                 volume: t.volume,
@@ -955,6 +968,61 @@ impl TickRouter {
 mod tests {
     use super::*;
     use crate::instrument::SAMPLE;
+
+    #[tokio::test]
+    async fn us_extended_ticks_keep_partial_coverage_and_exchange_clock_on_cache_hits() {
+        let us = Instrument::lookup("AAPL.US").unwrap();
+        let frame = include_bytes!("../tests/fixtures/ex-us-aapl-hist-tx.frame.bin");
+        let reply = tdx_mac_ex::decode_raw_ex_history_transaction_frame(frame).unwrap();
+        let date = NaiveDate::parse_from_str(&reply.date, "%Y-%m-%d").unwrap();
+        let rows: Vec<_> = reply
+            .ticks
+            .into_iter()
+            .map(|tick| RawTickInput {
+                date: reply.date.clone(),
+                time: tick.time,
+                price: tick.price,
+                volume: tick.volume,
+                trade_num: 1,
+                side: tick.side,
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ticks.sqlite");
+        let mut conn = watchlist::open(&db_path).unwrap();
+        write_cached_ticks(
+            &mut conn,
+            &us.storage_key(),
+            &reply.date,
+            tdx_mac_ex::SOURCE_ID,
+            now_unix_seconds(),
+            &rows,
+        )
+        .unwrap();
+
+        let router = TickRouter::live(
+            TdxStdConfig::default(),
+            MacClientConfig::default(),
+            MacExClientConfig::default(),
+        );
+        let cached = router
+            .fetch_with_cache(&db_path, &us, Some(date), 1, false, Some(&[date]), None)
+            .await
+            .unwrap();
+        assert!(cached.cache_meta.hit);
+        assert!(cached.coverage_warning.is_some());
+        assert!(!cached.truncated);
+        assert_eq!(cached.total_ticks, rows.len());
+        assert_eq!(cached.trade_dates, ["2026-11-25"]);
+        assert_eq!(cached.ticks.first().unwrap().time, "13:26");
+        assert_eq!(cached.ticks.last().unwrap().time, "20:00");
+        assert!(
+            cached
+                .net_inflow_series
+                .windows(2)
+                .all(|w| w[0].time < w[1].time)
+        );
+    }
 
     #[test]
     fn computes_exact_4_tier_buckets_and_cumulative_net_inflow_matching_legacy_formulas() {

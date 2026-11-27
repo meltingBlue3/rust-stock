@@ -609,13 +609,14 @@ pub fn parse_trends2_response(
 
 /// Sticky host failover for EastMoney `trends2` (`push2his` <-> `push2delay`, up to 2 attempts per host).
 /// On success, persists the winning host index into `host_idx` so subsequent calls stick to the working host.
-pub async fn fetch_trends2_bytes_with<F, Fut>(
+async fn fetch_trends2_with<F, Fut>(
     hosts: &[&str],
     host_idx: &AtomicUsize,
+    instrument: &Instrument,
     secid: &str,
     ndays: u8,
     mut fetch_url: F,
-) -> Result<(Vec<u8>, String), EastMoneyError>
+) -> Result<(Trends2Reply, String), EastMoneyError>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, EastMoneyError>>,
@@ -635,14 +636,17 @@ where
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
             let url = build_trends2_url(host, secid, ndays, ts);
-            match fetch_url(url).await {
-                Ok(bytes) => {
+            let reply = fetch_url(url)
+                .await
+                .and_then(|bytes| parse_trends2_response(&bytes, instrument, secid));
+            match reply {
+                Ok(reply) => {
                     host_idx.store(idx, Ordering::Relaxed);
                     let host_label = host
                         .trim_start_matches("https://")
                         .trim_start_matches("http://")
                         .to_string();
-                    return Ok((bytes, host_label));
+                    return Ok((reply, host_label));
                 }
                 Err(err) => {
                     last_err = Some(err);
@@ -663,8 +667,13 @@ pub async fn fetch_trends2(
     let mut last_err: Option<EastMoneyError> = None;
 
     for secid in candidates {
-        let fetch_res =
-            fetch_trends2_bytes_with(&TRENDS2_HOSTS, &TRENDS2_HOST_IDX, &secid, ndays, |url| {
+        let fetch_res = fetch_trends2_with(
+            &TRENDS2_HOSTS,
+            &TRENDS2_HOST_IDX,
+            instrument,
+            &secid,
+            ndays,
+            |url| {
                 let client = client.clone();
                 async move {
                     let resp = client
@@ -690,24 +699,13 @@ pub async fn fetch_trends2(
                         .map(|b| b.to_vec())
                         .map_err(|e| EastMoneyError::Network(e.to_string()))
                 }
-            })
-            .await;
+            },
+        )
+        .await;
 
-        let (bytes, host) = match fetch_res {
-            Ok(pair) => pair,
-            Err(err) => {
-                last_err = Some(err);
-                continue;
-            }
-        };
-
-        match parse_trends2_response(&bytes, instrument, &secid) {
-            Ok(reply) => return Ok((reply, host)),
-            Err(err @ EastMoneyError::NoData) => {
-                last_err = Some(err);
-                continue;
-            }
-            Err(err) => return Err(err),
+        match fetch_res {
+            Ok(pair) => return Ok(pair),
+            Err(err) => last_err = Some(err),
         }
     }
 
@@ -965,12 +963,12 @@ mod tests {
         // Sticky failover: push2his fails twice -> switches to push2delay -> persists index 1.
         let host_idx = AtomicUsize::new(0);
         let mut called_urls = Vec::new();
-        let (bytes, host) =
-            fetch_trends2_bytes_with(&TRENDS2_HOSTS, &host_idx, "100.NDX", 1, |url| {
+        let (reply, host) =
+            fetch_trends2_with(&TRENDS2_HOSTS, &host_idx, &ndx, "100.NDX", 1, |url| {
                 called_urls.push(url.clone());
                 async move {
                     if url.starts_with("https://push2his.eastmoney.com") {
-                        Err(EastMoneyError::Network("connection reset by WAF".into()))
+                        Ok(b"<html>upstream challenge</html>".to_vec())
                     } else {
                         Ok(TRENDS2_NDX.to_vec())
                     }
@@ -985,17 +983,16 @@ mod tests {
         assert!(called_urls[0].starts_with("https://push2his.eastmoney.com"));
         assert!(called_urls[1].starts_with("https://push2his.eastmoney.com"));
         assert!(called_urls[2].starts_with("https://push2delay.eastmoney.com"));
-        assert_eq!(bytes, TRENDS2_NDX);
+        assert_eq!(reply.points, parsed.points);
 
         // Second call starts DIRECTLY on push2delay without touching push2his!
         let mut second_urls = Vec::new();
-        let (_bytes2, host2) =
-            fetch_trends2_bytes_with(&TRENDS2_HOSTS, &host_idx, "100.NDX", 3, |url| {
-                second_urls.push(url.clone());
-                async move { Ok(TRENDS2_NDX.to_vec()) }
-            })
-            .await
-            .unwrap();
+        let (_, host2) = fetch_trends2_with(&TRENDS2_HOSTS, &host_idx, &ndx, "100.NDX", 3, |url| {
+            second_urls.push(url.clone());
+            async move { Ok(TRENDS2_NDX.to_vec()) }
+        })
+        .await
+        .unwrap();
         assert_eq!(host2, "push2delay.eastmoney.com");
         assert_eq!(second_urls.len(), 1);
         assert!(second_urls[0].starts_with("https://push2delay.eastmoney.com"));

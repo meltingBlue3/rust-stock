@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use encoding_rs::GB18030;
 use flate2::read::ZlibDecoder;
 use thiserror::Error;
@@ -186,6 +186,8 @@ pub enum MacExError {
         actual_category: u8,
         actual_period: u16,
     },
+    #[error("通达信扩展行情返回的分时或分笔与请求不匹配（{0}）。")]
+    WrongIntradayMetadata(String),
     #[error("通达信扩展行情返回了不匹配的分页偏移（期望 {expected}，实际 {actual}）。")]
     WrongOffset { expected: u32, actual: u32 },
     #[error("通达信扩展行情在偏移 {start} 返回了全量重复的历史分片。")]
@@ -776,7 +778,7 @@ pub struct ExTickChartReply {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExHistoryTickChartReply {
     pub category: u8,
-    pub name: String,
+    pub code: String,
     pub date: String,
     pub pre_close: f64,
     pub points: Vec<RawExTickPoint>,
@@ -794,7 +796,7 @@ pub struct RawExHistoryTick {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExHistoryTransactionReply {
     pub category: u8,
-    pub name: String,
+    pub code: String,
     pub date: String,
     pub pre_close: f64,
     pub ticks: Vec<RawExHistoryTick>,
@@ -964,14 +966,14 @@ pub fn parse_ex_history_tick_chart_payload(
         return Err(MacExError::Truncated);
     }
     let category = data[0];
-    let name = decode_gbk_field(&data[1..24]);
+    let code = decode_gbk_field(&data[1..24]);
     let date_raw = read_u32_le(data, 24)?;
     let pre_close = read_f32_as_f64_le(data, 28)?;
     let count = u16::from_le_bytes([data[40], data[41]]);
     let points = parse_ex_tick_items(data, 42, count)?;
     Ok(ExHistoryTickChartReply {
         category,
-        name,
+        code,
         date: format_ex_ymd(date_raw),
         pre_close,
         points,
@@ -997,7 +999,7 @@ pub fn parse_ex_history_transaction_payload(
         return Err(MacExError::Truncated);
     }
     let category = data[0];
-    let name = decode_gbk_field(&data[1..40]);
+    let code = decode_gbk_field(&data[1..40]);
     let date_raw = read_u32_le(data, 40)?;
     let pre_close = read_f32_as_f64_le(data, 44)?;
     let count = u16::from_le_bytes([data[56], data[57]]);
@@ -1031,7 +1033,7 @@ pub fn parse_ex_history_transaction_payload(
 
     Ok(ExHistoryTransactionReply {
         category,
-        name,
+        code,
         date: format_ex_ymd(date_raw),
         pre_close,
         ticks,
@@ -1118,6 +1120,36 @@ where
     Err(last_error.unwrap_or_else(|| MacExError::Connect("无可用的通达信扩展行情主站。".into())))
 }
 
+/// US Ex charts and transactions pair a New York trading date with a Beijing clock.
+pub(crate) fn us_exchange_time(trade_date: NaiveDate, beijing_clock: &str) -> Option<String> {
+    let clock = NaiveTime::parse_from_str(beijing_clock, "%H:%M").ok()?;
+    [Some(trade_date), trade_date.succ_opt()]
+        .into_iter()
+        .flatten()
+        .filter_map(|date| {
+            chrono_tz::Asia::Shanghai
+                .from_local_datetime(&date.and_time(clock))
+                .single()
+        })
+        .map(|ts| ts.with_timezone(&chrono_tz::America::New_York))
+        .find(|ts| ts.date_naive() == trade_date)
+        .map(|ts| ts.format("%H:%M").to_string())
+}
+
+fn validate_intraday_reply(
+    expected_category: u8,
+    actual_category: u8,
+    expected_id: &str,
+    actual_id: &str,
+) -> Result<(), MacExError> {
+    if expected_category != actual_category || !expected_id.eq_ignore_ascii_case(actual_id) {
+        return Err(MacExError::WrongIntradayMetadata(format!(
+            "期望 {expected_category}/{expected_id}，实际 {actual_category}/{actual_id}"
+        )));
+    }
+    Ok(())
+}
+
 pub async fn fetch_tick_chart(
     instrument: &Instrument,
     config: &MacExClientConfig,
@@ -1125,7 +1157,8 @@ pub async fn fetch_tick_chart(
     let category = instrument
         .tdx_mac_ex_category()
         .ok_or_else(|| MacExError::UnsupportedMarket(instrument.market.to_string()))?;
-    let req_bytes = encode_ex_tick_chart_request(category, instrument.symbol.as_ref())?;
+    let symbol = instrument.symbol.as_ref();
+    let req_bytes = encode_ex_tick_chart_request(category, symbol)?;
     run_ex_on_candidates(config, |mut stream, budget| async move {
         timeout(budget, handshake_ex_login(&mut stream))
             .await
@@ -1140,6 +1173,7 @@ pub async fn fetch_tick_chart(
         if reply.points.is_empty() {
             return Err(MacExError::NoData);
         }
+        validate_intraday_reply(category, reply.category, symbol, &reply.code)?;
         Ok(reply)
     })
     .await
@@ -1153,8 +1187,8 @@ pub async fn fetch_history_tick_chart(
     let category = instrument
         .tdx_mac_ex_category()
         .ok_or_else(|| MacExError::UnsupportedMarket(instrument.market.to_string()))?;
-    let req_bytes =
-        encode_ex_history_tick_chart_request(date, category, instrument.symbol.as_ref())?;
+    let symbol = instrument.symbol.as_ref();
+    let req_bytes = encode_ex_history_tick_chart_request(date, category, symbol)?;
     run_ex_on_candidates(config, |mut stream, budget| async move {
         timeout(budget, handshake_ex_login(&mut stream))
             .await
@@ -1169,6 +1203,8 @@ pub async fn fetch_history_tick_chart(
         if reply.points.is_empty() {
             return Err(MacExError::NoData);
         }
+        validate_intraday_reply(category, reply.category, symbol, &reply.code)?;
+        validate_intraday_reply(category, reply.category, &date.to_string(), &reply.date)?;
         Ok(reply)
     })
     .await
@@ -1182,12 +1218,9 @@ pub async fn fetch_history_transactions(
     let category = instrument
         .tdx_mac_ex_category()
         .ok_or_else(|| MacExError::UnsupportedMarket(instrument.market.to_string()))?;
-    let req_bytes = encode_ex_history_transaction_request(
-        date,
-        category,
-        instrument.symbol.as_ref(),
-        EX_HIST_TX_DEFAULT_COUNT,
-    )?;
+    let symbol = instrument.symbol.as_ref();
+    let req_bytes =
+        encode_ex_history_transaction_request(date, category, symbol, EX_HIST_TX_DEFAULT_COUNT)?;
     run_ex_on_candidates(config, |mut stream, budget| async move {
         timeout(budget, handshake_ex_login(&mut stream))
             .await
@@ -1202,6 +1235,8 @@ pub async fn fetch_history_transactions(
         if reply.ticks.is_empty() {
             return Err(MacExError::NoData);
         }
+        validate_intraday_reply(category, reply.category, symbol, &reply.code)?;
+        validate_intraday_reply(category, reply.category, &date.to_string(), &reply.date)?;
         Ok(reply)
     })
     .await
@@ -1549,6 +1584,24 @@ mod tests {
         assert_eq!(us_tx.ticks[0].side, 0);
         assert_eq!(us_tx.ticks[1].side, 1);
         assert_eq!(us_tx.ticks[2].side, 2);
+    }
+
+    #[test]
+    fn validates_extended_intraday_identity_and_converts_est_and_edt() {
+        let frame = include_bytes!("../tests/fixtures/ex-us-aapl-hist-tx.frame.bin");
+        let reply = decode_raw_ex_history_transaction_frame(frame).unwrap();
+        assert_eq!(reply.code, "AAPL");
+        assert!(validate_intraday_reply(74, reply.category, "AAPL", &reply.code).is_ok());
+        assert!(validate_intraday_reply(74, reply.category, "MSFT", &reply.code).is_err());
+        assert!(validate_intraday_reply(31, reply.category, "AAPL", &reply.code).is_err());
+        assert!(validate_intraday_reply(74, reply.category, "2026-11-26", &reply.date).is_err());
+
+        let winter = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 10).unwrap();
+        assert_eq!(us_exchange_time(winter, "22:31").as_deref(), Some("09:31"));
+        assert_eq!(us_exchange_time(winter, "05:00").as_deref(), Some("16:00"));
+        assert_eq!(us_exchange_time(summer, "21:31").as_deref(), Some("09:31"));
+        assert_eq!(us_exchange_time(summer, "04:00").as_deref(), Some("16:00"));
     }
 
     #[tokio::test]

@@ -1,7 +1,12 @@
-use std::{collections::HashMap, path::Path, sync::Mutex, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Mutex,
+    time::Duration,
+};
 
 use anyhow::{Result, bail};
-use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc, Weekday};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Timelike, Utc, Weekday};
 use chrono_tz::{America, Asia, Tz};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -556,6 +561,27 @@ fn read_calendar_cache(
         .ok()
         .flatten();
     row.and_then(|(is_trading, expires_at)| (expires_at > now_ts).then_some(is_trading != 0))
+}
+
+pub(crate) fn cached_market_holidays(
+    conn: &Connection,
+    kind: MarketSessionKind,
+    now_ts: i64,
+) -> Result<HashSet<NaiveDate>> {
+    let mut statement = conn.prepare(
+        "SELECT trade_date FROM market_calendar_cache
+         WHERE market = ?1 AND is_trading = 0 AND expires_at > ?2",
+    )?;
+    let dates = statement.query_map(params![kind.as_str(), now_ts], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut holidays = HashSet::new();
+    for date in dates {
+        if let Ok(date) = NaiveDate::parse_from_str(&date?, "%Y-%m-%d") {
+            holidays.insert(date);
+        }
+    }
+    Ok(holidays)
 }
 
 pub fn write_calendar_cache(
@@ -1743,6 +1769,18 @@ mod tests {
 
         // Verify SQLite calendar cache persistence
         write_calendar_cache(&path, "US", "2026-11-26", false, 2_000_000_000).unwrap();
+        write_calendar_cache(&path, "US", "2026-11-25", true, 2_000_000_000).unwrap();
+        write_calendar_cache(&path, "HK", "2026-11-26", false, 2_000_000_000).unwrap();
+        let conn = watchlist::open(&path).unwrap();
+        assert_eq!(
+            cached_market_holidays(&conn, MarketSessionKind::Us, 1_764_200_000).unwrap(),
+            HashSet::from([NaiveDate::from_ymd_opt(2026, 11, 26).unwrap()]),
+        );
+        assert!(
+            cached_market_holidays(&conn, MarketSessionKind::Us, 2_000_000_001)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             read_calendar_cache(&path, "US", "2026-11-26", 1_764_200_000),
             Some(false)

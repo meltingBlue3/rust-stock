@@ -2521,6 +2521,18 @@ input:focus-visible {
   font-weight: 600;
 }
 
+.ts-data-status {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  padding: 5px 12px;
+  border-bottom: 1px solid #f5d89b;
+  background: #fff8e8;
+  color: #7b4306;
+  font-size: 12px;
+}
+
 .ts-body {
   flex: 1;
   min-height: 0;

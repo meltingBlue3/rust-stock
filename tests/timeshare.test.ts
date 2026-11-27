@@ -3,7 +3,9 @@ import test from "node:test";
 
 import {
   alignNetInflowToTimeshare,
+  applyTimeshareFailure,
   applyTimeshareSuccess,
+  beginTimeshareRequest,
   computeTimesharePriceBounds,
   createEmptyTimeshareState,
   filterAndPaginateTicks,
@@ -102,6 +104,23 @@ test("mergeIntradayTimesharePoints updates latest slot and appends new minutes w
   assert.equal(state.bundle?.points.length, 3);
   assert.equal(state.bundle?.summary.close, 21.4);
   assert.equal(state.lastUpdatedAt, "09:32:05");
+
+  const replacement = { ...bundle2, source: "tencent-minute" };
+  state = applyTimeshareSuccess(state, replacement, "09:33:05", true);
+  assert.equal(state.bundle, replacement, "source changes must replace the series");
+
+  const incompatibleVolume = { ...replacement, volumeUnit: "股" };
+  state = applyTimeshareSuccess(state, incompatibleVolume, "09:34:05", true);
+  assert.equal(state.bundle, incompatibleVolume, "volume units must match to merge");
+
+  state = applyTimeshareFailure(state, "上游超时");
+  state = beginTimeshareRequest(state, "today", "", true);
+  assert.equal(state.timeshareError, "上游超时");
+  assert.equal(state.bundle, incompatibleVolume);
+  assert.equal(state.lastUpdatedAt, "09:34:05");
+  state = applyTimeshareSuccess(state, replacement, "09:35:05", true);
+  assert.equal(state.timeshareError, "");
+  assert.equal(state.lastUpdatedAt, "09:35:05");
 });
 
 test("filterAndPaginateTicks reverses ascending ticks into newest-first pages and filters by tier", () => {
@@ -302,5 +321,31 @@ test("computeTimesharePriceBounds, alignNetInflowToTimeshare, and formatting bad
       source: "tdx",
     }).text,
     "强刷直取",
+  );
+});
+
+test("net inflow starts at the first observed minute and does not fill across missing trading dates", () => {
+  const firstDate = "2026-11-25";
+  const laterDate = "2026-11-30";
+  const mark = (date: string, time: string, totalNet: number): NetInflowPoint => ({
+    date, time, superNet: totalNet, largeNet: 0, mediumNet: 0, smallNet: 0,
+    mainNet: totalNet, totalNet,
+  });
+  const minutes = [
+    samplePoint(firstDate, "09:31", 351),
+    samplePoint(firstDate, "13:26", 355),
+    samplePoint(firstDate, "16:00", 356),
+    samplePoint("2026-11-27", "09:31", 357),
+    samplePoint(laterDate, "09:31", 358),
+    samplePoint(laterDate, "09:32", 359),
+  ];
+  const net = [
+    mark(firstDate, "13:26", 100),
+    mark(firstDate, "16:00", 200),
+    mark(laterDate, "09:32", 300),
+  ];
+  assert.deepEqual(
+    alignNetInflowToTimeshare(minutes, net).map((point) => point?.mainNet ?? null),
+    [null, 100, 200, null, null, 300],
   );
 });

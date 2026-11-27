@@ -438,7 +438,8 @@ function App() {
       options?: {
         skipCache?: boolean;
         incremental?: boolean;
-        preCloseHint?: number | null;
+        preserveExisting?: boolean;
+        quoteHint?: Pick<Quote, "tradingDate" | "previousClose"> | null;
       },
     ) => {
       const tsReqId = ++timeshareReqSeqRef.current;
@@ -452,25 +453,25 @@ function App() {
 
       const skipCache = Boolean(options?.skipCache);
       const incremental = Boolean(options?.incremental);
+      const preserveExisting = incremental || Boolean(options?.preserveExisting);
       const days = daysForTimeshareMode(mode);
       const reqDate = mode === "history" && tradeDate ? tradeDate : null;
 
       setTimeshare((prev) =>
         beginTicksRequest(
-          beginTimeshareRequest(prev, mode, tradeDate, incremental),
-          incremental,
+          beginTimeshareRequest(prev, mode, tradeDate, preserveExisting),
+          preserveExisting,
         ),
       );
 
-      const fetchTicks = async (explicitDates?: string[] | null) => {
+      const fetchTicks = async (explicitDates: string[]) => {
         try {
           const tickBundle = await invoke<TickBundle>("tick_transactions", {
             input,
             tradeDate: reqDate,
             days,
             skipCache,
-            explicitDates:
-              explicitDates && explicitDates.length > 0 ? explicitDates : null,
+            explicitDates,
           });
           if (!isTickCurrent()) return;
           setTimeshare((prev) => applyTicksSuccess(prev, tickBundle));
@@ -480,52 +481,49 @@ function App() {
         }
       };
 
-      if (days === 1) {
-        // Single day: fetch timeshare and ticks concurrently for faster load
-        const tsPromise = invoke<TimeshareBundle>("timeshare_series", {
-          input,
-          tradeDate: reqDate,
-          days,
-          preClose:
-            options?.preCloseHint && options.preCloseHint > 0
-              ? options.preCloseHint
-              : null,
-        })
-          .then((bundle) => {
-            if (!isTsCurrent()) return;
-            setTimeshare((prev) =>
-              applyTimeshareSuccess(prev, bundle, nowTimeString(), incremental),
-            );
-          })
-          .catch((error) => {
-            if (!isTsCurrent()) return;
-            setTimeshare((prev) => applyTimeshareFailure(prev, String(error)));
-          });
-
-        await Promise.all([tsPromise, fetchTicks(null)]);
-        return;
-      }
-
-      // Multi-day (3d / 5d): fetch timeshare first so ticks align to the exact trading dates returned
       try {
+        const hint = options?.quoteHint;
         const bundle = await invoke<TimeshareBundle>("timeshare_series", {
           input,
           tradeDate: reqDate,
           days,
-          preClose:
-            options?.preCloseHint && options.preCloseHint > 0
-              ? options.preCloseHint
+          quoteHint:
+            !reqDate && hint?.tradingDate
+              ? { tradingDate: hint.tradingDate, previousClose: hint.previousClose }
               : null,
         });
         if (!isTsCurrent()) return;
+        const currentBundle = preserveExisting ? timeshareStateRef.current.bundle : null;
+        const currentDates = currentBundle?.tradeDates ?? [];
+        const currentDate = currentDates[currentDates.length - 1];
+        const incomingDate = bundle.tradeDates[bundle.tradeDates.length - 1];
+        if (
+          currentBundle?.instrumentKey === bundle.instrumentKey &&
+          currentDate &&
+          (!incomingDate || incomingDate < currentDate)
+        ) {
+          throw new Error("上游未返回当前已显示的交易日。");
+        }
         setTimeshare((prev) =>
-          applyTimeshareSuccess(prev, bundle, nowTimeString(), false),
+          applyTimeshareSuccess(prev, bundle, nowTimeString(), incremental),
         );
-        await fetchTicks(bundle.tradeDates);
+        if (bundle.tradeDates.length > 0) {
+          await fetchTicks(bundle.tradeDates);
+        } else {
+          setTimeshare((prev) =>
+            applyTicksFailure(prev, "分时未返回交易日，无法查询分笔。"),
+          );
+        }
       } catch (error) {
         if (!isTsCurrent()) return;
         setTimeshare((prev) => applyTimeshareFailure(prev, String(error)));
-        await fetchTicks(null);
+        if (reqDate) {
+          await fetchTicks([reqDate]);
+        } else {
+          setTimeshare((prev) =>
+            applyTicksFailure(prev, "分时交易日未确认，无法更新分笔。"),
+          );
+        }
       }
     },
     [],
@@ -566,7 +564,7 @@ function App() {
       if (chartViewRef.current === "timeshare") {
         setKline(() => createEmptyKlineState(adjust, currentPeriod));
         void loadTimeshareAndTicks(targetKey, "today", "", selectionId, {
-          preCloseHint: resolvedQuote?.quote.previousClose ?? null,
+          quoteHint: resolvedQuote?.quote,
         });
       } else {
         setKline((prev) =>
@@ -1229,7 +1227,7 @@ function App() {
         ts.mode,
         ts.tradeDate,
         selectionSeqRef.current,
-        { preCloseHint: quote?.previousClose ?? null },
+        { quoteHint: quote },
       );
     }
   }
@@ -1268,7 +1266,7 @@ function App() {
       mode,
       tradeDate,
       selectionSeqRef.current,
-      { preCloseHint: mode === "today" ? (quote?.previousClose ?? null) : null },
+      { quoteHint: quote },
     );
   }
 
@@ -1283,11 +1281,14 @@ function App() {
       {
         skipCache,
         incremental: !skipCache && ts.mode === "today",
-        preCloseHint: ts.mode === "today" ? (quote?.previousClose ?? null) : null,
+        preserveExisting: true,
+        quoteHint: quote,
       },
     );
   }
 
+  const quoteTradingDate = quote?.tradingDate ?? null;
+  const quotePreviousClose = quote?.previousClose ?? null;
   // Intraday auto-refresh timer (10s) for today's timeshare & live ticks during active market sessions.
   useEffect(() => {
     if (
@@ -1311,7 +1312,7 @@ function App() {
         {
           skipCache: true,
           incremental: true,
-          preCloseHint: quote?.previousClose ?? null,
+          quoteHint: { tradingDate: quoteTradingDate, previousClose: quotePreviousClose },
         },
       );
     }, 10_000);
@@ -1323,7 +1324,8 @@ function App() {
     timeshare.mode,
     activeKey,
     activeSession?.isTrading,
-    quote?.previousClose,
+    quoteTradingDate,
+    quotePreviousClose,
     loadTimeshareAndTicks,
   ]);
 

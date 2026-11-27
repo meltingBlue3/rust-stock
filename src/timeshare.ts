@@ -112,8 +112,9 @@ export function beginTimeshareRequest(
     mode,
     tradeDate,
     loadingTimeshare: true,
-    timeshareError: "",
+    timeshareError: preserveExisting ? prev.timeshareError : "",
     bundle: preserveExisting ? prev.bundle : null,
+    lastUpdatedAt: preserveExisting ? prev.lastUpdatedAt : null,
   };
 }
 
@@ -127,19 +128,22 @@ export function mergeIntradayTimesharePoints(
   for (const pt of existing) {
     byKey.set(`${pt.date} ${pt.time}`, pt);
   }
-  const scale = 10 ** priceDecimals;
   for (const pt of incoming) {
-    const next: TimesharePoint = { ...pt };
-    if (preClose > 0) {
-      next.change = Math.round((pt.price - preClose) * scale) / scale;
-      next.changePercent =
-        Math.round(((pt.price - preClose) / preClose) * 10000) / 100;
-    }
-    byKey.set(`${pt.date} ${pt.time}`, next);
+    byKey.set(`${pt.date} ${pt.time}`, pt);
   }
+  const scale = 10 ** priceDecimals;
   return Array.from(byKey.entries())
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([, v]) => v);
+    .map(([, pt]) =>
+      preClose > 0
+        ? {
+            ...pt,
+            change: Math.round((pt.price - preClose) * scale) / scale,
+            changePercent:
+              Math.round(((pt.price - preClose) / preClose) * 10000) / 100,
+          }
+        : pt,
+    );
 }
 
 export function applyTimeshareSuccess(
@@ -155,8 +159,15 @@ export function applyTimeshareSuccess(
     !incoming.isMultiDay &&
     !prev.bundle.isMultiDay &&
     prev.bundle.instrumentKey === incoming.instrumentKey &&
+    incoming.tradeDates.length === 1 &&
     prev.bundle.tradeDates[0] === incoming.tradeDates[0] &&
-    prev.bundle.points.length > 0
+    prev.bundle.source === incoming.source &&
+    prev.bundle.timezone === incoming.timezone &&
+    prev.bundle.currency === incoming.currency &&
+    prev.bundle.volumeUnit === incoming.volumeUnit &&
+    prev.bundle.priceDecimals === incoming.priceDecimals &&
+    prev.bundle.points.length > 0 &&
+    incoming.points.length > 0
   ) {
     const preClose = incoming.preClose > 0 ? incoming.preClose : prev.bundle.preClose;
     const mergedPoints = mergeIntradayTimesharePoints(
@@ -200,9 +211,17 @@ export function applyTimeshareSuccess(
     };
   }
 
+  const keepTicks =
+    prev.bundle?.instrumentKey === incoming.instrumentKey &&
+    prev.bundle.tradeDates.length === incoming.tradeDates.length &&
+    prev.bundle.tradeDates.every((date, index) => date === incoming.tradeDates[index]);
+
   return {
     ...prev,
     bundle: finalBundle,
+    ticks: keepTicks ? prev.ticks : null,
+    ticksError: keepTicks ? prev.ticksError : "",
+    tickPage: keepTicks ? prev.tickPage : 1,
     loadingTimeshare: false,
     timeshareError: "",
     lastUpdatedAt: updatedAt,
@@ -227,7 +246,7 @@ export function beginTicksRequest(
   return {
     ...prev,
     loadingTicks: true,
-    ticksError: "",
+    ticksError: preserveExisting ? prev.ticksError : "",
     ticks: preserveExisting ? prev.ticks : null,
     tickPage: preserveExisting ? prev.tickPage : 1,
   };
@@ -396,30 +415,22 @@ export function alignNetInflowToTimeshare(
   if (points.length === 0 || inflowSeries.length === 0) {
     return points.map(() => null);
   }
-  const byKey = new Map<string, NetInflowPoint>();
-  for (const item of inflowSeries) {
-    byKey.set(`${item.date} ${item.time}`, item);
-  }
   const aligned: Array<NetInflowPoint | null> = [];
   let cursor = 0;
   let lastSeen: NetInflowPoint | null = null;
   for (const pt of points) {
-    const ptKey = `${pt.date} ${pt.time}`;
     while (cursor < inflowSeries.length) {
       const candidate = inflowSeries[cursor];
-      const candKey = `${candidate.date} ${candidate.time}`;
-      if (candKey <= ptKey) {
-        lastSeen = candidate;
-        cursor += 1;
-      } else {
+      if (
+        candidate.date > pt.date ||
+        (candidate.date === pt.date && candidate.time > pt.time)
+      ) {
         break;
       }
+      lastSeen = candidate;
+      cursor += 1;
     }
-    const exact = byKey.get(ptKey);
-    if (exact) {
-      lastSeen = exact;
-    }
-    aligned.push(lastSeen);
+    aligned.push(lastSeen?.date === pt.date ? lastSeen : null);
   }
   return aligned;
 }
