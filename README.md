@@ -1,15 +1,16 @@
 # Rust Stock
 
-go-stock 重写 Spec 的 Phase 0、Phase 1（1A/1B）、Phase 2（沪深 A 股可用版）与 **Phase 3A（多市场标的体系、北/港/美/指数/ETF 实时行情与跨时区预警）** 实现。Windows 桌面应用基于 Tauri 2 + React + TypeScript + Lightweight Charts v5 构建，现已支持：
+go-stock 重写 Spec 的 Phase 0、Phase 1（1A/1B）、Phase 2（沪深 A 股可用版）、Phase 3A（多市场标的体系、北/港/美/指数/ETF 实时行情与跨时区预警）与 **Phase 3B（10 周期多周期 K 线与港/美/中证/海外跨市场历史 K 线）** 实现。Windows 桌面应用基于 Tauri 2 + React + TypeScript + Lightweight Charts v5 构建，现已支持：
 
 - **全量多市场基础资料与复合主键检索**：内嵌自旧版基线提取的 **24,423** 条静态种子（沪深 A 股 5,151 + 北交所 267 + 港股 4,420 + 美股 14,500 + 沪深北/中证/海外指数与场内 ETF 85）并支持有效前缀动态兜底，采用 `(market, kind, symbol)` 复合主键彻底隔离同号碰撞（如 `000001.SZ` 平安银行 vs `000001.SH` 上证指数、`02202.HK` 万科企业 vs `002202.SZ` 金风科技），支持跨市场代码、别名（`bj830799` / `r_hk00700` / `gb_aapl` / `100.NDX`）、中文名称与拼音首字母联想搜索（`search_instruments`）。
 - **多市场并发批量实时报价与 5 秒定时推送**：
   - 腾讯行情（`qt.gtimg.cn`）覆盖沪/深/北 A 股（五档盘口 + 2 位小数）、港股 `r_hk*`（无五档盘口、自动识别 2/3 位小数、隔离 52 周低点字段不误作量比）、沪深北指数（点位无币种）与场内 ETF（3 位小数 + 五档盘口），叠加腾讯全球指数（`qt.gtimg.cn` 富行情 + `indexRankDetail2` 兜底）；
   - 新浪美股（`hq.sinajs.cn` `gb_*`）覆盖美股常规报价 + 盘前/盘后扩展行情（`[21]/[22]/[23]/[24]`），自动将响应中的北京时间 `fields[3]` 经 `chrono-tz` 转换为 `America/New_York` 美东当地时间（自动适应 EST/EDT 夏令时）；
   - 东财中证指数快照（`90.*`）单独隔离并发拉取；Rust 后台任务每 5 秒通过 `tokio::join!` 并发刷新「自选 ∪ 启用预警标的」，按子源局部失败隔离并通过 `market-sessions-updated` 独立推送 `CN / HK / US` 实时交易时段状态。
-- **日 K 主链、5 级/3 级降级路由与物理市场隔离**：
-  - 沪深北 A 股、指数与场内 ETF 保持首屏 5 级（`tdx-mac → eastmoney → sina → tencent → tdx`）与分页 3 级（`tdx-mac → eastmoney → tdx`）降级链，前端对 ETF/指数隐藏复权切换并按 3 位小数渲染 ETF 坐标与 OHLCV；
-  - 港股、美股、中证与海外指数由 `kline_router.rs` 物理隔离守卫拦截，绝不落入 `tdx-mac` / `sina` / `tencent` / `tdx` 等 A 股主链，前端呈现 Phase 3B 友好占位说明（多周期与跨市场 K 线将于 Phase 3B 接入）。
+- **多周期 K 线、通达信 MAC Ex / Yahoo 跨市场历史 K 线与 5 维混源保护**：
+  - 全链路新增 Tauri IPC 命令 `kline_page`（兼容保留 `daily_kline` 别名），支持 10 个主周期（`1m / 5m / 15m / 30m / 60m / 日 / 周 / 月 / 季 / 年`）与 3 个聚合周期（`10m = 1m×10`、`120m = 60m×2`、`半年 = 周×26`），分钟 K 统一采用 `YYYY-MM-DD HH:MM` 时间戳与 `YYYYMMDDHHmmss`（`oldest - 1 min`）游标翻页；
+  - 沪深北 A 股、指数与场内 ETF 支持按周期裁剪的多级降级链（`tdx-mac → eastmoney → sina → tencent → tdx`，其中新浪仅覆盖分钟/日/周、腾讯仅覆盖日/周/月）；
+  - 港股（主板 `cat=31` / 创业板 `08*` `cat=48`）、美股（`cat=74`）与中证指数（`cat=62`）通过新增 `src-tauri/src/tdx_mac_ex.rs`（`ExLogin 0x2454` + `ExKLine2 0x2489`，port `7727`，699 根实返步长翻页）直连主链，并辅以东方财富跨市场 `secid`（`128.` / `105-107.` / `90.` / `100.`）与新增 `src-tauri/src/yahoo.rs`（严格 3 条件守卫：仅 `(HK | US) && kind == "stock" && period == Day && requested_adjust == None`，自动转换 `00700 → 0700.HK` 与交易所时区）；各市场路由继续物理隔离，前端实施 5 维分页兼容性校验（`instrumentKey/code, period, source, actualAdjust, synthetic`）、分钟/ETF/指数/中证/海外动态隐藏复权切换，并提供顶栏「大盘指数速览条」（上证/创业板/科创50/北证50）。
 - **多市场价位预警、SQLite v3 迁移与系统托盘运行**：SQLite 自动从 v1/v2 无损升级至 **v3**（`003_phase3_market_expansion.sql`：预建 `tick_cache_meta`、`tick_cache_rows`、`followed_funds`、`market_calendar_cache`），预警引擎基于 `chrono-tz` 分别判定沪深北（含午休 11:30–13:00 拦截）、港股（09:00–12:00 / 13:00–16:10 HKT，午休拦截）与美股（美东 04:00–20:00 含盘前盘后与夏令时自动切换）交易时段并按交易所本地日期重置「当日仅一次」额度，支持多币种（`¥` / `HK$` / `$` / `点`）通知与点击回跳定位。美股盘前盘后预警使用相应时段的有效报价和行情时间。缺少来源时间的行情显示「行情时间未知」，未覆盖的交易所显示「交易时段未知」，两类数据均跳过常规预警。
 
 ## 项目文档
@@ -91,6 +92,22 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --no-fail-fast --
   - `live_sina_us_batch_quote`（`AAPL.US, NVDA.US`）：**通过** — 新浪美股 `AAPL.US` 常规 `355.58` USD（`+0.43%`），盘前 `358.94 +0.94% · Nov 27 05:30AM EST`、`NVDA.US` 常规 `149.30` USD（`-3.91%`，盘前 `155.50 +4.15% · Nov 27 05:30AM EST`）。
   - `live_multimarket_batch_quote`（8 市场并发批量）：**通过**（`missing_keys = []`, `partial_error = None`）— 单次并发请求按序返回 `002241.SZ`（`23.18 CNY`, 2 dec, 盘口）、`920799.BJ`（艾融软件 `29.51 CNY +30.00%`, 盘口）、`00700.HK`（腾讯控股 `352.00 HKD +3.226%`, 无盘口）、`AAPL.US`（`355.58 USD` + 盘前 `358.94`）、`000001.SH`（上证指数 `3606.49 点 +3.728%`, 无盘口）、`510300.SH`（沪深300ETF `4.162 CNY`, 3 dec, 盘口）、`100.NDX`（纳斯达克100 `26046.90 点`）、`100.HSI`（恒生指数 `22694.77 点`）。
   - 既有 Phase 1/2 在线抽查：`live_tencent_quote`、`live_tencent_batch_quote`、`live_tdx_mac_daily_kline_pages`、`live_tdx_std_daily_kline`、`live_sina_daily_kline`、`live_tencent_daily_kline` 全部**通过**；`live_eastmoney_daily_kline` 仍为已知东财 WAF 断连。
+
+### 5. Phase 3B 多周期与跨市场历史 K 线验收（2026-11-27）
+
+- **新增模块与真实离线回放样本（13 份）**：
+  - 新增 `src-tauri/src/kline.rs`（10 主周期 + 3 聚合周期元数据、分钟/日游标与等步聚合）、`src-tauri/src/tdx_mac_ex.rs`（`ExHosts` port `7727`、`ExLogin 0x2454` + `ExKLine2 0x2489`、699 根实返步长翻页、港股手→股 × 100 换算与美股分钟北京时间标注）、`src-tauri/src/yahoo.rs`（`/v8/finance/chart` 严格 3 条件守卫、港股 4/5 位代码映射与 `chrono-tz` 交易所日期对齐），并扩展 `tdx_mac.rs`、`tdx_std.rs`、`eastmoney.rs`、`sina_kline.rs`、`tencent_kline.rs`、`kline_router.rs` 与前端 `kline.ts` / `DailyKlineChart.tsx` / `App.tsx`。
+  - 真实离线回放样本（`src-tauri/tests/fixtures/`）：
+    - 通达信 MAC Ex：`ex-hk00700-daily-start0.frame.bin`、`ex-hk00700-daily-start700.frame.bin`、`ex-hk00700-5m.frame.bin`、`ex-us-aapl-daily.frame.bin`、`ex-us-aapl-60m.frame.bin`、`ex-csi-930599-daily.frame.bin`；
+    - 通达信 MAC 多周期：`mac-sz002241-1m-none.frame.bin`、`mac-sz002241-5m-none.frame.bin`、`mac-sz002241-week-qfq.frame.bin`、`mac-sz002241-quarter-qfq.frame.bin`、`mac-sz002241-year-qfq.frame.bin`；
+    - Yahoo Finance：`yahoo-0700.HK.json`、`yahoo-AAPL.json`。
+- **离线验证结果**：
+  - Rust：`cargo fmt --check` 与 `cargo clippy --locked --all-targets -- -D warnings` 零警告通过；`cargo test --locked` 共 **54 项离线测试全部通过**（新增通达信 MAC Ex 港/美/中证协议编解码、699 步长翻页衔接与 5m/60m 解析，通达信 MAC `1m/5m/week/quarter/year` 实帧回放，Yahoo 3 条件守卫/代码规范化/样本解析，东财多市场 `secid` 与分钟游标，新浪/腾讯周期边界裁剪，以及 `kline_router` 物理市场隔离与 Yahoo 守卫拦截）。
+  - 前端：`npm test` 共 **15 项离线测试全部通过**（覆盖 10 主周期 + 3 聚合周期配置、聚合算法、`YYYYMMDDHHmmss` 分钟游标、Lightweight Charts v5 UTC 墙钟时间往返转换、5 维分页兼容性守卫、按标的与周期动态隐藏复权以及大盘指数速览条配置）；`npm run build`（`tsc && vite build`）与 `git diff --check` 零报错通过。
+- **真实上游只读抽查（2026-11-27 21:42 北京时间，Phase 3B，10/11 通过）**：
+  - `live_tdx_mac_ex_hk_us_csi_kline`：**通过**（命中 `112.74.214.43:7727`）— `00700.HK` 日 K 30 根（最新 `2026-11-27`，`next=2026-10-15`）、`00700.HK` 5 分钟 30 根（最新 `2026-11-27 16:00`，`next=20261127133400`）、`AAPL.US` 日 K 30 根（最新 `2026-11-27`，`next=2026-10-15`）、`930599.CSI` 日 K 30 根（最新 `2026-11-27`，`next=2026-10-18`）。
+  - `live_yahoo_hk_and_us_daily_kline`：**通过** — `AAPL.US` 日 K 5 根（最新 `2026-11-25`）、`00700.HK` 日 K 5 根（最新 `2026-11-27`）。
+  - 既有 8 项在线抽查（`live_tdx_mac_daily_kline_pages`、`live_tdx_std_daily_kline`、`live_sina_daily_kline`、`live_tencent_daily_kline`、`live_sina_us_batch_quote`、`live_multimarket_batch_quote`、`live_tencent_batch_quote`、`live_tencent_quote`）全部**通过**；`live_eastmoney_daily_kline` 仍为已知东财 WAF 连接中断（全部东财解析/多市场/分钟/分页逻辑已由离线测试覆盖）。
 
 ## Windows 安装版验收记录
 

@@ -5,28 +5,40 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  PRIMARY_PERIOD_OPTIONS,
+  aggregateKlineBars,
+  aggregatePeriodBars,
   applyEarlierKlineSuccess,
   applyInitialKlineFailure,
   applyInitialKlineSuccess,
+  barKeyToChartTime,
   beginInitialKlineRequest,
   beginStockSwitchKlineRequest,
+  chartTimeToBarKey,
   checkPageAppendCompatibility,
   computeInitialLogicalRange,
+  computeNextBeforeCursor,
   computeNextLogicalRangeAfterPrepend,
   computeSourceSwitchReloadLimit,
   createEmptyKlineState,
+  defaultLimitForPeriod,
   directionClass,
   formatAdjustLabel,
+  formatAmountWithCurrency,
   formatAmountYuan,
   formatPeriodLabel,
   formatPrice,
   formatSignedPercent,
   formatSignedPrice,
+  formatUtcChartTimestamp,
   formatVolumeAxis,
   formatVolumeShares,
+  formatVolumeWithUnit,
   hasLoadedAdjustMismatch,
+  isMinutePeriod,
   mergeDailyBars,
   previousCalendarDate,
+  previousMinuteCursor,
   toChartSeriesData,
 } from "../src/kline.ts";
 import type { DailyBar, DailyKLinePage } from "../src/types.ts";
@@ -359,4 +371,138 @@ test("formats labels, zero values, nulls, shares, amounts, and calendar dates di
   assert.equal(previousCalendarDate("2023-08-08"), "2023-08-07");
   assert.equal(previousCalendarDate("2024-03-01"), "2024-02-29");
   assert.equal(previousCalendarDate("2023-02-29"), null);
+});
+
+test("supports 10 primary periods, client-side 10m/120m/105 aggregation, minute cursors, and UTC chart times", () => {
+  assert.equal(PRIMARY_PERIOD_OPTIONS.length, 10);
+  assert.deepEqual(
+    PRIMARY_PERIOD_OPTIONS.map((p) => p.code),
+    ["1", "5", "15", "30", "60", "101", "102", "103", "104", "106"],
+  );
+  assert.equal(isMinutePeriod("5"), true);
+  assert.equal(isMinutePeriod("120"), true);
+  assert.equal(isMinutePeriod("101"), false);
+  assert.equal(isMinutePeriod("105"), false);
+  assert.equal(defaultLimitForPeriod("1"), 1000);
+  assert.equal(defaultLimitForPeriod("5"), 600);
+  assert.equal(defaultLimitForPeriod("106"), 40);
+  assert.equal(formatPeriodLabel("1"), "1分");
+  assert.equal(formatPeriodLabel("104"), "季 K");
+  assert.equal(formatPeriodLabel("105"), "半年 K");
+  assert.equal(formatPeriodLabel("106"), "年 K");
+
+  // Minute timestamp cursor subtracts 1 minute and formats YYYYMMDDHHmmss
+  assert.equal(previousMinuteCursor("2026-11-27 13:35"), "20261127133400");
+  assert.equal(previousMinuteCursor("2026-11-27 00:00"), "20261126235900");
+  assert.equal(computeNextBeforeCursor("2026-11-27 13:35", "5"), "20261127133400");
+  assert.equal(computeNextBeforeCursor("2026-11-27", "101"), "2026-11-26");
+
+  // UTC wall-clock roundtrip for Lightweight Charts v5 minute bars (OS timezone independent)
+  const ts = barKeyToChartTime("2026-11-27 15:55");
+  assert.equal(typeof ts, "number");
+  assert.equal(chartTimeToBarKey(ts, true), "2026-11-27 15:55");
+  assert.equal(formatUtcChartTimestamp(ts as number, "time"), "11-27 15:55");
+  assert.equal(formatUtcChartTimestamp(ts as number, "full"), "2026-11-27 15:55");
+  assert.equal(barKeyToChartTime("2026-11-27"), "2026-11-27");
+
+  // Minute bar merging & deduplication
+  const mkMinBar = (t: string, close: number, vol = 100): DailyBar => ({
+    tradingDate: t,
+    open: close - 0.1,
+    high: close + 0.2,
+    low: close - 0.3,
+    close,
+    volume: vol,
+    amount: close * vol,
+    turnoverRate: null,
+    changeValue: null,
+    changePercent: null,
+    amplitude: null,
+    volumeRatio: null,
+  });
+  const m1 = [mkMinBar("2026-11-27 14:55", 23.1), mkMinBar("2026-11-27 15:00", 23.18)];
+  const m0 = [mkMinBar("2026-11-27 14:50", 23.0), mkMinBar("2026-11-27 14:55", 23.1)];
+  const mergedMin = mergeDailyBars(m1, m0);
+  assert.equal(mergedMin.bars.length, 3);
+  assert.equal(mergedMin.addedCount, 1);
+  assert.equal(mergedMin.prependedCount, 1);
+  assert.equal(mergedMin.oldestTradingDate, "2026-11-27 14:50");
+  const minSeries = toChartSeriesData(mergedMin.bars);
+  assert.equal(typeof minSeries.candles[0].time, "number");
+  assert.equal(minSeries.barByDate.get("2026-11-27 15:00")?.close, 23.18);
+
+  // Client-side aggregation (10m = 1m×10, 120m = 60m×2, 105 = 102×26)
+  const ten1m = Array.from({ length: 12 }, (_, idx) =>
+    mkMinBar(`2026-11-27 09:${String(31 + idx).padStart(2, "0")}`, 10 + idx * 0.1, 100),
+  );
+  const agg10 = aggregatePeriodBars(ten1m, "10", 2);
+  assert.equal(agg10.length, 2);
+  assert.equal(agg10[0].tradingDate, "2026-11-27 09:40");
+  assert.equal(agg10[0].open, ten1m[0].open);
+  assert.equal(agg10[0].close, ten1m[9].close);
+  assert.equal(agg10[0].volume, 1000);
+  assert.equal(agg10[1].tradingDate, "2026-11-27 09:42");
+  assert.equal(agg10[1].volume, 200);
+
+  const agg2 = aggregateKlineBars(mergedMin.bars, 2, 2);
+  assert.equal(agg2.length, 2);
+  assert.equal(formatVolumeWithUnit(355930, "手"), "35.59万手");
+  assert.equal(formatAmountWithCurrency(12_400_000_000, "HKD"), "124.00亿 HK$");
+});
+
+test("enforces 5-dimension pagination guard including instrumentKey and synthetic mismatch", () => {
+  const bar: DailyBar = {
+    tradingDate: "2026-11-27",
+    open: 10,
+    high: 11,
+    low: 9,
+    close: 10.5,
+    volume: 1000,
+    amount: 10500,
+    turnoverRate: null,
+    changeValue: null,
+    changePercent: null,
+    amplitude: null,
+    volumeRatio: null,
+  };
+  const loaded = {
+    code: "000001.SH",
+    instrumentKey: "SH:index:000001",
+    period: "101",
+    source: "tdx-mac",
+    sourceLabel: "通达信 MAC",
+    actualAdjust: "none" as const,
+    synthetic: false,
+  };
+
+  // Dimension 1b: same code edge or distinct instrumentKey rejected
+  const wrongKey = checkPageAppendCompatibility(loaded, {
+    ...loaded,
+    instrumentKey: "SZ:stock:000001",
+  });
+  assert.equal(wrongKey.compatible, false);
+  assert.equal(wrongKey.reason, "instrumentKey");
+
+  // Dimension 5: synthetic flag mismatch rejected (NAV-synthesized vs real trade bars)
+  const wrongSynthetic = checkPageAppendCompatibility(loaded, {
+    ...loaded,
+    synthetic: true,
+  });
+  assert.equal(wrongSynthetic.compatible, false);
+  assert.equal(wrongSynthetic.reason, "synthetic");
+
+  // Switching to a different period fails cleanly without keeping stale previous period bars
+  const s1 = applyInitialKlineSuccess(
+    createEmptyKlineState("qfq", "101"),
+    makePage([bar], { instrumentKey: "SZ:stock:002241", period: "101" }),
+  );
+  const failed5m = applyInitialKlineFailure(
+    beginInitialKlineRequest(s1, "none", "5"),
+    "none",
+    "5分超时",
+    "002241.SZ",
+    "5",
+  );
+  assert.equal(failed5m.bars.length, 0);
+  assert.equal(failed5m.loaded, null);
 });

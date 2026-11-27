@@ -18,6 +18,13 @@ use tokio::{
     time::timeout,
 };
 
+use crate::{
+    instrument::Instrument,
+    kline::{
+        KlineCutoff, KlinePeriod, aggregate_bars_every_n, format_bar_time, next_before_cursor,
+    },
+};
+
 pub const SOURCE_ID: &str = "tdx-mac";
 pub const SOURCE_LABEL: &str = "通达信 MAC";
 pub const DAILY_PERIOD_CODE: &str = "101";
@@ -150,10 +157,21 @@ impl MacSymbolBarsRequest {
         count: u16,
         adjust: Adjust,
     ) -> Self {
+        Self::for_period(market, symbol, KLINE_TYPE_DAILY, start, count, adjust)
+    }
+
+    pub fn for_period(
+        market: Market,
+        symbol: impl Into<String>,
+        period: u16,
+        start: u32,
+        count: u16,
+        adjust: Adjust,
+    ) -> Self {
         Self {
             market,
             symbol: symbol.into(),
-            period: KLINE_TYPE_DAILY,
+            period,
             times: 1,
             start,
             count,
@@ -176,6 +194,7 @@ pub struct ResponseHeader {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RawMacBar {
     pub trading_date: NaiveDate,
+    pub datetime: NaiveDateTime,
     pub raw_ymd: u32,
     pub raw_seconds: u32,
     pub open: f64,
@@ -220,16 +239,23 @@ pub struct DailyBar {
 #[serde(rename_all = "camelCase")]
 pub struct DailyKLinePage {
     pub code: String,
+    pub instrument_key: String,
     pub name: String,
     pub source: String,
     pub source_label: String,
     pub host: Option<String>,
     pub period: String,
+    pub bar_time_format: String,
+    pub volume_unit: String,
+    pub price_decimals: u8,
+    pub timezone: String,
+    pub synthetic: bool,
     pub requested_adjust: Adjust,
     pub actual_adjust: Adjust,
     pub latest_trading_date: Option<String>,
     pub oldest_trading_date: Option<String>,
     pub next_before_date: Option<String>,
+    pub next_before_cursor: Option<String>,
     pub has_more: bool,
     pub bars: Vec<DailyBar>,
 }
@@ -432,6 +458,7 @@ pub fn parse_symbol_bars_payload(
         let raw_ymd = read_u32_le(data, pos)?;
         let raw_seconds = read_u32_le(data, pos + 4)?;
         let trading_date = parse_packed_ymd(raw_ymd)?;
+        let datetime = parse_mac_datetime(trading_date, raw_seconds)?;
         let open = read_f32_as_f64_le(data, pos + 8)?;
         let high = read_f32_as_f64_le(data, pos + 12)?;
         let low = read_f32_as_f64_le(data, pos + 16)?;
@@ -449,6 +476,7 @@ pub fn parse_symbol_bars_payload(
         }
         bars.push(RawMacBar {
             trading_date,
+            datetime,
             raw_ymd,
             raw_seconds,
             open,
@@ -595,14 +623,20 @@ where
     )
 }
 
-struct DailyPaginator {
+struct MacPaginator {
     market: Market,
     symbol: String,
+    instrument_key: String,
+    period: KlinePeriod,
+    base_period: KlinePeriod,
+    tdx_period: u16,
+    agg_factor: usize,
     adjust: Adjust,
     effective_limit: usize,
-    before: Option<NaiveDate>,
+    needed_raw_matching: usize,
+    before: Option<KlineCutoff>,
     host: Option<String>,
-    by_date: BTreeMap<NaiveDate, RawMacBar>,
+    by_dt: BTreeMap<NaiveDateTime, RawMacBar>,
     offset: u32,
     name: String,
     decimal: u8,
@@ -610,26 +644,40 @@ struct DailyPaginator {
     server_exhausted: bool,
 }
 
-impl DailyPaginator {
+impl MacPaginator {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         market: Market,
         symbol: &str,
+        instrument_key: String,
+        period: KlinePeriod,
         adjust: Adjust,
         limit: usize,
-        before: Option<NaiveDate>,
+        before: Option<KlineCutoff>,
         host: Option<String>,
     ) -> Result<Self, MacError> {
         if limit == 0 {
             return Err(MacError::InvalidParameter("请求条数必须大于 0。".into()));
         }
+        let (base_period, tdx_period, agg_factor) = period.resolve_tdx_plan();
+        let effective_limit = limit.min(MAX_DEEP_BARS);
+        let needed_raw_matching = effective_limit
+            .saturating_mul(agg_factor)
+            .min(MAX_DEEP_BARS);
         Ok(Self {
             market,
             symbol: symbol.trim().to_string(),
+            instrument_key,
+            period,
+            base_period,
+            tdx_period,
+            agg_factor,
             adjust,
-            effective_limit: limit.min(MAX_DEEP_BARS),
+            effective_limit,
+            needed_raw_matching,
             before,
             host,
-            by_date: BTreeMap::new(),
+            by_dt: BTreeMap::new(),
             offset: 0,
             name: String::new(),
             decimal: 2,
@@ -642,6 +690,10 @@ impl DailyPaginator {
         self.offset
     }
 
+    fn tdx_period(&self) -> u16 {
+        self.tdx_period
+    }
+
     /// Consumes one chunk reply and returns `Ok(true)` if pagination should continue.
     fn push_reply(&mut self, reply: MacSymbolBarsReply) -> Result<bool, MacError> {
         validate_reply_metadata(
@@ -652,7 +704,7 @@ impl DailyPaginator {
             !reply.bars.is_empty(),
             self.market,
             &self.symbol,
-            KLINE_TYPE_DAILY,
+            self.tdx_period,
             self.offset,
         )?;
         if self.name.is_empty() && !reply.name.is_empty() {
@@ -671,7 +723,7 @@ impl DailyPaginator {
 
         let mut added = 0usize;
         for bar in reply.bars {
-            if let Entry::Vacant(slot) = self.by_date.entry(bar.trading_date) {
+            if let Entry::Vacant(slot) = self.by_dt.entry(bar.datetime) {
                 slot.insert(bar);
                 added += 1;
             }
@@ -683,10 +735,14 @@ impl DailyPaginator {
         self.offset = self.offset.saturating_add(page_len as u32);
 
         let matching = match self.before {
-            Some(cutoff) => self.by_date.range(..=cutoff).count(),
-            None => self.by_date.len(),
+            Some(cutoff) => self
+                .by_dt
+                .keys()
+                .filter(|&&dt| cutoff.matches_datetime(dt))
+                .count(),
+            None => self.by_dt.len(),
         };
-        Ok(matching <= self.effective_limit && self.by_date.len() < MAX_DEEP_BARS)
+        Ok(matching <= self.needed_raw_matching && self.by_dt.len() < MAX_DEEP_BARS)
     }
 
     fn finish(self) -> Result<DailyKLinePage, MacError> {
@@ -694,69 +750,107 @@ impl DailyPaginator {
             return Err(MacError::NoData);
         }
 
-        let all_sorted: Vec<RawMacBar> = self.by_date.into_values().collect();
-        let matching_indices: Vec<usize> = all_sorted
-            .iter()
-            .enumerate()
-            .filter(|(_, bar)| self.before.is_none_or(|cutoff| bar.trading_date <= cutoff))
-            .map(|(index, _)| index)
+        let all_sorted: Vec<RawMacBar> = self.by_dt.into_values().collect();
+        let volume_unit = match self.period {
+            KlinePeriod::Week
+            | KlinePeriod::Month
+            | KlinePeriod::Quarter
+            | KlinePeriod::HalfYear
+            | KlinePeriod::Year => "手",
+            _ => "股",
+        };
+        let actual_adjust = if self.period.is_minute() {
+            Adjust::None
+        } else {
+            self.adjust
+        };
+
+        let mut converted: Vec<(NaiveDateTime, DailyBar)> = Vec::with_capacity(all_sorted.len());
+        for (idx, raw) in all_sorted.iter().enumerate() {
+            let prev_close = if idx > 0 {
+                Some(all_sorted[idx - 1].close)
+            } else {
+                raw.pre_close
+            };
+            converted.push((
+                raw.datetime,
+                convert_bar(raw, prev_close, self.decimal, self.base_period),
+            ));
+        }
+
+        let final_series: Vec<(NaiveDateTime, DailyBar)> = if self.agg_factor > 1 {
+            let raw_bars: Vec<DailyBar> = converted.iter().map(|(_, b)| b.clone()).collect();
+            let agg = aggregate_bars_every_n(&raw_bars, self.agg_factor, self.decimal);
+            converted
+                .chunks(self.agg_factor)
+                .zip(agg)
+                .map(|(chunk, bar)| (chunk[chunk.len() - 1].0, bar))
+                .collect()
+        } else {
+            converted
+        };
+
+        let mut matching: Vec<(NaiveDateTime, DailyBar)> = final_series
+            .into_iter()
+            .filter(|(dt, _)| {
+                self.before
+                    .is_none_or(|cutoff| cutoff.matches_datetime(*dt))
+            })
             .collect();
 
-        let total_matching = matching_indices.len();
+        let total_matching = matching.len();
         let has_more = if total_matching > self.effective_limit {
             true
         } else {
             !self.server_exhausted && total_matching > 0
         };
 
-        let selected_indices = if total_matching > self.effective_limit {
-            &matching_indices[total_matching - self.effective_limit..]
-        } else {
-            &matching_indices[..]
-        };
-
-        let mut bars = Vec::with_capacity(selected_indices.len());
-        for &idx in selected_indices {
-            let raw = &all_sorted[idx];
-            let prev_close = if idx > 0 {
-                Some(all_sorted[idx - 1].close)
-            } else {
-                raw.pre_close
-            };
-            bars.push(convert_bar(raw, prev_close, self.decimal));
+        if total_matching > self.effective_limit {
+            matching = matching.split_off(total_matching - self.effective_limit);
         }
-        fill_volume_ratio(&mut bars);
 
-        let oldest_date = selected_indices
-            .first()
-            .map(|&idx| all_sorted[idx].trading_date);
-        let latest_date = selected_indices
-            .last()
-            .map(|&idx| all_sorted[idx].trading_date);
-        let next_before_date = if has_more {
-            oldest_date
-                .and_then(|date| date.pred_opt())
-                .map(|date| date.format("%Y-%m-%d").to_string())
+        let oldest_dt = matching.first().map(|(dt, _)| *dt);
+        let latest_dt = matching.last().map(|(dt, _)| *dt);
+        let mut bars: Vec<DailyBar> = matching.into_iter().map(|(_, b)| b).collect();
+        if self.agg_factor == 1 {
+            fill_volume_ratio(&mut bars);
+        }
+
+        let next_cursor = if has_more {
+            oldest_dt.and_then(|dt| next_before_cursor(dt, self.period))
         } else {
             None
         };
 
         Ok(DailyKLinePage {
             code: format!("{}.{}", self.symbol, self.market.suffix()),
+            instrument_key: self.instrument_key,
             name: self.name,
             source: SOURCE_ID.to_string(),
             source_label: SOURCE_LABEL.to_string(),
             host: self.host,
-            period: DAILY_PERIOD_CODE.to_string(),
+            period: self.period.code().to_string(),
+            bar_time_format: self.period.bar_time_format().to_string(),
+            volume_unit: volume_unit.to_string(),
+            price_decimals: self.decimal,
+            timezone: "Asia/Shanghai".to_string(),
+            synthetic: false,
             requested_adjust: self.adjust,
-            actual_adjust: self.adjust,
-            latest_trading_date: latest_date.map(|date| date.format("%Y-%m-%d").to_string()),
-            oldest_trading_date: oldest_date.map(|date| date.format("%Y-%m-%d").to_string()),
-            next_before_date,
+            actual_adjust,
+            latest_trading_date: latest_dt.map(|dt| format_bar_time(dt, self.period)),
+            oldest_trading_date: oldest_dt.map(|dt| format_bar_time(dt, self.period)),
+            next_before_date: next_cursor.clone(),
+            next_before_cursor: next_cursor,
             has_more,
             bars,
         })
     }
+}
+
+fn infer_instrument_key(market: Market, symbol: &str) -> String {
+    Instrument::from_parts(market.suffix(), symbol)
+        .map(|inst| inst.storage_key())
+        .unwrap_or_else(|| format!("{}:stock:{}", market.suffix(), symbol.trim()))
 }
 
 /// Paginates daily MAC bars backwards from newest (`start = 0`), advancing `start` by each
@@ -769,12 +863,50 @@ pub async fn paginate_daily_bars<F>(
     limit: usize,
     before: Option<NaiveDate>,
     host: Option<String>,
+    fetch_chunk: F,
+) -> Result<DailyKLinePage, MacError>
+where
+    F: AsyncFnMut(u32, u16) -> Result<MacSymbolBarsReply, MacError>,
+{
+    paginate_period_bars(
+        market,
+        symbol,
+        infer_instrument_key(market, symbol),
+        KlinePeriod::Day,
+        adjust,
+        limit,
+        before.map(KlineCutoff::Date),
+        host,
+        fetch_chunk,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn paginate_period_bars<F>(
+    market: Market,
+    symbol: &str,
+    instrument_key: String,
+    period: KlinePeriod,
+    adjust: Adjust,
+    limit: usize,
+    before: Option<KlineCutoff>,
+    host: Option<String>,
     mut fetch_chunk: F,
 ) -> Result<DailyKLinePage, MacError>
 where
     F: AsyncFnMut(u32, u16) -> Result<MacSymbolBarsReply, MacError>,
 {
-    let mut paginator = DailyPaginator::new(market, symbol, adjust, limit, before, host)?;
+    let mut paginator = MacPaginator::new(
+        market,
+        symbol,
+        instrument_key,
+        period,
+        adjust,
+        limit,
+        before,
+        host,
+    )?;
     loop {
         let reply = fetch_chunk(paginator.offset(), MAC_REQUEST_PAGE_SIZE).await?;
         if !paginator.push_reply(reply)? {
@@ -811,11 +943,14 @@ pub async fn probe_reachable_hosts(hosts: &[String], probe_timeout: Duration) ->
 }
 
 #[cfg(test)]
-pub(crate) async fn fetch_daily_kline_with_connector<C, Fut, S>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_kline_with_connector<C, Fut, S>(
     market: Market,
     symbol: &str,
+    instrument_key: String,
+    period: KlinePeriod,
     limit: usize,
-    before: Option<&str>,
+    before: Option<KlineCutoff>,
     adjust: Adjust,
     config: &MacClientConfig,
     connect: C,
@@ -825,7 +960,6 @@ where
     Fut: Future<Output = Result<S, MacError>>,
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let cutoff = before.map(parse_cutoff_date).transpose()?;
     if limit == 0 {
         return Err(MacError::InvalidParameter("请求条数必须大于 0。".into()));
     }
@@ -833,12 +967,14 @@ where
         return Err(MacError::Connect("未配置通达信 MAC 主站地址。".into()));
     }
     let deadline = Instant::now() + config.request_timeout;
-    fetch_daily_from_candidates_with(
+    fetch_kline_from_candidates_with(
         &config.hosts,
         market,
         symbol,
+        instrument_key,
+        period,
         limit,
-        cutoff,
+        before,
         adjust,
         deadline,
         config.io_timeout,
@@ -854,7 +990,17 @@ pub async fn fetch_daily_kline(
     adjust: Adjust,
     config: &MacClientConfig,
 ) -> Result<DailyKLinePage, MacError> {
-    fetch_daily_kline_inner(market, symbol, limit, None, adjust, config).await
+    fetch_kline_inner(
+        market,
+        symbol,
+        infer_instrument_key(market, symbol),
+        KlinePeriod::Day,
+        limit,
+        None,
+        adjust,
+        config,
+    )
+    .await
 }
 
 pub async fn fetch_daily_kline_before(
@@ -866,14 +1012,53 @@ pub async fn fetch_daily_kline_before(
     config: &MacClientConfig,
 ) -> Result<DailyKLinePage, MacError> {
     let cutoff = parse_cutoff_date(before)?;
-    fetch_daily_kline_inner(market, symbol, limit, Some(cutoff), adjust, config).await
+    fetch_kline_inner(
+        market,
+        symbol,
+        infer_instrument_key(market, symbol),
+        KlinePeriod::Day,
+        limit,
+        Some(KlineCutoff::Date(cutoff)),
+        adjust,
+        config,
+    )
+    .await
 }
 
-async fn fetch_daily_kline_inner(
+pub async fn fetch_kline(
+    instrument: &Instrument,
+    period: KlinePeriod,
+    limit: usize,
+    before: Option<KlineCutoff>,
+    adjust: Adjust,
+    config: &MacClientConfig,
+) -> Result<DailyKLinePage, MacError> {
+    let market = Market::from_code(instrument.market.as_ref())?;
+    let mut page = fetch_kline_inner(
+        market,
+        instrument.symbol.as_ref(),
+        instrument.storage_key(),
+        period,
+        limit,
+        before,
+        adjust,
+        config,
+    )
+    .await?;
+    if page.name.is_empty() {
+        page.name = instrument.name.to_string();
+    }
+    Ok(page)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_kline_inner(
     market: Market,
     symbol: &str,
+    instrument_key: String,
+    period: KlinePeriod,
     limit: usize,
-    before: Option<NaiveDate>,
+    before: Option<KlineCutoff>,
     adjust: Adjust,
     config: &MacClientConfig,
 ) -> Result<DailyKLinePage, MacError> {
@@ -904,10 +1089,12 @@ async fn fetch_daily_kline_inner(
         }
     };
 
-    fetch_daily_from_candidates_with(
+    fetch_kline_from_candidates_with(
         &candidates,
         market,
         symbol,
+        instrument_key,
+        period,
         limit,
         before,
         adjust,
@@ -924,6 +1111,7 @@ async fn fetch_daily_kline_inner(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn fetch_daily_from_candidates_with<C, Fut, S>(
     candidates: &[String],
@@ -931,6 +1119,41 @@ async fn fetch_daily_from_candidates_with<C, Fut, S>(
     symbol: &str,
     limit: usize,
     before: Option<NaiveDate>,
+    adjust: Adjust,
+    deadline: Instant,
+    io_timeout: Duration,
+    connect: C,
+) -> Result<DailyKLinePage, MacError>
+where
+    C: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<S, MacError>>,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    fetch_kline_from_candidates_with(
+        candidates,
+        market,
+        symbol,
+        infer_instrument_key(market, symbol),
+        KlinePeriod::Day,
+        limit,
+        before.map(KlineCutoff::Date),
+        adjust,
+        deadline,
+        io_timeout,
+        connect,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_kline_from_candidates_with<C, Fut, S>(
+    candidates: &[String],
+    market: Market,
+    symbol: &str,
+    instrument_key: String,
+    period: KlinePeriod,
+    limit: usize,
+    before: Option<KlineCutoff>,
     adjust: Adjust,
     deadline: Instant,
     io_timeout: Duration,
@@ -955,13 +1178,16 @@ where
             .max(Duration::from_millis(1));
 
         let connect_fut = connect(addr.clone());
+        let key_clone = instrument_key.clone();
         let attempt = async move {
             let mut stream = connect_fut.await?;
-            fetch_daily_from_stream(
+            fetch_kline_from_stream(
                 &mut stream,
                 addr,
                 market,
                 symbol,
+                key_clone,
+                period,
                 limit,
                 before,
                 adjust,
@@ -985,13 +1211,15 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_daily_from_stream<S>(
+async fn fetch_kline_from_stream<S>(
     stream: &mut S,
     addr: &str,
     market: Market,
     symbol: &str,
+    instrument_key: String,
+    period: KlinePeriod,
     limit: usize,
-    before: Option<NaiveDate>,
+    before: Option<KlineCutoff>,
     adjust: Adjust,
     io_timeout: Duration,
 ) -> Result<DailyKLinePage, MacError>
@@ -999,21 +1227,29 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let symbol_owned = symbol.trim().to_string();
-    let mut paginator = DailyPaginator::new(
+    let wire_adjust = if period.is_minute() {
+        Adjust::None
+    } else {
+        adjust
+    };
+    let mut paginator = MacPaginator::new(
         market,
         &symbol_owned,
+        instrument_key,
+        period,
         adjust,
         limit,
         before,
         Some(addr.to_string()),
     )?;
     loop {
-        let req = MacSymbolBarsRequest::daily(
+        let req = MacSymbolBarsRequest::for_period(
             market,
             symbol_owned.clone(),
+            paginator.tdx_period(),
             paginator.offset(),
             MAC_REQUEST_PAGE_SIZE,
-            adjust,
+            wire_adjust,
         );
         let reply = timeout(io_timeout, exchange_symbol_bars(stream, &req))
             .await
@@ -1025,7 +1261,12 @@ where
     paginator.finish()
 }
 
-fn convert_bar(raw: &RawMacBar, prev_close: Option<f64>, decimal: u8) -> DailyBar {
+fn convert_bar(
+    raw: &RawMacBar,
+    prev_close: Option<f64>,
+    decimal: u8,
+    period: KlinePeriod,
+) -> DailyBar {
     let turnover_rate = if raw.float_shares > 0.0 && raw.volume > 0.0 {
         let rate = round_half_away_2(raw.volume / (raw.float_shares * 10_000.0) * 100.0);
         (rate > 0.0 && rate <= 1000.0).then_some(rate)
@@ -1035,7 +1276,7 @@ fn convert_bar(raw: &RawMacBar, prev_close: Option<f64>, decimal: u8) -> DailyBa
 
     let (change_value, change_percent, amplitude) = match prev_close.filter(|price| *price > 0.0) {
         Some(prev) => (
-            Some(round_ties_even(raw.close - prev, 2)),
+            Some(round_ties_even(raw.close - prev, decimal)),
             Some(round_ties_even((raw.close - prev) / prev * 100.0, 2)),
             Some(round_ties_even((raw.high - raw.low) / prev * 100.0, 2)),
         ),
@@ -1043,7 +1284,7 @@ fn convert_bar(raw: &RawMacBar, prev_close: Option<f64>, decimal: u8) -> DailyBa
     };
 
     DailyBar {
-        trading_date: raw.trading_date.format("%Y-%m-%d").to_string(),
+        trading_date: format_bar_time(raw.datetime, period),
         open: round_ties_even(raw.open, decimal),
         high: round_ties_even(raw.high, decimal),
         low: round_ties_even(raw.low, decimal),
@@ -1103,6 +1344,20 @@ fn parse_packed_ymd(ymd: u32) -> Result<NaiveDate, MacError> {
         return Err(MacError::InvalidRecord);
     }
     NaiveDate::from_ymd_opt(year, month, day).ok_or(MacError::InvalidRecord)
+}
+
+fn parse_mac_datetime(date: NaiveDate, raw_seconds: u32) -> Result<NaiveDateTime, MacError> {
+    if raw_seconds == 0 {
+        return date.and_hms_opt(0, 0, 0).ok_or(MacError::InvalidRecord);
+    }
+    let hour = raw_seconds / 3600;
+    let minute = (raw_seconds % 3600) / 60;
+    let second = raw_seconds % 60;
+    if hour >= 24 || minute >= 60 || second >= 60 {
+        return Err(MacError::InvalidRecord);
+    }
+    date.and_hms_opt(hour, minute, second)
+        .ok_or(MacError::InvalidRecord)
 }
 
 fn read_u32_le(data: &[u8], offset: usize) -> Result<u32, MacError> {
@@ -1858,6 +2113,111 @@ mod tests {
 
         healthy_task.await.unwrap();
         stalled_task.abort();
+    }
+
+    #[tokio::test]
+    async fn replays_captured_mac_minute_week_quarter_year_frames_and_10m_aggregation() {
+        const MAC_1M: &[u8] = include_bytes!("../tests/fixtures/mac-sz002241-1m-none.frame.bin");
+        const MAC_5M: &[u8] = include_bytes!("../tests/fixtures/mac-sz002241-5m-none.frame.bin");
+        const MAC_WEEK: &[u8] = include_bytes!("../tests/fixtures/mac-sz002241-week-qfq.frame.bin");
+        const MAC_QUARTER: &[u8] =
+            include_bytes!("../tests/fixtures/mac-sz002241-quarter-qfq.frame.bin");
+        const MAC_YEAR: &[u8] = include_bytes!("../tests/fixtures/mac-sz002241-year-qfq.frame.bin");
+
+        let empty_reply = |period: u8, start: u32| MacSymbolBarsReply {
+            market: Market::Sz.code_u16(),
+            code: SAMPLE.symbol.to_string(),
+            period,
+            start,
+            name: SAMPLE.name.to_string(),
+            decimal: 2,
+            bars: Vec::new(),
+        };
+
+        // 5-minute with minute cursor pagination
+        let p5m = paginate_period_bars(
+            Market::Sz,
+            &SAMPLE.symbol,
+            SAMPLE.storage_key(),
+            KlinePeriod::Min5,
+            Adjust::None,
+            10,
+            None,
+            None,
+            |start, _| async move {
+                if start == 0 {
+                    decode_raw_frame(MAC_5M, Market::Sz, &SAMPLE.symbol, 0, 0)
+                } else {
+                    Ok(empty_reply(0, start))
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(p5m.period, "5");
+        assert_eq!(p5m.bar_time_format, "datetime");
+        assert_eq!(p5m.volume_unit, "股");
+        assert_eq!(p5m.bars.len(), 10);
+        assert!(p5m.has_more);
+        assert_eq!(p5m.latest_trading_date.as_deref(), Some("2026-11-27 15:00"));
+        assert_eq!(p5m.next_before_cursor.as_deref().map(str::len), Some(14));
+
+        // 10-minute aggregated from 1-minute (30 bars -> 3 aggregated bars)
+        let p10m = paginate_period_bars(
+            Market::Sz,
+            &SAMPLE.symbol,
+            SAMPLE.storage_key(),
+            KlinePeriod::Min10,
+            Adjust::None,
+            10,
+            None,
+            None,
+            |start, _| async move {
+                if start == 0 {
+                    decode_raw_frame(MAC_1M, Market::Sz, &SAMPLE.symbol, 8, 0)
+                } else {
+                    Ok(empty_reply(8, start))
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(p10m.period, "10");
+        assert_eq!(p10m.bar_time_format, "datetime");
+        assert_eq!(p10m.bars.len(), 3);
+        assert_eq!(p10m.bars.last().unwrap().trading_date, "2026-11-27 15:00");
+
+        // Week / Quarter / Year frames decode cleanly and report `手` volume unit
+        for (frame, period, tdx_code, expected_len) in [
+            (MAC_WEEK, KlinePeriod::Week, 5u16, 20usize),
+            (MAC_QUARTER, KlinePeriod::Quarter, 10u16, 10usize),
+            (MAC_YEAR, KlinePeriod::Year, 11u16, 10usize),
+        ] {
+            let page = paginate_period_bars(
+                Market::Sz,
+                &SAMPLE.symbol,
+                SAMPLE.storage_key(),
+                period,
+                Adjust::Qfq,
+                expected_len,
+                None,
+                None,
+                |start, _| async move {
+                    if start == 0 {
+                        decode_raw_frame(frame, Market::Sz, &SAMPLE.symbol, tdx_code, 0)
+                    } else {
+                        Ok(empty_reply(tdx_code as u8, start))
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(page.period, period.code());
+            assert_eq!(page.bar_time_format, "date");
+            assert_eq!(page.volume_unit, "手");
+            assert_eq!(page.bars.len(), expected_len);
+            assert_eq!(page.latest_trading_date.as_deref(), Some("2026-11-27"));
+        }
     }
 
     #[tokio::test]

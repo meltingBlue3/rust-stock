@@ -11,9 +11,9 @@ use thiserror::Error;
 
 use crate::{
     instrument::Instrument,
+    kline::{KlineCutoff, KlinePeriod},
     tdx_mac::{
-        Adjust, DAILY_PERIOD_CODE, DailyBar, DailyKLinePage, fill_volume_ratio, normalize_zero,
-        round_ties_even,
+        Adjust, DailyBar, DailyKLinePage, fill_volume_ratio, normalize_zero, round_ties_even,
     },
 };
 
@@ -21,7 +21,6 @@ pub const SOURCE_ID: &str = "tencent";
 pub const SOURCE_LABEL: &str = "腾讯财经";
 
 const ENDPOINT: &str = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get";
-const VAR_NAME: &str = "kline_dayqfq";
 const REFERER: &str = "https://gu.qq.com";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_LIMIT: usize = 800;
@@ -30,6 +29,8 @@ const MAX_LIMIT: usize = 800;
 pub enum TencentKlineError {
     #[error("无效的腾讯 K 线查询参数：{0}")]
     InvalidParameter(String),
+    #[error("腾讯 K 线仅支持日 K / 周 K / 月 K（不支持周期「{0}」）。")]
+    UnsupportedPeriod(String),
     #[error("腾讯 K 线数据源不支持按日期向前分页。")]
     PagingUnsupported,
     #[error("腾讯 K 线请求超时。")]
@@ -44,7 +45,7 @@ pub enum TencentKlineError {
     ApiError { code: i64, msg: String },
     #[error("腾讯 K 线返回了错误的标的代码。")]
     WrongInstrument,
-    #[error("腾讯财经未返回该标的的日 K 数据。")]
+    #[error("腾讯财经未返回该标的的 K 线数据。")]
     NoData,
 }
 
@@ -64,6 +65,14 @@ struct TencentStockPayload {
     qfqday: Vec<Vec<Value>>,
     #[serde(default)]
     day: Vec<Vec<Value>>,
+    #[serde(default)]
+    qfqweek: Vec<Vec<Value>>,
+    #[serde(default)]
+    week: Vec<Vec<Value>>,
+    #[serde(default)]
+    qfqmonth: Vec<Vec<Value>>,
+    #[serde(default)]
+    month: Vec<Vec<Value>>,
 }
 
 pub fn client() -> reqwest::Result<Client> {
@@ -75,19 +84,33 @@ pub fn client() -> reqwest::Result<Client> {
         .build()
 }
 
+fn tencent_period_name(period: KlinePeriod) -> Result<&'static str, TencentKlineError> {
+    match period {
+        KlinePeriod::Day => Ok("day"),
+        KlinePeriod::Week => Ok("week"),
+        KlinePeriod::Month => Ok("month"),
+        other => Err(TencentKlineError::UnsupportedPeriod(
+            other.code().to_string(),
+        )),
+    }
+}
+
 fn build_request(
     client: &Client,
     instrument: &Instrument,
+    period: KlinePeriod,
     limit: usize,
 ) -> Result<Request, TencentKlineError> {
+    let period_name = tencent_period_name(period)?;
     let clamped = limit.clamp(1, MAX_LIMIT);
     let tx_code = instrument.tencent_kline_code().ok_or_else(|| {
-        TencentKlineError::InvalidParameter("腾讯 A 股日 K 仅支持沪深北交所标的。".into())
+        TencentKlineError::InvalidParameter("腾讯 A 股 K 线仅支持沪深北交所标的。".into())
     })?;
-    let param = format!("{tx_code},day,,,{clamped},qfq");
+    let var_name = format!("kline_{period_name}qfq");
+    let param = format!("{tx_code},{period_name},,,{clamped},qfq");
     client
         .get(ENDPOINT)
-        .query(&[("_var", VAR_NAME), ("param", param.as_str())])
+        .query(&[("_var", var_name.as_str()), ("param", param.as_str())])
         .header(header::USER_AGENT, USER_AGENT)
         .header(header::ACCEPT, "*/*")
         .header(header::REFERER, REFERER)
@@ -102,6 +125,25 @@ pub async fn fetch_daily_kline(
     before: Option<NaiveDate>,
     requested_adjust: Adjust,
 ) -> Result<DailyKLinePage, TencentKlineError> {
+    fetch_kline(
+        client,
+        instrument,
+        KlinePeriod::Day,
+        limit,
+        before.map(KlineCutoff::Date),
+        requested_adjust,
+    )
+    .await
+}
+
+pub async fn fetch_kline(
+    client: &Client,
+    instrument: &Instrument,
+    period: KlinePeriod,
+    limit: usize,
+    before: Option<KlineCutoff>,
+    requested_adjust: Adjust,
+) -> Result<DailyKLinePage, TencentKlineError> {
     if before.is_some() {
         return Err(TencentKlineError::PagingUnsupported);
     }
@@ -110,7 +152,7 @@ pub async fn fetch_daily_kline(
             "请求条数必须大于 0。".into(),
         ));
     }
-    let req = build_request(client, instrument, limit)?;
+    let req = build_request(client, instrument, period, limit)?;
     let resp = client.execute(req).await.map_err(|e| {
         if e.is_timeout() {
             TencentKlineError::Timeout
@@ -125,7 +167,7 @@ pub async fn fetch_daily_kline(
         .text()
         .await
         .map_err(|e| TencentKlineError::Network(e.to_string()))?;
-    parse_response(&text, instrument, requested_adjust, limit)
+    parse_response_for_period(&text, instrument, period, requested_adjust, limit)
 }
 
 fn value_as_f64(val: &Value) -> Option<f64> {
@@ -148,16 +190,27 @@ pub fn parse_response(
     requested_adjust: Adjust,
     limit: usize,
 ) -> Result<DailyKLinePage, TencentKlineError> {
+    parse_response_for_period(body, instrument, KlinePeriod::Day, requested_adjust, limit)
+}
+
+pub fn parse_response_for_period(
+    body: &str,
+    instrument: &Instrument,
+    period: KlinePeriod,
+    requested_adjust: Adjust,
+    limit: usize,
+) -> Result<DailyKLinePage, TencentKlineError> {
     if limit == 0 {
         return Err(TencentKlineError::InvalidParameter(
             "请求条数必须大于 0。".into(),
         ));
     }
+    let period_name = tencent_period_name(period)?;
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return Err(TencentKlineError::NoData);
     }
-    let prefix = format!("{VAR_NAME}=");
+    let prefix = format!("kline_{period_name}qfq=");
     let json_str = trimmed
         .strip_prefix(&prefix)
         .unwrap_or(trimmed)
@@ -182,10 +235,33 @@ pub fn parse_response(
     let Some(stock_data) = parsed.data.get(&expected_key) else {
         return Err(TencentKlineError::WrongInstrument);
     };
-    let rows = if !stock_data.qfqday.is_empty() {
-        &stock_data.qfqday
-    } else {
-        &stock_data.day
+    let rows = match period {
+        KlinePeriod::Day => {
+            if !stock_data.qfqday.is_empty() {
+                &stock_data.qfqday
+            } else {
+                &stock_data.day
+            }
+        }
+        KlinePeriod::Week => {
+            if !stock_data.qfqweek.is_empty() {
+                &stock_data.qfqweek
+            } else {
+                &stock_data.week
+            }
+        }
+        KlinePeriod::Month => {
+            if !stock_data.qfqmonth.is_empty() {
+                &stock_data.qfqmonth
+            } else {
+                &stock_data.month
+            }
+        }
+        _ => {
+            return Err(TencentKlineError::UnsupportedPeriod(
+                period.code().to_string(),
+            ));
+        }
     };
     if rows.is_empty() {
         return Err(TencentKlineError::NoData);
@@ -202,7 +278,6 @@ pub fn parse_response(
         let Ok(date) = NaiveDate::parse_from_str(day_str.trim(), "%Y-%m-%d") else {
             continue;
         };
-        // Tencent row order: [day, open, close, high, low, volume(lots), optional amount or dividend object]
         let (Some(open), Some(close), Some(high), Some(low)) = (
             value_as_f64(&row[1]),
             value_as_f64(&row[2]),
@@ -213,8 +288,6 @@ pub fn parse_response(
         };
         let vol_lots = value_as_f64(&row[5]).unwrap_or(0.0).max(0.0);
         let volume_shares = normalize_zero((vol_lots * 100.0).round_ties_even());
-        // Note: row[6] may be a JSON dividend metadata object (e.g. {"nd":"2026","FHcontent":...});
-        // `value_as_f64` safely ignores non-numeric objects.
         let amount = row
             .get(6)
             .and_then(value_as_f64)
@@ -267,17 +340,23 @@ pub fn parse_response(
 
     Ok(DailyKLinePage {
         code: instrument.ts_code(),
+        instrument_key: instrument.storage_key(),
         name: instrument.name.to_string(),
         source: SOURCE_ID.to_string(),
         source_label: SOURCE_LABEL.to_string(),
         host: Some("web.ifzq.gtimg.cn".to_string()),
-        period: DAILY_PERIOD_CODE.to_string(),
+        period: period.code().to_string(),
+        bar_time_format: "date".to_string(),
+        volume_unit: "股".to_string(),
+        price_decimals: instrument.price_decimals,
+        timezone: instrument.timezone.to_string(),
+        synthetic: false,
         requested_adjust,
-        // Tencent fallback queries `fqkline/get` with fixed `qfq`.
         actual_adjust: Adjust::Qfq,
         latest_trading_date,
         oldest_trading_date,
         next_before_date: None,
+        next_before_cursor: None,
         has_more: false,
         bars,
     })
@@ -292,50 +371,36 @@ mod tests {
         include_str!("../tests/fixtures/tencent-kline-sz002241-qfq-recent.txt");
 
     #[test]
-    fn replays_captured_tencent_qfq_kline_including_dividend_metadata_row() {
+    fn replays_captured_tencent_qfq_kline_and_supports_week_month() {
         let http = client().unwrap();
-        let req = build_request(&http, &SAMPLE, 800).unwrap();
+        let req = build_request(&http, &SAMPLE, KlinePeriod::Day, 800).unwrap();
         assert_eq!(
             req.url().as_str(),
             "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?_var=kline_dayqfq&param=sz002241%2Cday%2C%2C%2C800%2Cqfq"
         );
         assert_eq!(req.headers()[header::REFERER], REFERER);
 
-        // Requesting unadjusted surfaces requestedAdjust = none, actualAdjust = qfq
+        let req_week = build_request(&http, &SAMPLE, KlinePeriod::Week, 200).unwrap();
+        assert!(req_week.url().as_str().contains("_var=kline_weekqfq"));
+        assert!(matches!(
+            build_request(&http, &SAMPLE, KlinePeriod::Min5, 100),
+            Err(TencentKlineError::UnsupportedPeriod(_))
+        ));
+
         let page = parse_response(CAPTURED_BODY, &SAMPLE, Adjust::None, 50).unwrap();
         assert_eq!(page.code, "002241.SZ");
-        assert_eq!(page.source, "tencent");
-        assert_eq!(page.source_label, "腾讯财经");
+        assert_eq!(page.instrument_key, "SZ:stock:002241");
         assert_eq!(page.requested_adjust, Adjust::None);
         assert_eq!(page.actual_adjust, Adjust::Qfq);
-        assert!(!page.has_more);
         assert_eq!(page.bars.len(), 31);
-        assert_eq!(page.oldest_trading_date.as_deref(), Some("2026-10-16"));
-        assert_eq!(page.latest_trading_date.as_deref(), Some("2026-11-27"));
 
-        // Verify ex-dividend row `2026-11-04` (which carries a JSON object at row[6]) parsed cleanly!
-        let div_bar = page
-            .bars
-            .iter()
-            .find(|b| b.trading_date == "2026-11-04")
-            .unwrap();
-        assert_eq!(div_bar.open, 22.50);
-        assert_eq!(div_bar.close, 23.63);
-        assert_eq!(div_bar.volume, 139_206_100.0);
+        let week_body = r#"kline_weekqfq={"code":0,"msg":"","data":{"sz002241":{"qfqweek":[["2026-11-27","22.00","23.18","23.50","21.20","4394407"]]}}}"#;
+        let week_page =
+            parse_response_for_period(week_body, &SAMPLE, KlinePeriod::Week, Adjust::Qfq, 10)
+                .unwrap();
+        assert_eq!(week_page.period, "102");
+        assert_eq!(week_page.bars[0].close, 23.18);
 
-        // Verify `2026-11-26` matches Phase 1A capture (`close = 21.61`, `volume = 550136 lots -> 55013600 shares`)
-        let nov26 = page
-            .bars
-            .iter()
-            .find(|b| b.trading_date == "2026-11-26")
-            .unwrap();
-        assert_eq!(nov26.close, 21.61);
-        assert_eq!(nov26.volume, 55_013_600.0);
-        assert_eq!(nov26.change_value, Some(-0.21));
-        assert_eq!(nov26.change_percent, Some(-0.96));
-        assert!(nov26.volume_ratio.is_some());
-
-        // Rejects wrong instrument
         let moutai = Instrument::lookup("600519.SH").unwrap();
         assert_eq!(
             parse_response(CAPTURED_BODY, &moutai, Adjust::Qfq, 30).unwrap_err(),

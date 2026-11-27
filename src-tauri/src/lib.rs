@@ -2,16 +2,19 @@ pub mod alerts;
 mod commands;
 pub mod eastmoney;
 pub mod instrument;
+pub mod kline;
 pub mod kline_router;
 mod monitor;
 pub mod sina_kline;
 pub mod sina_quote;
 pub mod tdx_mac;
+pub mod tdx_mac_ex;
 pub mod tdx_std;
 pub mod tencent;
 pub mod tencent_kline;
 mod tray;
 mod watchlist;
+pub mod yahoo;
 
 use std::sync::{
     Arc, Mutex,
@@ -30,8 +33,10 @@ pub fn run() {
             let quote_client = tencent::client()?;
             let kline_router = Arc::new(kline_router::KlineRouter::live(
                 tdx_mac::MacClientConfig::default(),
+                tdx_mac_ex::MacExClientConfig::default(),
                 tdx_std::TdxStdConfig::default(),
                 eastmoney::client()?,
+                yahoo::client()?,
                 sina_kline::client()?,
                 tencent_kline::client()?,
             ));
@@ -102,6 +107,7 @@ pub fn run() {
             commands::quote_stock,
             commands::quote_batch,
             commands::daily_kline,
+            commands::kline_page,
             commands::follow_stock,
             commands::unfollow_stock,
             commands::list_alerts,

@@ -5,8 +5,10 @@ import {
   CrosshairMode,
   HistogramSeries,
   LineStyle,
+  TickMarkType,
   createChart,
-  type BusinessDay,
+  type CandlestickData,
+  type HistogramData,
   type IChartApi,
   type IPriceLine,
   type ISeriesApi,
@@ -16,38 +18,52 @@ import {
 import {
   ADJUST_OPTIONS,
   DOWN_COLOR,
+  EXTRA_AGGREGATED_PERIOD_OPTIONS,
   INITIAL_VISIBLE_BARS,
   LEFT_EDGE_TRIGGER_BARS,
+  PRIMARY_PERIOD_OPTIONS,
   RIGHT_LOGICAL_GAP,
   UP_COLOR,
+  chartTimeToBarKey,
   computeInitialLogicalRange,
   computeNextLogicalRangeAfterPrepend,
   directionClass,
   formatAdjustLabel,
-  formatAmountYuan,
+  formatAmountWithCurrency,
   formatPeriodLabel,
   formatPrice,
   formatSignedPercent,
   formatSignedPrice,
+  formatUtcChartTimestamp,
   formatVolumeAxis,
-  formatVolumeShares,
+  formatVolumeWithUnit,
   hasLoadedAdjustMismatch,
+  isMinutePeriod,
   toChartSeriesData,
   type KlineUpdateMeta,
   type LoadedSeriesMeta,
   type PageFeedback,
 } from "../kline.ts";
-import { instrumentKey } from "../quotes.ts";
-import type { Adjust, AlertEvent, DailyBar, PriceAlert } from "../types.ts";
+import { formatProvenanceTimezoneShort, instrumentKey } from "../quotes.ts";
+import type {
+  Adjust,
+  AlertEvent,
+  DailyBar,
+  PeriodCode,
+  PriceAlert,
+} from "../types.ts";
 
 export type DailyKlineChartProps = {
   code: string;
   activeKey?: string;
+  currency?: string;
   priceDecimals?: number;
   hideAdjust?: boolean;
+  quickIndexReturnLabel?: string | null;
   bars: DailyBar[];
   loaded: LoadedSeriesMeta | null;
   updateMeta: KlineUpdateMeta;
+  requestedPeriod: PeriodCode;
   requestedAdjust: Adjust;
   loadingInitial: boolean;
   loadingMore: boolean;
@@ -59,11 +75,13 @@ export type DailyKlineChartProps = {
   pageFeedback: PageFeedback;
   alerts: PriceAlert[];
   recentEvents: AlertEvent[];
+  onPeriodChange: (period: PeriodCode) => void;
   onAdjustChange: (adjust: Adjust) => void;
   onReload: () => void;
   onReloadWithSource: (source: string) => void;
   onLoadEarlier: (origin: "drag" | "button") => void;
   onOpenAlerts: () => void;
+  onExitQuickIndex?: () => void;
 };
 
 type RibbonState = {
@@ -71,27 +89,24 @@ type RibbonState = {
   text: string;
 } | null;
 
-function chartTimeToIsoDate(time: Time | undefined): string | null {
-  if (!time) return null;
-  if (typeof time === "string") return time;
-  if (typeof time === "object" && "year" in time) {
-    const bd = time as BusinessDay;
-    const y = String(bd.year).padStart(4, "0");
-    const m = String(bd.month).padStart(2, "0");
-    const d = String(bd.day).padStart(2, "0");
-    return `${y}-${m}-${d}`;
-  }
-  return null;
-}
+const MINUTE_OPTIONS = PRIMARY_PERIOD_OPTIONS.filter(
+  (opt) => opt.group === "minute",
+);
+const DAILY_OPTIONS = PRIMARY_PERIOD_OPTIONS.filter(
+  (opt) => opt.group === "daily",
+);
 
 export function DailyKlineChart({
   code,
   activeKey,
+  currency = "CNY",
   priceDecimals = 2,
   hideAdjust = false,
+  quickIndexReturnLabel = null,
   bars,
   loaded,
   updateMeta,
+  requestedPeriod,
   requestedAdjust,
   loadingInitial,
   loadingMore,
@@ -103,11 +118,13 @@ export function DailyKlineChart({
   pageFeedback,
   alerts,
   recentEvents,
+  onPeriodChange,
   onAdjustChange,
   onReload,
   onReloadWithSource,
   onLoadEarlier,
   onOpenAlerts,
+  onExitQuickIndex,
 }: DailyKlineChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -116,6 +133,7 @@ export function DailyKlineChart({
   const priceLinesRef = useRef<IPriceLine[]>([]);
 
   const barByDateRef = useRef<Map<string, DailyBar>>(new Map());
+  const isMinuteRef = useRef(false);
   const programmaticDepthRef = useRef(0);
   const loadDebounceRef = useRef<number | null>(null);
   const ribbonTimerRef = useRef<number | null>(null);
@@ -124,6 +142,15 @@ export function DailyKlineChart({
   const [ribbon, setRibbon] = useState<RibbonState>(null);
   const [volumeTagTop, setVolumeTagTop] = useState<number | null>(null);
 
+  const activePeriodCode = loaded?.period ?? requestedPeriod;
+  const isMinuteSeries =
+    loaded !== null
+      ? loaded.barTimeFormat === "datetime" || isMinutePeriod(loaded.period)
+      : isMinutePeriod(requestedPeriod);
+  isMinuteRef.current = isMinuteSeries;
+
+  const effectiveDecimals = Math.max(priceDecimals, loaded?.priceDecimals ?? 2);
+  const volumeUnit = loaded?.volumeUnit ?? "";
   const hasMore = loaded?.hasMore ?? false;
   const oldestTradingDate = loaded?.oldestTradingDate ?? null;
   const latestTradingDate = loaded?.latestTradingDate ?? null;
@@ -224,6 +251,7 @@ export function DailyKlineChart({
         fixLeftEdge: false,
         fixRightEdge: false,
         timeVisible: false,
+        secondsVisible: false,
       },
       localization: {
         locale: "zh-CN",
@@ -317,16 +345,16 @@ export function DailyKlineChart({
       point?: { x: number; y: number };
       time?: Time;
     }) => {
-      if (!param.point || !param.time) {
+      if (!param.point || param.time === undefined) {
         setHoveredBar(null);
         return;
       }
-      const dateStr = chartTimeToIsoDate(param.time);
-      if (!dateStr) {
+      const key = chartTimeToBarKey(param.time, isMinuteRef.current);
+      if (!key) {
         setHoveredBar(null);
         return;
       }
-      setHoveredBar(barByDateRef.current.get(dateStr) ?? null);
+      setHoveredBar(barByDateRef.current.get(key) ?? null);
     };
 
     const handleVisibleLogicalRangeChange = (
@@ -404,7 +432,7 @@ export function DailyKlineChart({
     };
   }, []);
 
-  // Push series data and preserve/set visible range on initial load or prepend.
+  // Push series data and synchronize minute vs daily+ timeScale formatters.
   const seriesData = useMemo(() => toChartSeriesData(bars), [bars]);
 
   useEffect(() => {
@@ -413,6 +441,40 @@ export function DailyKlineChart({
     const candleSeries = candleSeriesRef.current;
     const volumeSeries = volumeSeriesRef.current;
     if (!chart || !candleSeries || !volumeSeries) return;
+
+    chart.applyOptions({
+      timeScale: {
+        timeVisible: isMinuteSeries,
+        secondsVisible: false,
+        tickMarkFormatter: isMinuteSeries
+          ? (time: Time, tickMarkType: TickMarkType) => {
+              if (typeof time !== "number") {
+                return chartTimeToBarKey(time, false) ?? "";
+              }
+              if (tickMarkType === TickMarkType.Year) {
+                return formatUtcChartTimestamp(time, "year");
+              }
+              if (tickMarkType === TickMarkType.Month) {
+                return formatUtcChartTimestamp(time, "month");
+              }
+              if (tickMarkType === TickMarkType.DayOfMonth) {
+                return formatUtcChartTimestamp(time, "day");
+              }
+              return formatUtcChartTimestamp(time, "time");
+            }
+          : undefined,
+      },
+      localization: {
+        locale: "zh-CN",
+        dateFormat: "yyyy-MM-dd",
+        timeFormatter: isMinuteSeries
+          ? (time: Time) =>
+              typeof time === "number"
+                ? formatUtcChartTimestamp(time, "full")
+                : (chartTimeToBarKey(time, false) ?? "")
+          : undefined,
+      },
+    });
 
     if (seriesData.candles.length === 0) {
       runProgrammaticRange(() => {
@@ -425,8 +487,8 @@ export function DailyKlineChart({
 
     const previousRange = chart.timeScale().getVisibleLogicalRange();
     runProgrammaticRange(() => {
-      candleSeries.setData(seriesData.candles);
-      volumeSeries.setData(seriesData.volumes);
+      candleSeries.setData(seriesData.candles as CandlestickData<Time>[]);
+      volumeSeries.setData(seriesData.volumes as HistogramData<Time>[]);
 
       if (updateMeta.kind === "prepend" && updateMeta.prependedCount > 0) {
         const nextRange = computeNextLogicalRangeAfterPrepend(
@@ -450,24 +512,25 @@ export function DailyKlineChart({
     });
   }, [
     seriesData,
+    isMinuteSeries,
     updateMeta.seq,
     updateMeta.kind,
     updateMeta.prependedCount,
     updateMeta.origin,
   ]);
 
-  // Keep candlestick price axis precision aligned with active instrument (e.g. 3 decimals for ETFs).
+  // Keep candlestick price axis precision aligned with active instrument (e.g. 3 decimals for ETFs/HK penny).
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
     if (!candleSeries) return;
     candleSeries.applyOptions({
       priceFormat: {
         type: "price",
-        precision: priceDecimals,
-        minMove: priceDecimals === 3 ? 0.001 : 0.01,
+        precision: effectiveDecimals,
+        minMove: effectiveDecimals === 3 ? 0.001 : 0.01,
       },
     });
-  }, [priceDecimals]);
+  }, [effectiveDecimals]);
 
   // Render active price-alert horizontal dashed lines on the candlestick pane.
   useEffect(() => {
@@ -514,11 +577,11 @@ export function DailyKlineChart({
         lineWidth: 2,
         lineStyle: LineStyle.Dashed,
         axisLabelVisible: true,
-        title: `${triggered ? "⚡ 已触发" : "🔔 预警"} ${op} ${alert.threshold.toFixed(priceDecimals)}`,
+        title: `${triggered ? "⚡ 已触发" : "🔔 预警"} ${op} ${alert.threshold.toFixed(effectiveDecimals)}`,
       });
       priceLinesRef.current.push(line);
     }
-  }, [alerts, recentEvents, bars.length, code, activeKey, priceDecimals]);
+  }, [alerts, recentEvents, bars.length, code, activeKey, effectiveDecimals]);
 
   // Mirror pagination status into the floating left-edge ribbon for clear visual feedback.
   useEffect(() => {
@@ -573,48 +636,78 @@ export function DailyKlineChart({
   const activePrevClose =
     activeBar && activeBar.changeValue !== null
       ? activeBar.close - activeBar.changeValue
-      : activeBar?.open ?? null;
+      : (activeBar?.open ?? null);
 
-  // Only true when a loaded response actually returned a different adjust than it requested.
   const adjustMismatch = hasLoadedAdjustMismatch(loaded);
   const hasBars = bars.length > 0;
-  const periodLabel = formatPeriodLabel(loaded?.period ?? "101");
+  const periodLabel = formatPeriodLabel(activePeriodCode);
+  const requestedPeriodLabel = formatPeriodLabel(requestedPeriod);
+  const isExtraPeriodActive = EXTRA_AGGREGATED_PERIOD_OPTIONS.some(
+    (opt) => opt.code === requestedPeriod,
+  );
+  const canSwitchExToEastMoneyAdjust =
+    adjustMismatch && loaded?.source === "tdx-mac-ex";
 
-  const activeAlertCount = alerts.filter((a) =>
-    a.enabled && (activeKey ? instrumentKey(a) === activeKey : a.tsCode === code),
+  const activeAlertCount = alerts.filter(
+    (a) =>
+      a.enabled && (activeKey ? instrumentKey(a) === activeKey : a.tsCode === code),
   ).length;
   const hasTriggeredAlert = recentEvents.some(
     (ev) =>
       ev.acknowledgedAt === null &&
       (activeKey ? instrumentKey(ev) === activeKey : ev.tsCode === code),
   );
-  const isPhase3bPlaceholder = initialError.includes("Phase 3B");
 
   return (
-    <div className="chart-panel" aria-label="日 K 线与成交量">
-      {/* Chart Toolbar: Primary provenance reflects strictly loaded series metadata */}
-      <div className="chart-toolbar">
+    <div className="chart-panel" aria-label="多周期 K 线与成交量">
+      {/* Row 1: 10-Period Selector + Extra Aggregated Periods + Dynamic Adjust */}
+      <div className="chart-toolbar chart-toolbar-periods">
         <div className="chart-tb-left">
-          <span className="chart-period-pill">{periodLabel}</span>
+          <div className="period-seg" role="group" aria-label="K 线周期">
+            {MINUTE_OPTIONS.map((opt) => (
+              <button
+                key={opt.code}
+                type="button"
+                className={requestedPeriod === opt.code ? "active" : ""}
+                disabled={loadingInitial || loadingMore}
+                aria-pressed={requestedPeriod === opt.code}
+                onClick={() => onPeriodChange(opt.code)}
+              >
+                {opt.shortLabel}
+              </button>
+            ))}
+            <span className="period-seg-sep" aria-hidden="true" />
+            {DAILY_OPTIONS.map((opt) => (
+              <button
+                key={opt.code}
+                type="button"
+                className={requestedPeriod === opt.code ? "active" : ""}
+                disabled={loadingInitial || loadingMore}
+                aria-pressed={requestedPeriod === opt.code}
+                onClick={() => onPeriodChange(opt.code)}
+              >
+                {opt.shortLabel}
+              </button>
+            ))}
+          </div>
 
-          {loaded ? (
-            <span
-              className={`chart-src-pill ${adjustMismatch ? "fallback" : ""}`}
-              title={
-                loaded.host
-                  ? `实际数据源：${loaded.sourceLabel}（${loaded.source}）· 主站 ${loaded.host}`
-                  : `实际数据源：${loaded.sourceLabel}（${loaded.source}）`
-              }
-            >
-              <span className="dot" aria-hidden="true" />
-              <span>来源：{loaded.sourceLabel}</span>
-            </span>
-          ) : (
-            <span className="chart-src-pill pending">
-              <span className="dot" aria-hidden="true" />
-              <span>{loadingInitial ? "连接数据源中…" : "来源：未加载"}</span>
-            </span>
-          )}
+          <select
+            className={`period-extra-select ${isExtraPeriodActive ? "active" : ""}`}
+            aria-label="更多聚合周期"
+            disabled={loadingInitial || loadingMore}
+            value={isExtraPeriodActive ? requestedPeriod : ""}
+            onChange={(event) => {
+              const val = event.currentTarget.value as PeriodCode | "";
+              if (val) onPeriodChange(val);
+            }}
+          >
+            <option value="">更多周期</option>
+            {EXTRA_AGGREGATED_PERIOD_OPTIONS.map((opt) => (
+              <option key={opt.code} value={opt.code}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
 
           {!hideAdjust ? (
             <div className="adjust-seg" role="group" aria-label="复权方式">
@@ -633,18 +726,44 @@ export function DailyKlineChart({
             </div>
           ) : null}
 
+          {quickIndexReturnLabel && onExitQuickIndex ? (
+            <button
+              type="button"
+              className="quick-return-btn"
+              onClick={onExitQuickIndex}
+              title={`退出快捷指数预览，返回 ${quickIndexReturnLabel}`}
+            >
+              ← 返回 {quickIndexReturnLabel}
+            </button>
+          ) : null}
+        </div>
+
+        <div className="chart-tb-right">
           {loaded ? (
+            <span
+              className={`chart-src-pill ${adjustMismatch ? "fallback" : ""}`}
+              title={
+                loaded.host
+                  ? `实际数据源：${loaded.sourceLabel}（${loaded.source}）· 主站 ${loaded.host}`
+                  : `实际数据源：${loaded.sourceLabel}（${loaded.source}）`
+              }
+            >
+              <span className="dot" aria-hidden="true" />
+              <span>{loaded.sourceLabel}</span>
+            </span>
+          ) : (
+            <span className="chart-src-pill pending">
+              <span className="dot" aria-hidden="true" />
+              <span>{loadingInitial ? "连接中…" : "未加载"}</span>
+            </span>
+          )}
+
+          {loaded && (!hideAdjust || adjustMismatch) ? (
             <span
               className={`chart-adj-pill ${adjustMismatch ? "warn" : ""}`}
               title={`请求复权：${formatAdjustLabel(loaded.requestedAdjust)} · 实际复权：${formatAdjustLabel(loaded.actualAdjust)}`}
             >
               实际：{formatAdjustLabel(loaded.actualAdjust)}
-            </span>
-          ) : null}
-
-          {loaded && latestTradingDate ? (
-            <span className="chart-asof-text mono">
-              截至 {latestTradingDate}
             </span>
           ) : null}
 
@@ -657,12 +776,10 @@ export function DailyKlineChart({
             >
               {hasTriggeredAlert
                 ? "⚡ 预警已触发"
-                : `🔔 预警监控中 (${activeAlertCount})`}
+                : `🔔 预警 (${activeAlertCount})`}
             </button>
           ) : null}
-        </div>
 
-        <div className="chart-tb-right">
           <button
             type="button"
             className={`page-btn ${!hasMore && hasBars ? "exhausted" : ""}`}
@@ -672,8 +789,8 @@ export function DailyKlineChart({
               !hasMore && hasBars
                 ? "已加载至当前数据源最早历史记录"
                 : oldestTradingDate && loaded
-                  ? `向 ${loaded.sourceLabel} 加载 ${oldestTradingDate} 之前的更早日 K`
-                  : "加载更早历史日 K"
+                  ? `向 ${loaded.sourceLabel} 加载 ${oldestTradingDate} 之前的更早 ${periodLabel}`
+                  : `加载更早历史 ${periodLabel}`
             }
           >
             {loadingMore ? (
@@ -684,7 +801,7 @@ export function DailyKlineChart({
             ) : !hasMore && hasBars ? (
               <>
                 <span aria-hidden="true">⇤</span>
-                <span>暂无更早数据</span>
+                <span>暂无更早</span>
               </>
             ) : (
               <>
@@ -699,7 +816,7 @@ export function DailyKlineChart({
             className="chart-icon-btn"
             disabled={loadingInitial || loadingMore}
             onClick={onReload}
-            title="重新拉取近期日 K"
+            title={`重新拉取近期 ${requestedPeriodLabel}`}
           >
             刷新
           </button>
@@ -728,7 +845,7 @@ export function DailyKlineChart({
               className="zoom-reset"
               disabled={!hasBars}
               onClick={resetViewport}
-              title="回到最近 90 个交易日"
+              title="回到最近 90 根 K 线"
             >
               重置
             </button>
@@ -736,7 +853,7 @@ export function DailyKlineChart({
         </div>
       </div>
 
-      {/* Explicit mismatch banner only when a loaded response returned a different adjust */}
+      {/* Explicit mismatch banner when loaded response returned a different adjust */}
       {adjustMismatch && loaded ? (
         <div className="chart-notice visible" role="status">
           <div className="chart-notice-left">
@@ -746,13 +863,27 @@ export function DailyKlineChart({
               {formatAdjustLabel(loaded.actualAdjust)}」。
             </span>
           </div>
+          {canSwitchExToEastMoneyAdjust ? (
+            <div className="chart-notice-actions">
+              <button
+                type="button"
+                className="notice-link-btn"
+                disabled={loadingInitial || loadingMore}
+                onClick={() => onReloadWithSource("eastmoney")}
+              >
+                切至东方财富获取{formatAdjustLabel(loaded.requestedAdjust)}
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
       {initialError && hasBars ? (
         <div className="chart-notice visible error" role="alert">
           <div className="chart-notice-left">
-            <span>刷新日 K 失败：{initialError}</span>
+            <span>
+              刷新{requestedPeriodLabel}失败：{initialError}
+            </span>
           </div>
           <div className="chart-notice-actions">
             <button
@@ -831,7 +962,7 @@ export function DailyKlineChart({
                     : null,
                 )}`}
               >
-                {formatPrice(activeBar.open, priceDecimals)}
+                {formatPrice(activeBar.open, effectiveDecimals)}
               </span>
             </span>
             <span className="ohlcv-field">
@@ -843,7 +974,7 @@ export function DailyKlineChart({
                     : null,
                 )}`}
               >
-                {formatPrice(activeBar.high, priceDecimals)}
+                {formatPrice(activeBar.high, effectiveDecimals)}
               </span>
             </span>
             <span className="ohlcv-field">
@@ -855,7 +986,7 @@ export function DailyKlineChart({
                     : null,
                 )}`}
               >
-                {formatPrice(activeBar.low, priceDecimals)}
+                {formatPrice(activeBar.low, effectiveDecimals)}
               </span>
             </span>
             <span className="ohlcv-field">
@@ -865,7 +996,7 @@ export function DailyKlineChart({
                   activeBar.changeValue ?? activeBar.close - activeBar.open,
                 )}`}
               >
-                {formatPrice(activeBar.close, priceDecimals)}
+                {formatPrice(activeBar.close, effectiveDecimals)}
               </span>
             </span>
             <span className="ohlcv-field">
@@ -873,22 +1004,24 @@ export function DailyKlineChart({
               <span
                 className={`v num ${directionClass(activeBar.changePercent)}`}
               >
-                {formatSignedPrice(activeBar.changeValue, priceDecimals)}{" "}
+                {formatSignedPrice(activeBar.changeValue, effectiveDecimals)}{" "}
                 {formatSignedPercent(activeBar.changePercent, 2)}
               </span>
             </span>
             <span className="ohlcv-field">
               <span className="k">量</span>
               <span className="v num">
-                {formatVolumeShares(activeBar.volume)}
+                {formatVolumeWithUnit(activeBar.volume, volumeUnit)}
               </span>
             </span>
-            <span className="ohlcv-field">
-              <span className="k">额</span>
-              <span className="v num">
-                {formatAmountYuan(activeBar.amount)}
+            {activeBar.amount > 0 ? (
+              <span className="ohlcv-field">
+                <span className="k">额</span>
+                <span className="v num">
+                  {formatAmountWithCurrency(activeBar.amount, currency)}
+                </span>
               </span>
-            </span>
+            ) : null}
             {activeBar.turnoverRate !== null ? (
               <span className="ohlcv-field">
                 <span className="k">换手</span>
@@ -907,7 +1040,7 @@ export function DailyKlineChart({
             style={{ top: `${volumeTagTop}px` }}
             aria-hidden="true"
           >
-            成交量（股）
+            {volumeUnit ? `成交量（${volumeUnit}）` : "成交量"}
           </div>
         ) : null}
 
@@ -930,33 +1063,27 @@ export function DailyKlineChart({
           <div className="chart-overlay" role="status" aria-live="polite">
             <span className="spinner large" aria-hidden="true" />
             <p>
-              正在加载 {code}（{formatAdjustLabel(requestedAdjust)}）日 K…
+              正在加载 {code} {requestedPeriodLabel}
+              {!hideAdjust ? `（${formatAdjustLabel(requestedAdjust)}）` : ""}…
             </p>
           </div>
         ) : null}
 
         {!loadingInitial && initialError && !hasBars ? (
-          <div
-            className={`chart-overlay ${isPhase3bPlaceholder ? "info" : "error"}`}
-            role={isPhase3bPlaceholder ? "status" : "alert"}
-          >
+          <div className="chart-overlay error" role="alert">
             <p className="chart-overlay-title">
-              {isPhase3bPlaceholder
-                ? "跨市场历史 K 线将于 Phase 3B 接入"
-                : `${formatAdjustLabel(requestedAdjust)}日 K 加载失败`}
+              {requestedPeriodLabel}加载失败
             </p>
             <p className="chart-overlay-detail">{initialError}</p>
-            {!isPhase3bPlaceholder ? (
-              <button type="button" className="btn-primary" onClick={onReload}>
-                重试加载{formatAdjustLabel(requestedAdjust)}日 K
-              </button>
-            ) : null}
+            <button type="button" className="btn-primary" onClick={onReload}>
+              重试加载{requestedPeriodLabel}
+            </button>
           </div>
         ) : null}
 
         {!loadingInitial && !initialError && !hasBars ? (
           <div className="chart-overlay" role="status">
-            <p>当前标的暂无可展示的日 K 历史数据。</p>
+            <p>当前标的暂无可展示的{requestedPeriodLabel}历史数据。</p>
             <button type="button" className="btn-secondary" onClick={onReload}>
               重新查询
             </button>
@@ -969,7 +1096,7 @@ export function DailyKlineChart({
         <div className="chart-footer-meta">
           <span className="mono">
             {loaded && hasBars && oldestTradingDate && latestTradingDate
-              ? `历史区间：${oldestTradingDate} ~ ${latestTradingDate}（共 ${bars.length} 根）`
+              ? `历史区间：${oldestTradingDate} ~ ${latestTradingDate}（共 ${bars.length} 根 · ${periodLabel}）`
               : "历史区间：—"}
           </span>
           {loaded ? (
@@ -979,7 +1106,8 @@ export function DailyKlineChart({
               </span>
               <span className="mono footer-host">
                 {loaded.sourceLabel} ({loaded.source}
-                {loaded.host ? ` · ${loaded.host}` : ""})
+                {loaded.host ? ` · ${loaded.host}` : ""} ·{" "}
+                {formatProvenanceTimezoneShort(loaded.timezone)}时间)
               </span>
             </>
           ) : null}

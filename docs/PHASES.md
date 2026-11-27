@@ -4,13 +4,14 @@
 
 ## 当前进度
 
-**Phase 0、Phase 1（1A/1B）、Phase 2 与 Phase 3A（多市场标的体系、北/港/美/指数/ETF 实时行情路由、SQLite v3 迁移、跨时区交易时段预警及物理 K 线隔离守卫）已完成代码、离线回放测试、前端构建与真实上游只读抽查；下一项推进 Phase 3B（10 周期多周期 K 线与跨市场历史 K 线）。**
+**Phase 0、Phase 1（1A/1B）、Phase 2、Phase 3A（多市场标的体系与跨时区预警）与 Phase 3B（10 周期多周期 K 线、通达信 MAC Ex / Yahoo 跨市场历史 K 线与 5 维混源保护）已完成代码、离线回放测试、前端构建与真实上游只读抽查；下一项推进 Phase 3C（分时图 + 全量分笔成交）。**
 
 - **Phase 0**：已有 Windows x64 安装包、`002241.SZ` 的腾讯实时报价、同一份 GB18030 样本的新旧回放，以及 SQLite 自选添加、移除和重启恢复。
 - **Phase 1A**：已在 Rust 实现通达信 MAC（`KMSG_MACSYMBOLBARS = 0x122e`）日 K 协议编码、响应头与 zlib 解压解析、按实际返回条数（699 根）推进 `start` 偏移分页及前复权 / 不复权支持。基于基准提交 `b8535cbb0f876c51f8e2f0b5e24736357de4faef` 与锁定 `gotdx v0.0.0-20261104115407-efb26be10d62`，已完成 `002241.SZ` 最近一页（800 根）与更早一页（400 根）共 1,200 根前复权日 K 的离线逐条对照与真实上游只读抽查。 [验收记录](../README.md#旧版回放和上游检查) · [MAC 日 K 实现](../src-tauri/src/tdx_mac.rs)
 - **Phase 1B**：已通过 Tauri 命令 `daily_kline` 将通达信 MAC 日 K 与分页能力接入 React + Lightweight Charts v5 看盘工作台（报价置顶、五档盘口弹窗、可调宽自选栏、K 线与成交量双窗格）。 [日 K 图表组件](../src/components/DailyKlineChart.tsx) · [分页合并逻辑](../src/kline.ts)
 - **Phase 2（沪深 A 股可用版）**：已落地全量 5,151 只沪深 A 股索引与代码/名称/拼音实时联想搜索（`search_instruments`）、腾讯批量实时报价（`quote_batch`）与 5 秒后台推送、主 K 线首屏 5 级与分页 3 级降级路由、SQLite v2 迁移（`002_alerts.sql`）与价位预警引擎、系统托盘与窗口关闭确认及 Windows 原生通知点击回跳，并产出 Windows x64 NSIS 安装包。 [设计规则](design/PHASE2-DESIGN.md) · [K 线路由](../src-tauri/src/kline_router.rs) · [价位预警](../src-tauri/src/alerts.rs) · [后台监控](../src-tauri/src/monitor.rs) · [托盘与通知](../src-tauri/src/tray.rs)
 - **Phase 3A（多市场标的体系、北/港/美/指数/ETF 实时行情与跨时区预警）**：已从旧版基线 `b8535cbb0f876c51f8e2f0b5e24736357de4faef` 提取并内嵌 24,423 条多市场静态种子（沪深 5,151 + 北交所 267 + 港股 4,420 + 美股 14,500 + 沪深北/中证/海外指数与场内 ETF 85，含有效前缀动态兜底与 `(market, kind, symbol)` 复合主键防碰撞）、扩展腾讯 `bj*` / `r_hk*` / 指数 / 3 位小数 ETF 与全球指数适配器、新增新浪美股 `gb_*` 含盘前/盘后与美东夏令时转换适配器、完成并发多市场批量路由器与物理 K 线市场隔离守卫（严禁港/美/中证/海外落入 TDX MAC 主链）、新增 SQLite v3 迁移（`003_phase3_market_expansion.sql`）与 `chrono-tz` 跨时区交易时段/节假日缓存，并升级前端多市场筛选栏、徽章、币种精度、美股盘前盘后条、盘口降级与实时交易状态指示灯。44 项 Rust 离线测试、13 项前端离线测试、`cargo fmt/clippy`、`npm run build`、`git diff --check` 及 8/9 真实上游只读抽查（含 `live_sina_us_batch_quote` 与 8 市场并发 `live_multimarket_batch_quote`，仅东财 WAF 断连为已知上游限制）全部通过。 [设计规则](design/PHASE3-DESIGN.md) · [新浪美股适配器](../src-tauri/src/sina_quote.rs) · [多市场索引](../src-tauri/src/instrument.rs) · [验收记录](../README.md#4-phase-3a-多市场标的与实时行情验收2026-11-27)
+- **Phase 3B（10 周期多周期 K 线与跨市场历史 K 线）**：已落地统一周期模型（10 主周期 `1m/5m/15m/30m/60m/day/week/month/quarter/year` + 3 聚合周期 `10m/120m/半年`）与 `kline_page` 命令（保留 `daily_kline` 兼容别名），新增通达信 MAC Ex（`ExLogin 0x2454` + `ExKLine2 0x2489`，port `7727`，699 步长翻页，覆盖港股主板/创业板、美股与中证指数）与 Yahoo Finance 日 K 兜底（严格 3 条件守卫：`HK/US` 个股 + 日 K + 不复权），扩展通达信 MAC / 通达信标准 / 东财 / 新浪 / 腾讯多周期与跨市场能力，升级前端 10 周期选择栏、大盘指数速览条（上证/创业板/科创50/北证50）、Lightweight Charts v5 UTC 墙钟分钟渲染、分钟 `YYYYMMDDHHmmss` 游标翻页、动态复权显隐与 5 维混源保护（`instrumentKey/code, period, source, actualAdjust, synthetic`）。54 项 Rust 离线测试（含 13 份实帧/真实 JSON 样本回放）、15 项前端离线测试、`cargo fmt/clippy`、`npm run build`、`git diff --check` 及 10/11 真实上游只读抽查（含 `live_tdx_mac_ex_hk_us_csi_kline` 与 `live_yahoo_hk_and_us_daily_kline`，仅东财 WAF 断连为已知上游限制）全部通过。 [周期模型](../src-tauri/src/kline.rs) · [通达信 MAC Ex](../src-tauri/src/tdx_mac_ex.rs) · [Yahoo 兜底](../src-tauri/src/yahoo.rs) · [K 线路由](../src-tauri/src/kline_router.rs) · [验收记录](../README.md#5-phase-3b-多周期与跨市场历史-k-线验收2026-11-27)
 
 建议将各阶段的代码、依赖锁文件、样本和项目文档持续纳入 Git 基线，便于后续定位数据行为变化。
 
@@ -41,7 +42,7 @@
   - 交付安装包：`src-tauri/target/release/bundle/nsis/Rust Stock_0.1.0_x64-setup.exe`（2.94 MiB）。
 - **人工安装版终验清单**：运行上述 NSIS 安装包完成「搜索沪深 A 股 → 加入多只自选 → 查看日 K 与向左翻历史 → 创建价位预警（或测试通知）→ 隐藏至托盘 → 收到 Windows 原生通知 → 点击通知/托盘定位回到目标标的 → 确认退出停止监控」。
 
-### Phase 3 行情扩展（3A 已完成，下一步推进 3B）
+### Phase 3 行情扩展（3A / 3B 已完成，下一步推进 3C）
 
 按 [重写 Spec](GO-STOCK-REWRITE-SPEC.md) 与 [Phase 3 设计规则](design/PHASE3-DESIGN.md)（[交互原型与路由推演器](design/phase3-market-expansion.html)）分 3A–3D 四批推进：
 
@@ -51,8 +52,12 @@
   - SQLite v3 与跨时区预警：[003_phase3_market_expansion.sql](../src-tauri/migrations/003_phase3_market_expansion.sql)、[watchlist.rs](../src-tauri/src/watchlist.rs)、[alerts.rs](../src-tauri/src/alerts.rs)（`chrono-tz` 沪深北/港/美时段、午休拦截、EST/EDT 自动切换、交易所本地日期跨日重置与节假日缓存）。
   - 物理 K 线隔离与多市场前端：[kline_router.rs](../src-tauri/src/kline_router.rs)（严禁 HK/US/CSI/GLOBAL 落入 TDX MAC 主链）、[quotes.ts](../src/quotes.ts)、[App.tsx](../src/App.tsx)、[DailyKlineChart.tsx](../src/components/DailyKlineChart.tsx)、[AlertModal.tsx](../src/components/AlertModal.tsx)。
   - 验收详情见 [README Phase 3A 验收记录](../README.md#4-phase-3a-多市场标的与实时行情验收2026-11-27)。
-- **Phase 3B（下一项）**：10 周期多周期 K 线（`1m/5m/15m/30m/60m/day/week/month/quarter/year`）、通达信 MAC Ex（`0x122f`）+ Yahoo Finance 跨市场历史 K 线（港/美/中证/海外）与复权/混源规则扩展。
-- **Phase 3C**：分时图 + 全量分笔成交（`tick_cache_meta` / `tick_cache_rows`）及盘中增量合并。
+- **Phase 3B（已完成验收）**：
+  - 多周期模型与统一路由：[kline.rs](../src-tauri/src/kline.rs)、[kline_router.rs](../src-tauri/src/kline_router.rs)、[commands.rs](../src-tauri/src/commands.rs)（`kline_page` + 兼容 `daily_kline`），覆盖 10 主周期（`1m/5m/15m/30m/60m/day/week/month/quarter/year`）+ 3 聚合周期（`10m/120m/半年`）与分钟游标 `YYYYMMDDHHmmss`。
+  - 跨市场历史 K 线适配器：[tdx_mac_ex.rs](../src-tauri/src/tdx_mac_ex.rs)（`ExLogin 0x2454` + `ExKLine2 0x2489`，港股主板 `31` / 创业板 `48`、美股 `74`、中证指数 `62`）、[yahoo.rs](../src-tauri/src/yahoo.rs)（3 条件守卫日 K 兜底），以及 [tdx_mac.rs](../src-tauri/src/tdx_mac.rs)、[tdx_std.rs](../src-tauri/src/tdx_std.rs)、[eastmoney.rs](../src-tauri/src/eastmoney.rs)、[sina_kline.rs](../src-tauri/src/sina_kline.rs)、[tencent_kline.rs](../src-tauri/src/tencent_kline.rs) 的多周期/跨市场扩展。
+  - 前端多周期与混源保护：[kline.ts](../src/kline.ts)、[DailyKlineChart.tsx](../src/components/DailyKlineChart.tsx)、[App.tsx](../src/App.tsx)、[quotes.ts](../src/quotes.ts)（10 周期选择栏、大盘指数速览条、UTC 墙钟分钟渲染、动态复权显隐、`tdx-mac-ex` 复权降级提示条与 5 维混源保护）。
+  - 验收详情见 [README Phase 3B 验收记录](../README.md#5-phase-3b-多周期与跨市场历史-k-线验收2026-11-27)。
+- **Phase 3C（下一项）**：分时图 + 全量分笔成交（`tick_cache_meta` / `tick_cache_rows`）及盘中增量合并。
 - **Phase 3D**：场外基金搜索、估算净值与持仓收益独立工作台（`followed_funds`）。
 
 阶段验收记录应给出运行命令、固定输入、实际数据源和通过结果。上游异常与离线测试结果分别记录，方便下次接续。

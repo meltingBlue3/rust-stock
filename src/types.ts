@@ -143,6 +143,21 @@ export type FocusAlertPayload = {
 
 export type Adjust = "qfq" | "hfq" | "none";
 
+export type PeriodCode =
+  | "1"
+  | "5"
+  | "10"
+  | "15"
+  | "30"
+  | "60"
+  | "120"
+  | "101"
+  | "102"
+  | "103"
+  | "104"
+  | "105"
+  | "106";
+
 export type DailyBar = {
   tradingDate: string;
   open: number;
@@ -160,16 +175,25 @@ export type DailyBar = {
 
 export type DailyKLinePage = {
   code: string;
+  instrumentKey?: string;
   name: string;
   source: string;
   sourceLabel: string;
   host: string | null;
   period: string;
+  barTimeFormat?: "date" | "datetime";
+  volumeUnit?: string;
+  priceDecimals?: number;
+  timezone?: string;
+  synthetic?: boolean;
   requestedAdjust: Adjust;
   actualAdjust: Adjust;
   latestTradingDate: string | null;
   oldestTradingDate: string | null;
   nextBeforeDate: string | null;
+  nextBeforeCursor?: string | null;
   hasMore: boolean;
   bars: DailyBar[];
 };
+
+export type KLinePage = DailyKLinePage;

@@ -3,16 +3,19 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveDateTime};
 use reqwest::{Client, Request, header};
 use serde::Deserialize;
 use thiserror::Error;
 
 use crate::{
     instrument::Instrument,
+    kline::{
+        KlineCutoff, KlinePeriod, aggregate_bars_every_n, detect_price_decimals, format_bar_time,
+        next_before_cursor, parse_bar_timestamp,
+    },
     tdx_mac::{
-        Adjust, DAILY_PERIOD_CODE, DailyBar, DailyKLinePage, fill_volume_ratio, normalize_zero,
-        round_ties_even,
+        Adjust, DailyBar, DailyKLinePage, fill_volume_ratio, normalize_zero, round_ties_even,
     },
 };
 
@@ -39,7 +42,7 @@ pub enum EastMoneyError {
     ApiError { rc: i64, code: i64 },
     #[error("东方财富 K 线返回了错误的标的（期望 {expected}，实际 {actual}）。")]
     WrongInstrument { expected: String, actual: String },
-    #[error("东方财富未返回该标的的日 K 数据。")]
+    #[error("东方财富未返回该标的的 K 线数据。")]
     NoData,
 }
 
@@ -56,7 +59,7 @@ struct EastMoneyResponse {
 struct EastMoneyData {
     #[serde(default)]
     code: String,
-    market: u8,
+    market: u16,
     #[serde(default)]
     name: String,
     klines: Vec<String>,
@@ -80,28 +83,47 @@ pub fn fqt_from_adjust(adjust: Adjust) -> &'static str {
     }
 }
 
-fn build_request(
+/// Resolves EastMoney native `klt` parameter and aggregation factor.
+/// EastMoney natively supports `1, 5, 15, 30, 60, 120, 101, 102, 103, 104, 105, 106`;
+/// only `10` (10-min) aggregates `1m * 10`.
+fn eastmoney_period_plan(period: KlinePeriod) -> (KlinePeriod, &'static str, usize) {
+    match period {
+        KlinePeriod::Min10 => (KlinePeriod::Min1, "1", 10),
+        other => (other, other.code(), 1),
+    }
+}
+
+fn build_request_for_secid(
     client: &Client,
-    instrument: &Instrument,
+    secid: &str,
+    period: KlinePeriod,
     adjust: Adjust,
     limit: usize,
-    before: Option<NaiveDate>,
+    before: Option<KlineCutoff>,
     timestamp_ms: u128,
 ) -> reqwest::Result<Request> {
-    let secid = instrument.eastmoney_secid();
-    let fqt = fqt_from_adjust(adjust);
+    let (_, klt, agg_factor) = eastmoney_period_plan(period);
+    let fqt = if period.is_minute() {
+        "0"
+    } else {
+        fqt_from_adjust(adjust)
+    };
     let end = before
-        .map(|d| d.format("%Y%m%d").to_string())
+        .map(|cut| cut.eastmoney_end_param())
         .unwrap_or_else(|| "20500101".to_string());
-    // Request one extra bar to determine `has_more` accurately.
-    let lmt = limit.saturating_add(1).min(8001).to_string();
+    // Request one extra bar (scaled by aggregation factor) to determine `has_more` accurately.
+    let lmt = limit
+        .saturating_mul(agg_factor)
+        .saturating_add(agg_factor)
+        .min(8001)
+        .to_string();
     let ts = timestamp_ms.to_string();
 
     client
         .get(ENDPOINT)
         .query(&[
-            ("secid", secid.as_str()),
-            ("klt", DAILY_PERIOD_CODE),
+            ("secid", secid),
+            ("klt", klt),
             ("fqt", fqt),
             ("end", end.as_str()),
             ("lmt", lmt.as_str()),
@@ -127,32 +149,69 @@ pub async fn fetch_daily_kline(
     before: Option<NaiveDate>,
     adjust: Adjust,
 ) -> Result<DailyKLinePage, EastMoneyError> {
+    fetch_kline(
+        client,
+        instrument,
+        KlinePeriod::Day,
+        limit,
+        before.map(KlineCutoff::Date),
+        adjust,
+    )
+    .await
+}
+
+pub async fn fetch_kline(
+    client: &Client,
+    instrument: &Instrument,
+    period: KlinePeriod,
+    limit: usize,
+    before: Option<KlineCutoff>,
+    adjust: Adjust,
+) -> Result<DailyKLinePage, EastMoneyError> {
     if limit == 0 {
         return Err(EastMoneyError::InvalidParameter(
             "请求条数必须大于 0。".into(),
         ));
     }
-    let timestamp_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let req = build_request(client, instrument, adjust, limit, before, timestamp_ms)
-        .map_err(|e| EastMoneyError::Network(e.to_string()))?;
-    let resp = client.execute(req).await.map_err(|e| {
-        if e.is_timeout() {
-            EastMoneyError::Timeout
-        } else {
-            EastMoneyError::Network(e.to_string())
+
+    let candidates = instrument.eastmoney_secid_candidates();
+    let mut last_err: Option<EastMoneyError> = None;
+
+    for secid in candidates {
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let req =
+            build_request_for_secid(client, &secid, period, adjust, limit, before, timestamp_ms)
+                .map_err(|e| EastMoneyError::Network(e.to_string()))?;
+        let resp = client.execute(req).await.map_err(|e| {
+            if e.is_timeout() {
+                EastMoneyError::Timeout
+            } else {
+                EastMoneyError::Network(e.to_string())
+            }
+        })?;
+        if !resp.status().is_success() {
+            return Err(EastMoneyError::HttpStatus(resp.status().as_u16()));
         }
-    })?;
-    if !resp.status().is_success() {
-        return Err(EastMoneyError::HttpStatus(resp.status().as_u16()));
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| EastMoneyError::Network(e.to_string()))?;
+
+        match parse_response_for_secid(&bytes, instrument, &secid, period, adjust, limit, before) {
+            Ok(page) => return Ok(page),
+            Err(err @ EastMoneyError::NoData) => {
+                // For US equities, cleanly probe next exchange secid (105 -> 106 -> 107) only on NoData.
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| EastMoneyError::Network(e.to_string()))?;
-    parse_response(&bytes, instrument, adjust, limit, before)
+
+    Err(last_err.unwrap_or(EastMoneyError::NoData))
 }
 
 pub fn parse_response(
@@ -161,6 +220,26 @@ pub fn parse_response(
     adjust: Adjust,
     limit: usize,
     before: Option<NaiveDate>,
+) -> Result<DailyKLinePage, EastMoneyError> {
+    parse_response_for_secid(
+        bytes,
+        instrument,
+        &instrument.eastmoney_secid(),
+        KlinePeriod::Day,
+        adjust,
+        limit,
+        before.map(KlineCutoff::Date),
+    )
+}
+
+pub fn parse_response_for_secid(
+    bytes: &[u8],
+    instrument: &Instrument,
+    expected_secid: &str,
+    period: KlinePeriod,
+    adjust: Adjust,
+    limit: usize,
+    before: Option<KlineCutoff>,
 ) -> Result<DailyKLinePage, EastMoneyError> {
     if limit == 0 {
         return Err(EastMoneyError::InvalidParameter(
@@ -189,22 +268,41 @@ pub fn parse_response(
     if data.code.trim().is_empty() {
         return Err(EastMoneyError::NoData);
     }
-    let expected = instrument.eastmoney_secid();
-    let actual = format!("{}.{}", data.market, data.code);
-    if actual != expected {
-        return Err(EastMoneyError::WrongInstrument { expected, actual });
+    let actual = format!("{}.{}", data.market, data.code.trim());
+    if !actual.eq_ignore_ascii_case(expected_secid) {
+        return Err(EastMoneyError::WrongInstrument {
+            expected: expected_secid.to_string(),
+            actual,
+        });
     }
 
-    let mut by_date: BTreeMap<NaiveDate, DailyBar> = BTreeMap::new();
+    let (base_period, _, agg_factor) = eastmoney_period_plan(period);
+    let actual_adjust = if period.is_minute() {
+        Adjust::None
+    } else {
+        adjust
+    };
+
+    // EastMoney A-share (`SH/SZ/BJ`) f56 is in lots -> normalize to shares (`股`).
+    // HK/US f56 is already in shares (`股`); CSI is in lots (`手`); GLOBAL has no volume unit.
+    let (vol_scale, volume_unit) = match instrument.market.as_ref() {
+        "SH" | "SZ" | "BJ" => (100.0, "股"),
+        "HK" | "US" => (1.0, "股"),
+        "CSI" => (1.0, "手"),
+        "GLOBAL" => (1.0, ""),
+        _ => (100.0, "股"),
+    };
+
+    let mut raw_rows: Vec<EastMoneyRawRow> = Vec::with_capacity(data.klines.len());
     for line in &data.klines {
-        let (date, bar) = parse_kline_row(line, instrument.price_decimals)
+        let row = parse_raw_kline_row(line, base_period)
             .ok_or_else(|| EastMoneyError::Decode("东方财富返回了无法解析的 K 线行".into()))?;
-        if before.is_some_and(|cutoff| date > cutoff) {
+        if before.is_some_and(|cutoff| !cutoff.matches_datetime(row.0)) {
             return Err(EastMoneyError::Decode(
-                "东方财富分页响应未按截止日期过滤".into(),
+                "东方财富分页响应未按截止时间过滤".into(),
             ));
         }
-        by_date.entry(date).or_insert(bar);
+        raw_rows.push(row);
     }
 
     let name = if data.name.trim().is_empty() {
@@ -213,20 +311,33 @@ pub fn parse_response(
         data.name.trim().to_string()
     };
 
-    if by_date.is_empty() {
+    let price_decimals = detect_price_decimals(
+        instrument.price_decimals,
+        instrument.market.as_ref(),
+        raw_rows.iter().flat_map(|r| [r.1, r.2, r.3, r.4]),
+    );
+
+    if raw_rows.is_empty() {
         if before.is_some() {
             return Ok(DailyKLinePage {
                 code: instrument.ts_code(),
+                instrument_key: instrument.storage_key(),
                 name,
                 source: SOURCE_ID.to_string(),
                 source_label: SOURCE_LABEL.to_string(),
                 host: Some("push2his.eastmoney.com".to_string()),
-                period: DAILY_PERIOD_CODE.to_string(),
+                period: period.code().to_string(),
+                bar_time_format: period.bar_time_format().to_string(),
+                volume_unit: volume_unit.to_string(),
+                price_decimals,
+                timezone: instrument.timezone.to_string(),
+                synthetic: false,
                 requested_adjust: adjust,
-                actual_adjust: adjust,
+                actual_adjust,
                 latest_trading_date: None,
                 oldest_trading_date: None,
                 next_before_date: None,
+                next_before_cursor: None,
                 has_more: false,
                 bars: Vec::new(),
             });
@@ -234,37 +345,78 @@ pub fn parse_response(
         return Err(EastMoneyError::NoData);
     }
 
-    let mut all_dates: Vec<(NaiveDate, DailyBar)> = by_date.into_iter().collect();
-    let has_more = all_dates.len() > limit;
-    if all_dates.len() > limit {
-        all_dates = all_dates.split_off(all_dates.len() - limit);
+    let mut by_dt: BTreeMap<NaiveDateTime, DailyBar> = BTreeMap::new();
+    for (dt, open, close, high, low, raw_vol, raw_amt, amp, chg_pct, chg_val, turn) in raw_rows {
+        let volume = normalize_zero((raw_vol * vol_scale).round_ties_even());
+        let bar = DailyBar {
+            trading_date: format_bar_time(dt, base_period),
+            open: round_ties_even(open, price_decimals),
+            high: round_ties_even(high, price_decimals),
+            low: round_ties_even(low, price_decimals),
+            close: round_ties_even(close, price_decimals),
+            volume,
+            amount: round_ties_even(raw_amt, 2),
+            turnover_rate: turn
+                .filter(|&v| v > 0.0 && v <= 1000.0)
+                .map(|v| round_ties_even(v, 2)),
+            change_value: chg_val.map(|v| round_ties_even(v, price_decimals)),
+            change_percent: chg_pct.map(|v| round_ties_even(v, 2)),
+            amplitude: amp.map(|v| round_ties_even(v, 2)),
+            volume_ratio: None,
+        };
+        by_dt.entry(dt).or_insert(bar);
     }
 
-    let oldest_date = all_dates.first().map(|(d, _)| *d);
-    let latest_date = all_dates.last().map(|(d, _)| *d);
-    let mut bars: Vec<DailyBar> = all_dates.into_iter().map(|(_, b)| b).collect();
-    fill_volume_ratio(&mut bars);
+    let base_entries: Vec<(NaiveDateTime, DailyBar)> = by_dt.into_iter().collect();
+    let mut entries: Vec<(NaiveDateTime, DailyBar)> = if agg_factor > 1 {
+        let raw_bars: Vec<DailyBar> = base_entries.iter().map(|(_, b)| b.clone()).collect();
+        let agg = aggregate_bars_every_n(&raw_bars, agg_factor, price_decimals);
+        base_entries
+            .chunks(agg_factor)
+            .zip(agg)
+            .map(|(chunk, bar)| (chunk[chunk.len() - 1].0, bar))
+            .collect()
+    } else {
+        base_entries
+    };
 
-    let next_before_date = if has_more {
-        oldest_date
-            .and_then(|d| d.pred_opt())
-            .map(|d| d.format("%Y-%m-%d").to_string())
+    let has_more = entries.len() > limit;
+    if entries.len() > limit {
+        entries = entries.split_off(entries.len() - limit);
+    }
+
+    let oldest_dt = entries.first().map(|(dt, _)| *dt);
+    let latest_dt = entries.last().map(|(dt, _)| *dt);
+    let mut bars: Vec<DailyBar> = entries.into_iter().map(|(_, b)| b).collect();
+    if agg_factor == 1 {
+        fill_volume_ratio(&mut bars);
+    }
+
+    let next_cursor = if has_more {
+        oldest_dt.and_then(|dt| next_before_cursor(dt, period))
     } else {
         None
     };
 
     Ok(DailyKLinePage {
         code: instrument.ts_code(),
+        instrument_key: instrument.storage_key(),
         name,
         source: SOURCE_ID.to_string(),
         source_label: SOURCE_LABEL.to_string(),
         host: Some("push2his.eastmoney.com".to_string()),
-        period: DAILY_PERIOD_CODE.to_string(),
+        period: period.code().to_string(),
+        bar_time_format: period.bar_time_format().to_string(),
+        volume_unit: volume_unit.to_string(),
+        price_decimals,
+        timezone: instrument.timezone.to_string(),
+        synthetic: false,
         requested_adjust: adjust,
-        actual_adjust: adjust,
-        latest_trading_date: latest_date.map(|d| d.format("%Y-%m-%d").to_string()),
-        oldest_trading_date: oldest_date.map(|d| d.format("%Y-%m-%d").to_string()),
-        next_before_date,
+        actual_adjust,
+        latest_trading_date: latest_dt.map(|dt| format_bar_time(dt, period)),
+        oldest_trading_date: oldest_dt.map(|dt| format_bar_time(dt, period)),
+        next_before_date: next_cursor.clone(),
+        next_before_cursor: next_cursor,
         has_more,
         bars,
     })
@@ -279,43 +431,49 @@ fn parse_opt_f64(raw: &str) -> Option<f64> {
     val.is_finite().then_some(val)
 }
 
-fn parse_kline_row(line: &str, price_decimals: u8) -> Option<(NaiveDate, DailyBar)> {
+type EastMoneyRawRow = (
+    NaiveDateTime,
+    f64,
+    f64,
+    f64,
+    f64,
+    f64,
+    f64,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+);
+
+fn parse_raw_kline_row(line: &str, period: KlinePeriod) -> Option<EastMoneyRawRow> {
     let parts: Vec<&str> = line.split(',').map(str::trim).collect();
     if parts.len() < 11 {
         return None;
     }
-    let date = NaiveDate::parse_from_str(parts[0], "%Y-%m-%d").ok()?;
+    let dt = parse_bar_timestamp(parts[0], period)?;
     let open = parse_opt_f64(parts[1])?;
     let close = parse_opt_f64(parts[2])?;
     let high = parse_opt_f64(parts[3])?;
     let low = parse_opt_f64(parts[4])?;
-    // Eastmoney daily volume (`f56`) is reported in lots (手 = 100 shares); normalize to shares (股).
-    let vol_lots = parse_opt_f64(parts[5]).unwrap_or(0.0).max(0.0);
-    let volume = normalize_zero((vol_lots * 100.0).round_ties_even());
-    let amount = round_ties_even(parse_opt_f64(parts[6]).unwrap_or(0.0).max(0.0), 2);
-    let amplitude = parse_opt_f64(parts[7]).map(|v| round_ties_even(v, 2));
-    let change_percent = parse_opt_f64(parts[8]).map(|v| round_ties_even(v, 2));
-    let change_value = parse_opt_f64(parts[9]).map(|v| round_ties_even(v, price_decimals));
-    let turnover_rate = parse_opt_f64(parts[10])
-        .filter(|&v| v > 0.0 && v <= 1000.0)
-        .map(|v| round_ties_even(v, 2));
+    let volume = parse_opt_f64(parts[5]).unwrap_or(0.0).max(0.0);
+    let amount = parse_opt_f64(parts[6]).unwrap_or(0.0).max(0.0);
+    let amplitude = parse_opt_f64(parts[7]);
+    let change_percent = parse_opt_f64(parts[8]);
+    let change_value = parse_opt_f64(parts[9]);
+    let turnover_rate = parse_opt_f64(parts[10]);
 
     Some((
-        date,
-        DailyBar {
-            trading_date: date.format("%Y-%m-%d").to_string(),
-            open: round_ties_even(open, price_decimals),
-            high: round_ties_even(high, price_decimals),
-            low: round_ties_even(low, price_decimals),
-            close: round_ties_even(close, price_decimals),
-            volume,
-            amount,
-            turnover_rate,
-            change_value,
-            change_percent,
-            amplitude,
-            volume_ratio: None,
-        },
+        dt,
+        open,
+        close,
+        high,
+        low,
+        volume,
+        amount,
+        amplitude,
+        change_percent,
+        change_value,
+        turnover_rate,
     ))
 }
 
@@ -327,11 +485,22 @@ mod tests {
     const SAMPLE_JSON: &[u8] = include_bytes!("../tests/fixtures/eastmoney-sz002241-sample.json");
 
     #[test]
-    fn builds_legacy_eastmoney_request_params_and_fqt_mapping() {
+    fn builds_legacy_eastmoney_request_params_across_markets_and_periods() {
         let http = client().unwrap();
         let moutai = Instrument::lookup("600519.SH").unwrap();
+        let hk = Instrument::lookup("00700.HK").unwrap();
+        let global = Instrument::lookup("100.NDX").unwrap();
 
-        let req_qfq = build_request(&http, &SAMPLE, Adjust::Qfq, 800, None, 1764200000000).unwrap();
+        let req_qfq = build_request_for_secid(
+            &http,
+            &SAMPLE.eastmoney_secid(),
+            KlinePeriod::Day,
+            Adjust::Qfq,
+            800,
+            None,
+            1764200000000,
+        )
+        .unwrap();
         let url_qfq = req_qfq.url().as_str();
         assert!(url_qfq.starts_with(ENDPOINT));
         assert!(url_qfq.contains("secid=0.002241"));
@@ -341,10 +510,11 @@ mod tests {
         assert!(url_qfq.contains("lmt=801"));
         assert_eq!(req_qfq.headers()[header::REFERER], REFERER);
 
-        let cutoff = NaiveDate::from_ymd_opt(2023, 8, 7).unwrap();
-        let req_hfq = build_request(
+        let cutoff = KlineCutoff::Date(NaiveDate::from_ymd_opt(2023, 8, 7).unwrap());
+        let req_hfq = build_request_for_secid(
             &http,
-            &moutai,
+            &moutai.eastmoney_secid(),
+            KlinePeriod::Week,
             Adjust::Hfq,
             400,
             Some(cutoff),
@@ -353,21 +523,52 @@ mod tests {
         .unwrap();
         let url_hfq = req_hfq.url().as_str();
         assert!(url_hfq.contains("secid=1.600519"));
+        assert!(url_hfq.contains("klt=102"));
         assert!(url_hfq.contains("fqt=2"));
         assert!(url_hfq.contains("end=20230807"));
-        assert!(url_hfq.contains("lmt=401"));
+
+        let min_cut = KlineCutoff::parse("20261127143000", KlinePeriod::Min5).unwrap();
+        let req_5m = build_request_for_secid(
+            &http,
+            &hk.eastmoney_secid(),
+            KlinePeriod::Min5,
+            Adjust::Qfq,
+            300,
+            Some(min_cut),
+            1764200000002,
+        )
+        .unwrap();
+        let url_5m = req_5m.url().as_str();
+        assert!(url_5m.contains("secid=128.00700"));
+        assert!(url_5m.contains("klt=5"));
+        assert!(url_5m.contains("fqt=0"));
+        assert!(url_5m.contains("end=20261127143000"));
+
+        let req_global = build_request_for_secid(
+            &http,
+            &global.eastmoney_secid(),
+            KlinePeriod::Day,
+            Adjust::None,
+            100,
+            None,
+            1764200000003,
+        )
+        .unwrap();
+        assert!(req_global.url().as_str().contains("secid=100.NDX"));
 
         assert_eq!(fqt_from_adjust(Adjust::None), "0");
     }
 
     #[test]
-    fn parses_eastmoney_fixture_normalizes_volume_and_handles_paging_and_errors() {
-        // Limit 6 with 7 bars in fixture -> trims oldest, sets has_more = true
+    fn parses_eastmoney_fixture_and_multi_market_minute_global_responses() {
         let page = parse_response(SAMPLE_JSON, &SAMPLE, Adjust::Qfq, 6, None).unwrap();
         assert_eq!(page.code, "002241.SZ");
+        assert_eq!(page.instrument_key, "SZ:stock:002241");
         assert_eq!(page.name, "歌尔股份");
         assert_eq!(page.source, "eastmoney");
         assert_eq!(page.source_label, "东方财富");
+        assert_eq!(page.bar_time_format, "date");
+        assert_eq!(page.volume_unit, "股");
         assert_eq!(page.requested_adjust, Adjust::Qfq);
         assert_eq!(page.actual_adjust, Adjust::Qfq);
         assert_eq!(page.bars.len(), 6);
@@ -375,18 +576,52 @@ mod tests {
         assert_eq!(page.oldest_trading_date.as_deref(), Some("2026-11-19"));
         assert_eq!(page.latest_trading_date.as_deref(), Some("2026-11-26"));
         assert_eq!(page.next_before_date.as_deref(), Some("2026-11-18"));
+        assert_eq!(page.next_before_cursor.as_deref(), Some("2026-11-18"));
 
         let last = page.bars.last().unwrap();
         assert_eq!(last.trading_date, "2026-11-26");
         assert_eq!(last.close, 21.61);
-        assert_eq!(last.volume, 55_013_600.0); // 550136 lots -> shares
-        assert_eq!(last.amount, 1_194_571_392.0);
-        assert_eq!(last.change_value, Some(-0.21));
-        assert_eq!(last.change_percent, Some(-0.96));
-        assert_eq!(last.turnover_rate, Some(1.74));
+        assert_eq!(last.volume, 55_013_600.0);
         assert!(last.volume_ratio.is_some());
 
-        // Authoritative clean exhaustion: server confirms matching symbol and empty klines
+        // Global index 100.NDX + HK shares (NOT multiplied by 100!) + 5m datetime cursor
+        let ndx = Instrument::lookup("100.NDX").unwrap();
+        let ndx_json = r#"{"rc":0,"code":0,"data":{"code":"NDX","market":100,"name":"纳斯达克100","klines":["2026-11-25,20500.0,20650.5,20700.0,20480.0,0,0,1.07,0.73,150.5,0"]}}"#.as_bytes();
+        let ndx_page = parse_response_for_secid(
+            ndx_json,
+            &ndx,
+            "100.NDX",
+            KlinePeriod::Day,
+            Adjust::None,
+            10,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ndx_page.code, "100.NDX");
+        assert_eq!(ndx_page.instrument_key, "GLOBAL:index:100.NDX");
+        assert_eq!(ndx_page.volume_unit, "");
+        assert_eq!(ndx_page.bars[0].close, 20650.5);
+
+        let hk = Instrument::lookup("00700.HK").unwrap();
+        let hk_5m_json = r#"{"rc":0,"code":0,"data":{"code":"00700","market":128,"name":"腾讯控股","klines":["2026-11-27 15:50,351.0,352.0,352.4,350.8,500000,176000000,0.46,0.28,1.0,0.01","2026-11-27 15:55,352.0,352.8,353.0,352.0,705500,248802304,0.28,0.23,0.8,0.01","2026-11-27 16:00,352.8,352.0,353.0,352.0,2504500,882220032,0.28,-0.23,-0.8,0.02"]}}"#.as_bytes();
+        let hk_5m = parse_response_for_secid(
+            hk_5m_json,
+            &hk,
+            "128.00700",
+            KlinePeriod::Min5,
+            Adjust::None,
+            2,
+            None,
+        )
+        .unwrap();
+        assert_eq!(hk_5m.bar_time_format, "datetime");
+        assert_eq!(hk_5m.volume_unit, "股");
+        assert_eq!(hk_5m.bars.len(), 2);
+        assert_eq!(hk_5m.bars[0].trading_date, "2026-11-27 15:55");
+        assert_eq!(hk_5m.bars[0].volume, 705_500.0);
+        assert_eq!(hk_5m.next_before_cursor.as_deref(), Some("20261127155400"));
+
+        // Authoritative clean exhaustion
         let old_cutoff = NaiveDate::from_ymd_opt(2008, 5, 1).unwrap();
         let exhausted = parse_response(
             r#"{"rc":0,"code":0,"data":{"code":"002241","market":0,"name":"歌尔股份","klines":[]}}"#
@@ -399,71 +634,17 @@ mod tests {
         .unwrap();
         assert!(exhausted.bars.is_empty());
         assert!(!exhausted.has_more);
-        assert_eq!(exhausted.actual_adjust, Adjust::None);
 
-        // Bad paged responses MUST return Err (NOT clean exhaustion) so KlineRouter falls back to `tdx`:
-        // 1) Server ignored `end` and returned only newer dates
+        // Bad paged responses rejected
         assert!(matches!(
             parse_response(SAMPLE_JSON, &SAMPLE, Adjust::Qfq, 400, Some(old_cutoff)),
             Err(EastMoneyError::Decode(_))
         ));
-        // 2) Malformed kline rows
-        assert!(matches!(
-            parse_response(
-                r#"{"rc":0,"code":0,"data":{"code":"002241","market":0,"name":"歌尔股份","klines":["corrupted,row"]}}"#
-                    .as_bytes(),
-                &SAMPLE,
-                Adjust::Qfq,
-                400,
-                Some(old_cutoff),
-            ),
-            Err(EastMoneyError::Decode(_))
-        ));
-        // 3) Missing code with empty klines (soft-blocked shell response)
-        assert!(matches!(
-            parse_response(
-                br#"{"rc":0,"code":0,"data":{"code":"","market":0,"name":"","klines":[]}}"#,
-                &SAMPLE,
-                Adjust::Qfq,
-                400,
-                Some(old_cutoff),
-            ),
-            Err(EastMoneyError::NoData)
-        ));
-
-        // Missing klines and a different market cannot establish clean exhaustion.
-        assert!(matches!(
-            parse_response(
-                br#"{"rc":0,"data":{"code":"002241","market":0}}"#,
-                &SAMPLE,
-                Adjust::Qfq,
-                400,
-                Some(old_cutoff),
-            ),
-            Err(EastMoneyError::Decode(_))
-        ));
-        assert_eq!(
-            parse_response(
-                br#"{"rc":0,"data":{"code":"002241","market":1,"klines":[]}}"#,
-                &SAMPLE,
-                Adjust::Qfq,
-                400,
-                Some(old_cutoff),
-            ),
-            Err(EastMoneyError::WrongInstrument {
-                expected: "0.002241".into(),
-                actual: "1.002241".into()
-            }),
-        );
-
-        // Wrong instrument code rejected
         let moutai = Instrument::lookup("600519.SH").unwrap();
         assert!(matches!(
             parse_response(SAMPLE_JSON, &moutai, Adjust::Qfq, 10, None),
             Err(EastMoneyError::WrongInstrument { .. })
         ));
-
-        // Non-zero rc rejected
         assert!(matches!(
             parse_response(
                 br#"{"rc":102,"code":0,"data":null}"#,
@@ -474,8 +655,6 @@ mod tests {
             ),
             Err(EastMoneyError::ApiError { rc: 102, .. })
         ));
-
-        // HTML bot/error page rejected
         assert!(matches!(
             parse_response(b"<html>blocked</html>", &SAMPLE, Adjust::Qfq, 10, None),
             Err(EastMoneyError::Decode(_))

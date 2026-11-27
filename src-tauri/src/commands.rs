@@ -3,7 +3,6 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
-use chrono::NaiveDate;
 use rusqlite::Connection;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -12,8 +11,9 @@ use tokio::sync::{Notify, watch};
 use crate::{
     alerts::{self, AlertEvent, AlertRuleType, CreateAlertInput, PriceAlert},
     instrument::{Instrument, SAMPLE},
+    kline::{KlineCutoff, KlinePeriod, resolve_effective_adjust},
     kline_router::KlineRouter,
-    tdx_mac::{self, Adjust, DailyKLinePage, parse_cutoff_date},
+    tdx_mac::{self, Adjust, DailyKLinePage},
     tencent::{self, Quote},
     tray,
     watchlist::{self, WatchItem},
@@ -58,46 +58,54 @@ async fn with_database<T: Send + 'static>(
     .map_err(|error| format!("无法读写本地数据库（{error:#}）。"))
 }
 
-fn resolve_daily_kline_params(
+fn resolve_kline_params(
     input: &str,
+    period: Option<&str>,
     adjust: Option<Adjust>,
     limit: Option<usize>,
     before: Option<&str>,
-) -> Result<(Instrument, Adjust, usize, Option<NaiveDate>), String> {
+) -> Result<(Instrument, KlinePeriod, Adjust, usize, Option<KlineCutoff>), String> {
     let instrument = Instrument::lookup(input)?;
-    let default_adjust = if instrument.kind == "etf" || instrument.kind == "index" {
-        Adjust::None
-    } else {
-        Adjust::Qfq
+    let resolved_period = match period.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(raw) => KlinePeriod::parse(raw)?,
+        None => KlinePeriod::Day,
     };
-    let effective_adjust = adjust.unwrap_or(default_adjust);
+    let effective_adjust = resolve_effective_adjust(&instrument, resolved_period, adjust);
     let cutoff = match before.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(raw) => Some(parse_cutoff_date(raw).map_err(|error| error.to_string())?),
+        Some(raw) => Some(KlineCutoff::parse(raw, resolved_period)?),
         None => None,
     };
     let effective_limit = match cutoff {
         Some(_) => limit.unwrap_or(tdx_mac::DEFAULT_PAGE_LIMIT),
-        None => limit.unwrap_or(tdx_mac::DEFAULT_INITIAL_LIMIT),
+        None => limit.unwrap_or(resolved_period.default_initial_limit()),
     };
     if effective_limit == 0 {
         return Err("请求条数必须大于 0。".to_string());
     }
-    Ok((instrument, effective_adjust, effective_limit, cutoff))
+    Ok((
+        instrument,
+        resolved_period,
+        effective_adjust,
+        effective_limit,
+        cutoff,
+    ))
 }
 
-pub(crate) async fn fetch_daily_kline_routed(
+pub(crate) async fn fetch_kline_routed(
     input: &str,
+    period: Option<&str>,
     adjust: Option<Adjust>,
     limit: Option<usize>,
     before: Option<&str>,
     source: Option<&str>,
     router: &KlineRouter,
 ) -> Result<DailyKLinePage, String> {
-    let (instrument, effective_adjust, effective_limit, cutoff) =
-        resolve_daily_kline_params(input, adjust, limit, before)?;
+    let (instrument, resolved_period, effective_adjust, effective_limit, cutoff) =
+        resolve_kline_params(input, period, adjust, limit, before)?;
     let mut page = router
         .fetch(
             &instrument,
+            resolved_period,
             effective_adjust,
             effective_limit,
             cutoff,
@@ -107,7 +115,22 @@ pub(crate) async fn fetch_daily_kline_routed(
     if page.name.is_empty() {
         page.name = instrument.name.to_string();
     }
+    if page.instrument_key.is_empty() {
+        page.instrument_key = instrument.storage_key();
+    }
     Ok(page)
+}
+
+#[cfg(test)]
+pub(crate) async fn fetch_daily_kline_routed(
+    input: &str,
+    adjust: Option<Adjust>,
+    limit: Option<usize>,
+    before: Option<&str>,
+    source: Option<&str>,
+    router: &KlineRouter,
+) -> Result<DailyKLinePage, String> {
+    fetch_kline_routed(input, Some("101"), adjust, limit, before, source, router).await
 }
 
 fn refresh_tray_from_alerts(
@@ -197,8 +220,31 @@ pub(crate) async fn daily_kline(
     source: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<DailyKLinePage, String> {
-    fetch_daily_kline_routed(
+    fetch_kline_routed(
         &input,
+        Some("101"),
+        adjust,
+        limit,
+        before.as_deref(),
+        source.as_deref(),
+        &state.kline_router,
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn kline_page(
+    input: String,
+    period: Option<String>,
+    adjust: Option<Adjust>,
+    limit: Option<usize>,
+    before: Option<String>,
+    source: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<DailyKLinePage, String> {
+    fetch_kline_routed(
+        &input,
+        period.as_deref(),
         adjust,
         limit,
         before.as_deref(),
@@ -447,19 +493,21 @@ mod tests {
         fn fetch<'a>(
             &'a self,
             instrument: &'a Instrument,
+            period: KlinePeriod,
             adjust: Adjust,
             limit: usize,
-            before: Option<NaiveDate>,
+            before: Option<KlineCutoff>,
         ) -> SourceFuture<'a> {
             Box::pin(async move {
                 let market =
                     Market::from_code(instrument.market.as_ref()).map_err(|e| e.to_string())?;
-                let before_str = before.map(|d| d.format("%Y-%m-%d").to_string());
-                tdx_mac::fetch_daily_kline_with_connector(
+                tdx_mac::fetch_kline_with_connector(
                     market,
                     instrument.symbol.as_ref(),
+                    instrument.storage_key(),
+                    period,
                     limit,
-                    before_str.as_deref(),
+                    before,
                     adjust,
                     &self.config,
                     |_addr| async move { Ok(spawn_fixture_mac_stream()) },
@@ -535,27 +583,58 @@ mod tests {
     async fn daily_kline_command_validates_instrument_and_parameters() {
         let router = KlineRouter::new(vec![]);
 
-        let (inst, adj, _, _) = resolve_daily_kline_params("600519.SH", None, None, None).unwrap();
+        let (inst, period, adj, limit, _) =
+            resolve_kline_params("600519.SH", None, None, None, None).unwrap();
         assert_eq!(inst.symbol, "600519");
         assert_eq!(inst.market, "SH");
+        assert_eq!(period, KlinePeriod::Day);
         assert_eq!(adj, Adjust::Qfq);
+        assert_eq!(limit, 800);
 
-        // ETFs and indices default to unadjusted (`none`)
-        let (etf, etf_adj, _, _) =
-            resolve_daily_kline_params("510300.SH", None, None, None).unwrap();
+        // Minute period locks adjust to None and uses minute initial limit
+        let (_, p5, adj5, lim5, cut5) = resolve_kline_params(
+            "002241.SZ",
+            Some("5"),
+            Some(Adjust::Qfq),
+            None,
+            Some("20261127143000"),
+        )
+        .unwrap();
+        assert_eq!(p5, KlinePeriod::Min5);
+        assert_eq!(adj5, Adjust::None);
+        assert_eq!(lim5, 400);
+        assert_eq!(cut5.unwrap().eastmoney_end_param(), "20261127143000");
+
+        // ETFs and SH/SZ/BJ indices are locked to unadjusted (`none`)
+        let (etf, _, etf_adj, _, _) =
+            resolve_kline_params("510300.SH", Some("101"), Some(Adjust::Qfq), None, None).unwrap();
         assert_eq!(etf.kind, "etf");
         assert_eq!(etf_adj, Adjust::None);
 
-        let (idx, idx_adj, _, _) =
-            resolve_daily_kline_params("000001.SH", None, None, None).unwrap();
+        let (idx, _, idx_adj, _, _) =
+            resolve_kline_params("000001.SH", Some("101"), Some(Adjust::Qfq), None, None).unwrap();
         assert_eq!(idx.kind, "index");
         assert_eq!(idx_adj, Adjust::None);
 
-        // HK / US / Global are physically blocked from MAC main until Phase 3B
-        let isolated = fetch_daily_kline_routed("00700.HK", None, None, None, None, &router)
+        // HK / US / CSI default to None on daily+ but allow explicit Qfq request (for EastMoney)
+        let (hk, _, hk_def, _, _) =
+            resolve_kline_params("00700.HK", Some("101"), None, None, None).unwrap();
+        assert_eq!(hk.market, "HK");
+        assert_eq!(hk_def, Adjust::None);
+        let (_, _, hk_qfq, _, _) =
+            resolve_kline_params("00700.HK", Some("101"), Some(Adjust::Qfq), None, None).unwrap();
+        assert_eq!(hk_qfq, Adjust::Qfq);
+
+        // Empty router returns clean unavailable error for HK (never falls into MAC main)
+        let hk_err = fetch_kline_routed("00700.HK", Some("101"), None, None, None, None, &router)
             .await
             .unwrap_err();
-        assert!(isolated.contains("Phase 3B"));
+        assert!(hk_err.contains("不可用"));
+
+        let bad_period = fetch_kline_routed("002241", Some("999"), None, None, None, None, &router)
+            .await
+            .unwrap_err();
+        assert!(bad_period.contains("不支持的 K 线周期"));
 
         let bad_date =
             fetch_daily_kline_routed("002241", None, None, Some("not-a-date"), None, &router)

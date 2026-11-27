@@ -9,24 +9,27 @@ import {
 import { CloseConfirmModal } from "./components/CloseConfirmModal.tsx";
 import { DailyKlineChart } from "./components/DailyKlineChart.tsx";
 import {
-  DEFAULT_INITIAL_LIMIT,
   DEFAULT_PAGE_LIMIT,
   applyEarlierKlineSuccess,
   applyInitialKlineFailure,
   applyInitialKlineSuccess,
   beginInitialKlineRequest,
   beginStockSwitchKlineRequest,
+  computeNextBeforeCursor,
   computeSourceSwitchReloadLimit,
   createEmptyKlineState,
+  defaultLimitForPeriod,
   directionClass,
   formatAdjustLabel,
+  formatPeriodLabel,
   formatPrice,
   formatSignedPercent,
   formatSignedPrice,
-  previousCalendarDate,
+  isMinutePeriod,
   type KlineViewState,
 } from "./kline.ts";
 import {
+  QUICK_INDEXES,
   WATCHLIST_FILTERS,
   alertPriceDecimals,
   createEmptyQuotesStore,
@@ -58,6 +61,7 @@ import type {
   DailyKLinePage,
   FocusAlertPayload,
   Instrument,
+  PeriodCode,
   PriceAlert,
   Quote,
   QuotesRefreshErrorPayload,
@@ -197,6 +201,8 @@ function App() {
   const [activeInstrument, setActiveInstrument] = useState<Instrument | null>(
     null,
   );
+  const [quickIndexOverride, setQuickIndexOverride] =
+    useState<Instrument | null>(null);
   const [watchlist, setWatchlist] = useState<Instrument[]>([]);
   const [alerts, setAlerts] = useState<PriceAlert[]>([]);
   const [recentEvents, setRecentEvents] = useState<AlertEvent[]>([]);
@@ -261,31 +267,38 @@ function App() {
   const alertsRef = useRef(alerts);
   alertsRef.current = alerts;
 
-  const code = activeInstrument ? instrumentDisplayCode(activeInstrument) : "";
-  const activeKey = activeInstrument ? instrumentKey(activeInstrument) : "";
+  const displayInstrument = quickIndexOverride ?? activeInstrument;
+  const code = displayInstrument ? instrumentDisplayCode(displayInstrument) : "";
+  const activeKey = displayInstrument ? instrumentKey(displayInstrument) : "";
+  const quickIndexKey = quickIndexOverride
+    ? instrumentKey(quickIndexOverride)
+    : null;
   activeCodeRef.current = code;
   activeKeyRef.current = activeKey;
 
-  const activeQuoteEntry = activeInstrument
+  const activeQuoteEntry = displayInstrument
     ? quotesStore.byKey[activeKey]
     : undefined;
   const quote = activeQuoteEntry?.quote ?? null;
-  const activeCurrency = activeInstrument
-    ? instrumentCurrency(quote ?? activeInstrument)
+  const activeCurrency = displayInstrument
+    ? instrumentCurrency(quote ?? displayInstrument)
     : "CNY";
-  const activeDecimals = activeInstrument
-    ? instrumentPriceDecimals(activeInstrument, quote)
+  const activeDecimals = displayInstrument
+    ? instrumentPriceDecimals(displayInstrument, quote)
     : 2;
-  const activeHasOrderbook = activeInstrument
-    ? instrumentHasOrderbook(activeInstrument, quote)
+  const activeHasOrderbook = displayInstrument
+    ? instrumentHasOrderbook(displayInstrument, quote)
     : false;
-  const activeBadge = activeInstrument
-    ? marketBadgeInfo(activeInstrument)
+  const activeBadge = displayInstrument
+    ? marketBadgeInfo(displayInstrument)
     : null;
   const activeSession = selectMarketSessionForInstrument(
     marketSessions,
-    activeInstrument,
+    displayInstrument,
   );
+  const hideAdjust = displayInstrument
+    ? instrumentHidesAdjust(displayInstrument, kline.requestedPeriod)
+    : false;
 
   const loadQuote = useCallback(async (input: string, selectionId: number) => {
     const reqId = ++quoteReqSeqRef.current;
@@ -349,6 +362,7 @@ function App() {
     async (
       input: string,
       displayCode: string,
+      period: PeriodCode,
       adjust: Adjust,
       selectionId: number,
       pinnedSource?: string,
@@ -359,13 +373,14 @@ function App() {
         selectionSeqRef.current === selectionId &&
         klineReqSeqRef.current === reqId;
 
-      setKline((prev) => beginInitialKlineRequest(prev, adjust));
+      setKline((prev) => beginInitialKlineRequest(prev, adjust, period));
 
       try {
-        const page = await invoke<DailyKLinePage>("daily_kline", {
+        const page = await invoke<DailyKLinePage>("kline_page", {
           input,
+          period,
           adjust,
-          limit: limitOverride ?? DEFAULT_INITIAL_LIMIT,
+          limit: limitOverride ?? defaultLimitForPeriod(period),
           source: pinnedSource ?? null,
         });
         if (!isCurrent()) return;
@@ -373,7 +388,13 @@ function App() {
       } catch (error) {
         if (!isCurrent()) return;
         setKline((prev) =>
-          applyInitialKlineFailure(prev, adjust, String(error), displayCode),
+          applyInitialKlineFailure(
+            prev,
+            adjust,
+            String(error),
+            displayCode,
+            period,
+          ),
         );
       }
     },
@@ -385,14 +406,20 @@ function App() {
       const targetKey = instrumentKey(target);
       const targetCode = instrumentDisplayCode(target);
       const selectionId = ++selectionSeqRef.current;
-      const adjust = instrumentDefaultAdjust(target);
+      const currentPeriod = klineStateRef.current.requestedPeriod;
+      const adjust = instrumentHidesAdjust(target, currentPeriod)
+        ? "none"
+        : instrumentDefaultAdjust(target);
 
+      setQuickIndexOverride(null);
       setActiveInstrument(target);
       setOrderbookOpen(false);
       setSearchOpen(false);
       setSearchError("");
       setQuoteError("");
-      setKline((prev) => beginStockSwitchKlineRequest(prev, adjust));
+      setKline((prev) =>
+        beginStockSwitchKlineRequest(prev, adjust, currentPeriod),
+      );
 
       if (resolvedQuote) {
         setQuotesStore((prev) =>
@@ -407,7 +434,13 @@ function App() {
       } else {
         void loadQuote(targetKey, selectionId);
       }
-      void loadInitialKline(targetKey, targetCode, adjust, selectionId);
+      void loadInitialKline(
+        targetKey,
+        targetCode,
+        currentPeriod,
+        adjust,
+        selectionId,
+      );
     },
     [loadQuote, loadInitialKline],
   );
@@ -416,7 +449,10 @@ function App() {
     const current = klineStateRef.current;
     const loaded = current.loaded;
     const requestInput =
-      activeKeyRef.current || loaded?.code || activeCodeRef.current;
+      activeKeyRef.current ||
+      loaded?.instrumentKey ||
+      loaded?.code ||
+      activeCodeRef.current;
     if (
       !requestInput ||
       !loaded ||
@@ -428,17 +464,23 @@ function App() {
       return;
     }
 
-    const beforeDate =
+    const beforeCursor =
+      loaded.nextBeforeCursor ??
       loaded.nextBeforeDate ??
       (loaded.oldestTradingDate
-        ? previousCalendarDate(loaded.oldestTradingDate)
+        ? computeNextBeforeCursor(loaded.oldestTradingDate, loaded.period)
         : null);
-    if (!beforeDate) {
+    if (!beforeCursor) {
       setKline((prev) =>
         prev.loaded
           ? {
               ...prev,
-              loaded: { ...prev.loaded, hasMore: false, nextBeforeDate: null },
+              loaded: {
+                ...prev.loaded,
+                hasMore: false,
+                nextBeforeDate: null,
+                nextBeforeCursor: null,
+              },
               pageFeedback: {
                 type: "exhausted",
                 text: `暂无更早数据（最早 ${prev.loaded.oldestTradingDate ?? "—"}）`,
@@ -456,8 +498,10 @@ function App() {
       klineReqSeqRef.current === reqId;
 
     const adjust = loaded.actualAdjust;
+    const period = loaded.period as PeriodCode;
     const sourceLabel = loaded.sourceLabel;
-    const oldestBefore = loaded.oldestTradingDate ?? beforeDate;
+    const oldestBefore = loaded.oldestTradingDate ?? beforeCursor;
+    const periodLabel = formatPeriodLabel(period);
 
     setKline((prev) => ({
       ...prev,
@@ -468,16 +512,17 @@ function App() {
       pageErrorReloadSourceLabel: null,
       pageFeedback: {
         type: "loading",
-        text: `正在向 ${sourceLabel} 请求 ${oldestBefore} 之前日 K…`,
+        text: `正在向 ${sourceLabel} 请求 ${oldestBefore} 之前${periodLabel}…`,
       },
     }));
 
     try {
-      const page = await invoke<DailyKLinePage>("daily_kline", {
+      const page = await invoke<DailyKLinePage>("kline_page", {
         input: requestInput,
+        period,
         adjust,
         limit: DEFAULT_PAGE_LIMIT,
-        before: beforeDate,
+        before: beforeCursor,
         source: loaded.pinnedSource,
       });
       if (!isCurrent()) return;
@@ -522,6 +567,7 @@ function App() {
         void loadInitialKline(
           initialKey,
           initialCode,
+          "101",
           initialAdjust,
           selectionId,
         );
@@ -804,7 +850,7 @@ function App() {
     () => new Set(watchlist.map((item) => instrumentKey(item))),
     [watchlist],
   );
-  const followed = activeInstrument ? followedKeySet.has(activeKey) : false;
+  const followed = displayInstrument ? followedKeySet.has(activeKey) : false;
 
   const filteredWatchlist = useMemo(
     () =>
@@ -953,7 +999,7 @@ function App() {
   }
 
   async function handleToggleFollow() {
-    if (!workspaceReady || !activeInstrument || !activeKey || watchBusy) return;
+    if (!workspaceReady || !displayInstrument || !activeKey || watchBusy) return;
     setQuoteError("");
     if (followed) {
       setWatchBusy("remove");
@@ -1003,13 +1049,78 @@ function App() {
     }
   }
 
+  function handlePeriodChange(nextPeriod: PeriodCode) {
+    if (!displayInstrument || !activeKey || !code || nextPeriod === kline.requestedPeriod) {
+      return;
+    }
+    const prevWasMinute = isMinutePeriod(kline.requestedPeriod);
+    const nextAdjust: Adjust = instrumentHidesAdjust(displayInstrument, nextPeriod)
+      ? "none"
+      : prevWasMinute
+        ? instrumentDefaultAdjust(displayInstrument)
+        : kline.requestedAdjust;
+    void loadInitialKline(
+      activeKey,
+      code,
+      nextPeriod,
+      nextAdjust,
+      selectionSeqRef.current,
+    );
+  }
+
   function handleAdjustChange(nextAdjust: Adjust) {
     if (!activeKey || !code || nextAdjust === kline.requestedAdjust) return;
     void loadInitialKline(
       activeKey,
       code,
+      kline.requestedPeriod,
       nextAdjust,
       selectionSeqRef.current,
+    );
+  }
+
+  function handleToggleQuickIndex(targetIndex: Instrument) {
+    const targetKey = instrumentKey(targetIndex);
+    const currentPeriod = klineStateRef.current.requestedPeriod;
+    if (quickIndexKey === targetKey && activeInstrument) {
+      const returnKey = instrumentKey(activeInstrument);
+      const returnCode = instrumentDisplayCode(activeInstrument);
+      const returnAdjust = instrumentHidesAdjust(activeInstrument, currentPeriod)
+        ? "none"
+        : instrumentDefaultAdjust(activeInstrument);
+      const selectionId = ++selectionSeqRef.current;
+      setQuickIndexOverride(null);
+      setOrderbookOpen(false);
+      setQuoteError("");
+      setKline((prev) =>
+        beginStockSwitchKlineRequest(prev, returnAdjust, currentPeriod),
+      );
+      void loadQuote(returnKey, selectionId);
+      void loadInitialKline(
+        returnKey,
+        returnCode,
+        currentPeriod,
+        returnAdjust,
+        selectionId,
+      );
+      return;
+    }
+
+    const targetCode = instrumentDisplayCode(targetIndex);
+    const selectionId = ++selectionSeqRef.current;
+    setQuickIndexOverride(targetIndex);
+    setOrderbookOpen(false);
+    setQuoteError("");
+    setKline((prev) =>
+      beginStockSwitchKlineRequest(prev, "none", currentPeriod),
+    );
+    void loadQuote(targetKey, selectionId);
+    void loadInitialKline(
+      targetKey,
+      targetCode,
+      currentPeriod,
+      "none",
+      selectionId,
     );
   }
 
@@ -1171,10 +1282,10 @@ function App() {
   const staleErrorText = activeQuoteEntry?.staleError ?? (quote ? quoteError : "");
 
   const headerStatusText = kline.loaded
-    ? `${kline.loaded.sourceLabel} · ${formatAdjustLabel(kline.loaded.actualAdjust)}`
+    ? `${formatPeriodLabel(kline.loaded.period)} · ${kline.loaded.sourceLabel} · ${formatAdjustLabel(kline.loaded.actualAdjust)}`
     : kline.loadingInitial
-      ? `${formatAdjustLabel(kline.requestedAdjust)} · 加载中…`
-      : `${formatAdjustLabel(kline.requestedAdjust)} · 未加载`;
+      ? `${formatPeriodLabel(kline.requestedPeriod)} · 加载中…`
+      : `${formatPeriodLabel(kline.requestedPeriod)} · 未加载`;
 
   return (
     <div className="app-shell">
@@ -1593,7 +1704,7 @@ function App() {
 
         {/* Right Detail Area: Quote on Top + Max-Space K-Line Chart */}
         <section className="detail-area" aria-label="行情与 K 线主区">
-          {activeInstrument ? (
+          {displayInstrument ? (
             <div className="detail-content">
               {/* Top Quote Region */}
               <div
@@ -1605,7 +1716,7 @@ function App() {
                   <div className="quote-identity-price">
                     <div className="stock-id-block">
                       <h1 id="stock-title" className="stock-name">
-                        {quote?.name ?? activeInstrument.name}
+                        {quote?.name ?? displayInstrument.name}
                       </h1>
                       <span className="stock-code">{code}</span>
                       {activeBadge ? (
@@ -1615,14 +1726,14 @@ function App() {
                           {activeBadge.full}
                         </span>
                       ) : null}
-                      {activeInstrument.industry ? (
+                      {displayInstrument.industry ? (
                         <span className="stock-market-pill">
-                          {activeInstrument.industry}
+                          {displayInstrument.industry}
                         </span>
                       ) : null}
                       <span className="stock-market-pill mono">
                         {formatTimezoneLabel(
-                          quote?.timezone ?? activeInstrument.timezone,
+                          quote?.timezone ?? displayInstrument.timezone,
                           activeSession,
                         )}
                       </span>
@@ -1857,6 +1968,30 @@ function App() {
                     </span>
                   </div>
 
+                  <div className="quick-index-strip" role="group" aria-label="快捷指数">
+                    <span className="quick-index-label">快捷指数</span>
+                    {QUICK_INDEXES.map((idxItem) => {
+                      const idxKey = instrumentKey(idxItem);
+                      const isActiveQuick = activeKey === idxKey;
+                      return (
+                        <button
+                          key={idxKey}
+                          type="button"
+                          className={`quick-index-pill ${isActiveQuick ? "active" : ""}`}
+                          aria-pressed={isActiveQuick}
+                          title={
+                            quickIndexKey === idxKey
+                              ? `再次点击退出 ${idxItem.name}，返回原标的`
+                              : `快速查看 ${idxItem.name}（${instrumentDisplayCode(idxItem)}）`
+                          }
+                          onClick={() => handleToggleQuickIndex(idxItem)}
+                        >
+                          {idxItem.shortLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+
                   {activeHasOrderbook ? (
                     <button
                       type="button"
@@ -1889,15 +2024,22 @@ function App() {
                 ) : null}
               </div>
 
-              {/* Daily K-Line Chart Region */}
+              {/* Multi-Period K-Line Chart Region */}
               <DailyKlineChart
                 code={code}
                 activeKey={activeKey}
+                currency={activeCurrency}
                 priceDecimals={activeDecimals}
-                hideAdjust={instrumentHidesAdjust(activeInstrument)}
+                hideAdjust={hideAdjust}
+                quickIndexReturnLabel={
+                  quickIndexOverride && activeInstrument
+                    ? activeInstrument.name
+                    : null
+                }
                 bars={kline.bars}
                 loaded={kline.loaded}
                 updateMeta={kline.updateMeta}
+                requestedPeriod={kline.requestedPeriod}
                 requestedAdjust={kline.requestedAdjust}
                 loadingInitial={kline.loadingInitial}
                 loadingMore={kline.loadingMore}
@@ -1909,27 +2051,38 @@ function App() {
                 pageFeedback={kline.pageFeedback}
                 alerts={activeAlertsForInstrument}
                 recentEvents={recentEvents}
+                onPeriodChange={handlePeriodChange}
                 onAdjustChange={handleAdjustChange}
+                onExitQuickIndex={
+                  quickIndexOverride
+                    ? () => handleToggleQuickIndex(quickIndexOverride)
+                    : undefined
+                }
                 onReload={() => {
                   const pin = kline.loaded?.pinnedSource ?? undefined;
+                  const period = kline.requestedPeriod;
                   void loadInitialKline(
                     activeKey,
                     code,
+                    period,
                     kline.requestedAdjust,
                     selectionSeqRef.current,
                     pin,
                     pin
-                      ? Math.max(DEFAULT_INITIAL_LIMIT, kline.bars.length)
+                      ? Math.max(defaultLimitForPeriod(period), kline.bars.length)
                       : undefined,
                   );
                 }}
                 onReloadWithSource={(source) => {
+                  const period = kline.requestedPeriod;
                   const targetLimit = computeSourceSwitchReloadLimit(
                     klineStateRef.current.bars.length,
+                    defaultLimitForPeriod(period),
                   );
                   void loadInitialKline(
                     activeKey,
                     code,
+                    period,
                     kline.requestedAdjust,
                     selectionSeqRef.current,
                     source,
@@ -1973,10 +2126,10 @@ function App() {
         </section>
       </main>
 
-      {activeInstrument ? (
+      {displayInstrument ? (
         <AlertModal
           open={alertModalOpen}
-          instrument={activeInstrument}
+          instrument={displayInstrument}
           quote={quote}
           alerts={alerts}
           allowAfterHoursAlerts={allowAfterHoursAlerts}

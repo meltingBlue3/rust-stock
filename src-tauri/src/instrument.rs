@@ -578,11 +578,56 @@ impl Instrument {
         }
     }
 
+    /// Candidate EastMoney `secid` values. US equities live across market codes `105` (NASDAQ),
+    /// `106` (NYSE), and `107` (AMEX/ETF), so EastMoney probes them sequentially on clean `NoData`.
+    pub fn eastmoney_secid_candidates(&self) -> Vec<String> {
+        if self.market == "US" {
+            vec![
+                format!("105.{}", self.symbol),
+                format!("106.{}", self.symbol),
+                format!("107.{}", self.symbol),
+            ]
+        } else {
+            vec![self.eastmoney_secid()]
+        }
+    }
+
+    /// TDX Extended Market (`ExKLine2`, `0x2489`) category code:
+    /// - HK: `48` for GEM (`08*`), `31` for main board
+    /// - US: `74`
+    /// - CSI index: `62`
+    ///
+    /// Returns `None` for A-shares (`SH`/`SZ`/`BJ`) and Global indices (`100.*`).
+    pub fn tdx_mac_ex_category(&self) -> Option<u8> {
+        match self.market.as_ref() {
+            "HK" => {
+                if self.symbol.starts_with("08") {
+                    Some(48)
+                } else {
+                    Some(31)
+                }
+            }
+            "US" => Some(74),
+            "CSI" => Some(62),
+            _ => None,
+        }
+    }
+
     /// Physical market guard: ONLY SH/SZ/BJ may enter the A-share MAC main / Sina / Tencent / TDX-std K-line chain.
     /// HK, US, CSI, and GLOBAL are strictly isolated from MAC main so 02202.HK can never collide with 002202.SZ
     /// and 100.DJIA can never fall into default MarketSH.
     pub fn supports_a_share_kline(&self) -> bool {
         matches!(self.market.as_ref(), "SH" | "SZ" | "BJ")
+    }
+
+    /// Returns `true` for HK, US, and CSI instruments routed through TDX MAC Ex (`ExKLine2`).
+    pub fn is_tdx_mac_ex_market(&self) -> bool {
+        self.tdx_mac_ex_category().is_some()
+    }
+
+    /// Returns `true` for overseas global indices (`100.*`) routed directly to EastMoney.
+    pub fn is_global_index(&self) -> bool {
+        self.market == "GLOBAL"
     }
 
     /// Only SH/SZ/BJ stocks and on-exchange ETFs/LOFs expose 5-level A-share order books on Tencent quotes.

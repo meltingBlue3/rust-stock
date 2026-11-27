@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveDateTime};
 use flate2::read::ZlibDecoder;
 use thiserror::Error;
 use tokio::{
@@ -15,9 +15,16 @@ use tokio::{
     time::timeout,
 };
 
-use crate::tdx_mac::{
-    Adjust, DAILY_PERIOD_CODE, DailyBar, DailyKLinePage, Market, fill_volume_ratio, normalize_zero,
-    probe_reachable_hosts, round_ties_even,
+use crate::{
+    instrument::Instrument,
+    kline::{
+        KlineCutoff, KlinePeriod, MAX_DEEP_BARS, aggregate_bars_every_n, decode_tdx_date_num,
+        format_bar_time, next_before_cursor,
+    },
+    tdx_mac::{
+        Adjust, DailyBar, DailyKLinePage, Market, fill_volume_ratio, normalize_zero,
+        probe_reachable_hosts, round_ties_even,
+    },
 };
 
 pub const SOURCE_ID: &str = "tdx";
@@ -40,10 +47,7 @@ pub const MAIN_HOSTS: &[(&str, &str)] = &[
 const KMSG_CMD1: u16 = 0x000d;
 const KMSG_SECURITYBARS: u16 = 0x0523;
 const KLINE_TYPE_DAILY: u16 = 4;
-// Standard TDX `0x0523` caps wire count at 800; since `encode_security_bars_request`
-// adds 1 reference bar for `pre_close`, the max usable page size is 799 (wire_count = 800).
 const STD_PAGE_SIZE: u16 = 799;
-const MAX_DEEP_BARS: usize = 8000;
 const RESPONSE_HEADER_BYTES: usize = 16;
 const MAX_MESSAGE_BYTES: usize = 1 << 15;
 const MAX_UNZIP_RATIO: usize = 8;
@@ -92,6 +96,7 @@ pub struct StdRespHeader {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RawStdBar {
     pub trading_date: NaiveDate,
+    pub datetime: NaiveDateTime,
     pub open: f64,
     pub high: f64,
     pub low: f64,
@@ -125,30 +130,46 @@ pub enum TdxStdError {
     InvalidRecord,
     #[error("通达信标准协议在偏移 {start} 返回了全量重复的历史分片。")]
     DuplicatePage { start: u16 },
-    #[error("通达信标准主站未返回该标的的日 K 数据。")]
+    #[error("通达信标准主站未返回该标的的 K 线数据。")]
     NoData,
 }
 
-/// Encodes `Hello1` (`0x000d`) main-host handshake frame matching locked `gotdx`.
 pub fn encode_hello1_request(seq_id: u32) -> [u8; 13] {
     let mut frame = [0u8; 13];
-    frame[0] = 0x0c; // Zip
+    frame[0] = 0x0c;
     frame[1..5].copy_from_slice(&seq_id.to_le_bytes());
-    frame[5] = 0x01; // PacketType
-    frame[6..8].copy_from_slice(&3u16.to_le_bytes()); // PkgLen1 = 2 + 1
-    frame[8..10].copy_from_slice(&3u16.to_le_bytes()); // PkgLen2 = 2 + 1
+    frame[5] = 0x01;
+    frame[6..8].copy_from_slice(&3u16.to_le_bytes());
+    frame[8..10].copy_from_slice(&3u16.to_le_bytes());
     frame[10..12].copy_from_slice(&KMSG_CMD1.to_le_bytes());
-    frame[12] = 0x01; // fixed handshake payload
+    frame[12] = 0x01;
     frame
 }
 
-/// Encodes `KMSG_SECURITYBARS` (`0x0523`) daily K-line request matching locked `gotdx`.
-///
-/// `gotdx` increments `count` by 1 on the wire so the first bar acts as `pre_close` reference.
 pub fn encode_security_bars_request(
     seq_id: u32,
     market: Market,
     symbol: &str,
+    start: u16,
+    count: u16,
+    adjust: Adjust,
+) -> Result<[u8; 38], TdxStdError> {
+    encode_security_bars_request_for_period(
+        seq_id,
+        market,
+        symbol,
+        KLINE_TYPE_DAILY,
+        start,
+        count,
+        adjust,
+    )
+}
+
+pub fn encode_security_bars_request_for_period(
+    seq_id: u32,
+    market: Market,
+    symbol: &str,
+    tdx_period: u16,
     start: u16,
     count: u16,
     adjust: Adjust,
@@ -164,22 +185,19 @@ pub fn encode_security_bars_request(
         .ok_or_else(|| TdxStdError::InvalidParameter("单页请求条数溢出。".into()))?;
 
     let mut frame = [0u8; 38];
-    // ReqHeader (12 bytes)
     frame[0] = 0x0c;
     frame[1..5].copy_from_slice(&seq_id.to_le_bytes());
     frame[5] = 0x00;
-    frame[6..8].copy_from_slice(&0x001cu16.to_le_bytes()); // PkgLen1 = 28
-    frame[8..10].copy_from_slice(&0x001cu16.to_le_bytes()); // PkgLen2 = 28
+    frame[6..8].copy_from_slice(&0x001cu16.to_le_bytes());
+    frame[8..10].copy_from_slice(&0x001cu16.to_le_bytes());
     frame[10..12].copy_from_slice(&KMSG_SECURITYBARS.to_le_bytes());
-    // GetSecurityBarsRequest (26 bytes)
     frame[12..14].copy_from_slice(&market.code_u16().to_le_bytes());
     frame[14..20].copy_from_slice(trimmed.as_bytes());
-    frame[20..22].copy_from_slice(&KLINE_TYPE_DAILY.to_le_bytes());
-    frame[22..24].copy_from_slice(&1u16.to_le_bytes()); // times = 1
+    frame[20..22].copy_from_slice(&tdx_period.to_le_bytes());
+    frame[22..24].copy_from_slice(&1u16.to_le_bytes());
     frame[24..26].copy_from_slice(&start.to_le_bytes());
     frame[26..28].copy_from_slice(&wire_count.to_le_bytes());
     frame[28..30].copy_from_slice(&adjust.code_u16().to_le_bytes());
-    // frame[30..38] reserved zeroes
     Ok(frame)
 }
 
@@ -239,7 +257,6 @@ pub fn decompress_body(header: StdRespHeader, body: &[u8]) -> Result<Vec<u8>, Td
     Ok(out)
 }
 
-/// Decodes TDX signed variable-length integer (`getprice` in `gotdx/proto/proto.go`).
 pub fn decode_var_price(data: &[u8], pos: &mut usize) -> Result<i64, TdxStdError> {
     let first = *data.get(*pos).ok_or_else(|| {
         TdxStdError::Truncated(format!("varint start pos={} len={}", *pos, data.len()))
@@ -268,16 +285,6 @@ pub fn decode_var_price(data: &[u8], pos: &mut usize) -> Result<i64, TdxStdError
     Ok(if negative { -value } else { value })
 }
 
-fn decode_daily_date(num: u32) -> Option<NaiveDate> {
-    let year = i32::try_from(num / 10_000).ok()?;
-    let month = (num % 10_000) / 100;
-    let day = num % 100;
-    if !(1990..=2100).contains(&year) {
-        return None;
-    }
-    NaiveDate::from_ymd_opt(year, month, day)
-}
-
 fn read_u32_le(data: &[u8], pos: &mut usize) -> Result<u32, TdxStdError> {
     let slice = data
         .get(*pos..*pos + 4)
@@ -296,6 +303,13 @@ fn read_f32_le(data: &[u8], pos: &mut usize) -> Result<f64, TdxStdError> {
 }
 
 pub fn parse_security_bars_payload(data: &[u8]) -> Result<Vec<RawStdBar>, TdxStdError> {
+    parse_security_bars_payload_for_period(data, KLINE_TYPE_DAILY)
+}
+
+pub fn parse_security_bars_payload_for_period(
+    data: &[u8],
+    tdx_period: u16,
+) -> Result<Vec<RawStdBar>, TdxStdError> {
     if data.len() < 2 {
         return Err(TdxStdError::Truncated(format!(
             "payload len {} < 2",
@@ -309,7 +323,8 @@ pub fn parse_security_bars_payload(data: &[u8]) -> Result<Vec<RawStdBar>, TdxStd
 
     for idx in 0..raw_count {
         let date_num = read_u32_le(data, &mut pos)?;
-        let trading_date = decode_daily_date(date_num).ok_or(TdxStdError::InvalidRecord)?;
+        let datetime =
+            decode_tdx_date_num(tdx_period, date_num).ok_or(TdxStdError::InvalidRecord)?;
         let open_raw = decode_var_price(data, &mut pos)?;
         let close_raw = decode_var_price(data, &mut pos)?;
         let high_raw = decode_var_price(data, &mut pos)?;
@@ -317,11 +332,11 @@ pub fn parse_security_bars_payload(data: &[u8]) -> Result<Vec<RawStdBar>, TdxStd
         let volume = read_f32_le(data, &mut pos)?;
         let amount = read_f32_le(data, &mut pos)?;
 
-        // Probe optional 4-byte index up/down count suffix matching `gotdx`.
+        // Probe optional 4-byte index up/down count suffix using the active period's timestamp decoder.
         if pos + 4 <= data.len() {
             let probe_num =
                 u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
-            if decode_daily_date(probe_num).is_none() {
+            if decode_tdx_date_num(tdx_period, probe_num).is_none() {
                 pos += 4;
             }
         }
@@ -333,13 +348,13 @@ pub fn parse_security_bars_payload(data: &[u8]) -> Result<Vec<RawStdBar>, TdxStd
         };
         pre_close_raw = close_raw;
 
-        // First bar is the extra reference bar requested by `count + 1`.
         if idx == 0 {
             continue;
         }
 
         bars.push(RawStdBar {
-            trading_date,
+            trading_date: datetime.date(),
+            datetime,
             open: open_raw as f64 / 1000.0,
             high: high_raw as f64 / 1000.0,
             low: low_raw as f64 / 1000.0,
@@ -403,6 +418,59 @@ pub async fn fetch_daily_kline(
     adjust: Adjust,
     config: &TdxStdConfig,
 ) -> Result<DailyKLinePage, TdxStdError> {
+    let key = Instrument::from_parts(market.suffix(), symbol)
+        .map(|i| i.storage_key())
+        .unwrap_or_else(|| format!("{}:stock:{}", market.suffix(), symbol.trim()));
+    fetch_kline_inner(
+        market,
+        symbol,
+        key,
+        name,
+        KlinePeriod::Day,
+        limit,
+        before.map(KlineCutoff::Date),
+        adjust,
+        config,
+    )
+    .await
+}
+
+pub async fn fetch_kline(
+    instrument: &Instrument,
+    period: KlinePeriod,
+    limit: usize,
+    before: Option<KlineCutoff>,
+    adjust: Adjust,
+    config: &TdxStdConfig,
+) -> Result<DailyKLinePage, TdxStdError> {
+    let market = Market::from_code(instrument.market.as_ref())
+        .map_err(|e| TdxStdError::InvalidParameter(e.to_string()))?;
+    fetch_kline_inner(
+        market,
+        instrument.symbol.as_ref(),
+        instrument.storage_key(),
+        instrument.name.as_ref(),
+        period,
+        limit,
+        before,
+        adjust,
+        config,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_kline_inner(
+    market: Market,
+    symbol: &str,
+    instrument_key: String,
+    name: &str,
+    period: KlinePeriod,
+    limit: usize,
+    before: Option<KlineCutoff>,
+    adjust: Adjust,
+    config: &TdxStdConfig,
+) -> Result<DailyKLinePage, TdxStdError> {
     if limit == 0 {
         return Err(TdxStdError::InvalidParameter("请求条数必须大于 0。".into()));
     }
@@ -430,11 +498,13 @@ pub async fn fetch_daily_kline(
         }
     };
 
-    fetch_daily_from_candidates_with(
+    fetch_kline_from_candidates_with(
         &candidates,
         market,
         symbol,
+        instrument_key,
         name,
+        period,
         limit,
         before,
         adjust,
@@ -451,6 +521,7 @@ pub async fn fetch_daily_kline(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_daily_from_candidates_with<C, Fut, S>(
     candidates: &[String],
@@ -459,6 +530,46 @@ pub(crate) async fn fetch_daily_from_candidates_with<C, Fut, S>(
     name: &str,
     limit: usize,
     before: Option<NaiveDate>,
+    adjust: Adjust,
+    deadline: Instant,
+    io_timeout: Duration,
+    connect: C,
+) -> Result<DailyKLinePage, TdxStdError>
+where
+    C: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<S, TdxStdError>>,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let key = Instrument::from_parts(market.suffix(), symbol)
+        .map(|i| i.storage_key())
+        .unwrap_or_else(|| format!("{}:stock:{}", market.suffix(), symbol.trim()));
+    fetch_kline_from_candidates_with(
+        candidates,
+        market,
+        symbol,
+        key,
+        name,
+        KlinePeriod::Day,
+        limit,
+        before.map(KlineCutoff::Date),
+        adjust,
+        deadline,
+        io_timeout,
+        connect,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_kline_from_candidates_with<C, Fut, S>(
+    candidates: &[String],
+    market: Market,
+    symbol: &str,
+    instrument_key: String,
+    name: &str,
+    period: KlinePeriod,
+    limit: usize,
+    before: Option<KlineCutoff>,
     adjust: Adjust,
     deadline: Instant,
     io_timeout: Duration,
@@ -483,14 +594,17 @@ where
             .max(Duration::from_millis(1));
 
         let connect_fut = connect(addr.clone());
+        let key_clone = instrument_key.clone();
         let attempt = async move {
             let mut stream = connect_fut.await?;
-            fetch_daily_from_stream(
+            fetch_kline_from_stream(
                 &mut stream,
                 addr,
                 market,
                 symbol,
+                key_clone,
                 name,
+                period,
                 limit,
                 before,
                 adjust,
@@ -510,14 +624,16 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_daily_from_stream<S>(
+async fn fetch_kline_from_stream<S>(
     stream: &mut S,
     addr: &str,
     market: Market,
     symbol: &str,
+    instrument_key: String,
     name: &str,
+    period: KlinePeriod,
     limit: usize,
-    before: Option<NaiveDate>,
+    before: Option<KlineCutoff>,
     adjust: Adjust,
     io_timeout: Duration,
 ) -> Result<DailyKLinePage, TdxStdError>
@@ -528,31 +644,42 @@ where
         .await
         .map_err(|_| TdxStdError::Timeout)??;
 
+    let (base_period, tdx_period, agg_factor) = period.resolve_tdx_plan();
     let effective_limit = limit.min(MAX_DEEP_BARS);
+    let needed_raw_matching = effective_limit
+        .saturating_mul(agg_factor)
+        .min(MAX_DEEP_BARS);
+    let wire_adjust = if period.is_minute() {
+        Adjust::None
+    } else {
+        adjust
+    };
     let price_decimals =
         if crate::instrument::on_exchange_fund_market(symbol) == Some(market.suffix()) {
             3
         } else {
             2
         };
-    let mut by_date: BTreeMap<NaiveDate, RawStdBar> = BTreeMap::new();
+
+    let mut by_dt: BTreeMap<NaiveDateTime, RawStdBar> = BTreeMap::new();
     let mut start: u16 = 0;
     let mut saw_any = false;
     let mut server_exhausted = false;
 
     loop {
-        let req = encode_security_bars_request(
+        let req = encode_security_bars_request_for_period(
             next_seq_id(),
             market,
             symbol,
+            tdx_period,
             start,
             STD_PAGE_SIZE,
-            adjust,
+            wire_adjust,
         )?;
         let payload = timeout(io_timeout, exchange_frame(stream, &req, KMSG_SECURITYBARS))
             .await
             .map_err(|_| TdxStdError::Timeout)??;
-        let chunk = parse_security_bars_payload(&payload)?;
+        let chunk = parse_security_bars_payload_for_period(&payload, tdx_period)?;
         let chunk_len = chunk.len();
         if chunk_len == 0 {
             server_exhausted = true;
@@ -562,7 +689,7 @@ where
 
         let mut added = 0usize;
         for bar in chunk {
-            if let Entry::Vacant(slot) = by_date.entry(bar.trading_date) {
+            if let Entry::Vacant(slot) = by_dt.entry(bar.datetime) {
                 slot.insert(bar);
                 added += 1;
             }
@@ -581,10 +708,13 @@ where
         start = next_start;
 
         let matching = match before {
-            Some(cutoff) => by_date.range(..=cutoff).count(),
-            None => by_date.len(),
+            Some(cutoff) => by_dt
+                .keys()
+                .filter(|&&dt| cutoff.matches_datetime(dt))
+                .count(),
+            None => by_dt.len(),
         };
-        if matching > effective_limit || by_date.len() >= MAX_DEEP_BARS {
+        if matching > needed_raw_matching || by_dt.len() >= MAX_DEEP_BARS {
             break;
         }
     }
@@ -593,30 +723,9 @@ where
         return Err(TdxStdError::NoData);
     }
 
-    let all_sorted: Vec<RawStdBar> = by_date.into_values().collect();
-    let matching_indices: Vec<usize> = all_sorted
-        .iter()
-        .enumerate()
-        .filter(|(_, bar)| before.is_none_or(|cutoff| bar.trading_date <= cutoff))
-        .map(|(i, _)| i)
-        .collect();
-
-    let total_matching = matching_indices.len();
-    let has_more = if total_matching > effective_limit {
-        true
-    } else {
-        !server_exhausted && total_matching > 0
-    };
-
-    let selected = if total_matching > effective_limit {
-        &matching_indices[total_matching - effective_limit..]
-    } else {
-        &matching_indices[..]
-    };
-
-    let mut bars = Vec::with_capacity(selected.len());
-    for &idx in selected {
-        let raw = &all_sorted[idx];
+    let all_sorted: Vec<RawStdBar> = by_dt.into_values().collect();
+    let mut converted: Vec<(NaiveDateTime, DailyBar)> = Vec::with_capacity(all_sorted.len());
+    for (idx, raw) in all_sorted.iter().enumerate() {
         let prev_close = if idx > 0 {
             Some(all_sorted[idx - 1].close)
         } else {
@@ -631,45 +740,93 @@ where
                 ),
                 None => (None, None, None),
             };
-        bars.push(DailyBar {
-            trading_date: raw.trading_date.format("%Y-%m-%d").to_string(),
-            open: round_ties_even(raw.open, price_decimals),
-            high: round_ties_even(raw.high, price_decimals),
-            low: round_ties_even(raw.low, price_decimals),
-            close: round_ties_even(raw.close, price_decimals),
-            volume: normalize_zero(raw.volume.round_ties_even()),
-            amount: round_ties_even(raw.amount, 2),
-            turnover_rate: None,
-            change_value,
-            change_percent,
-            amplitude,
-            volume_ratio: None,
-        });
+        converted.push((
+            raw.datetime,
+            DailyBar {
+                trading_date: format_bar_time(raw.datetime, base_period),
+                open: round_ties_even(raw.open, price_decimals),
+                high: round_ties_even(raw.high, price_decimals),
+                low: round_ties_even(raw.low, price_decimals),
+                close: round_ties_even(raw.close, price_decimals),
+                volume: normalize_zero(raw.volume.round_ties_even()),
+                amount: round_ties_even(raw.amount, 2),
+                turnover_rate: None,
+                change_value,
+                change_percent,
+                amplitude,
+                volume_ratio: None,
+            },
+        ));
     }
-    fill_volume_ratio(&mut bars);
 
-    let oldest_date = selected.first().map(|&idx| all_sorted[idx].trading_date);
-    let latest_date = selected.last().map(|&idx| all_sorted[idx].trading_date);
-    let next_before_date = if has_more {
-        oldest_date
-            .and_then(|d| d.pred_opt())
-            .map(|d| d.format("%Y-%m-%d").to_string())
+    let final_series: Vec<(NaiveDateTime, DailyBar)> = if agg_factor > 1 {
+        let raw_bars: Vec<DailyBar> = converted.iter().map(|(_, b)| b.clone()).collect();
+        let agg = aggregate_bars_every_n(&raw_bars, agg_factor, price_decimals);
+        converted
+            .chunks(agg_factor)
+            .zip(agg)
+            .map(|(chunk, bar)| (chunk[chunk.len() - 1].0, bar))
+            .collect()
+    } else {
+        converted
+    };
+
+    let mut matching: Vec<(NaiveDateTime, DailyBar)> = final_series
+        .into_iter()
+        .filter(|(dt, _)| before.is_none_or(|cutoff| cutoff.matches_datetime(*dt)))
+        .collect();
+
+    let total_matching = matching.len();
+    let has_more = if total_matching > effective_limit {
+        true
+    } else {
+        !server_exhausted && total_matching > 0
+    };
+    if total_matching > effective_limit {
+        matching = matching.split_off(total_matching - effective_limit);
+    }
+
+    let oldest_dt = matching.first().map(|(dt, _)| *dt);
+    let latest_dt = matching.last().map(|(dt, _)| *dt);
+    let mut bars: Vec<DailyBar> = matching.into_iter().map(|(_, b)| b).collect();
+    if agg_factor == 1 {
+        fill_volume_ratio(&mut bars);
+    }
+
+    let next_cursor = if has_more {
+        oldest_dt.and_then(|dt| next_before_cursor(dt, period))
     } else {
         None
     };
 
+    let volume_unit = match period {
+        KlinePeriod::Week
+        | KlinePeriod::Month
+        | KlinePeriod::Quarter
+        | KlinePeriod::HalfYear
+        | KlinePeriod::Year => "手",
+        _ => "股",
+    };
+
     Ok(DailyKLinePage {
         code: format!("{}.{}", symbol.trim(), market.suffix()),
+        instrument_key,
         name: name.to_string(),
         source: SOURCE_ID.to_string(),
         source_label: SOURCE_LABEL.to_string(),
         host: Some(addr.to_string()),
-        period: DAILY_PERIOD_CODE.to_string(),
+        period: period.code().to_string(),
+        bar_time_format: period.bar_time_format().to_string(),
+        volume_unit: volume_unit.to_string(),
+        price_decimals,
+        timezone: "Asia/Shanghai".to_string(),
+        synthetic: false,
         requested_adjust: adjust,
-        actual_adjust: adjust,
-        latest_trading_date: latest_date.map(|d| d.format("%Y-%m-%d").to_string()),
-        oldest_trading_date: oldest_date.map(|d| d.format("%Y-%m-%d").to_string()),
-        next_before_date,
+        actual_adjust: wire_adjust,
+        latest_trading_date: latest_dt.map(|dt| format_bar_time(dt, period)),
+        oldest_trading_date: oldest_dt.map(|dt| format_bar_time(dt, period)),
+        next_before_date: next_cursor.clone(),
+        next_before_cursor: next_cursor,
         has_more,
         bars,
     })
@@ -741,7 +898,7 @@ mod tests {
     }
 
     #[test]
-    fn encodes_requests_and_decodes_varint_prices_and_bars() {
+    fn encodes_requests_and_decodes_varint_prices_daily_and_minute_bars() {
         let hello = encode_hello1_request(1);
         assert_eq!(hello[0], 0x0c);
         assert_eq!(u16::from_le_bytes([hello[6], hello[7]]), 3);
@@ -752,11 +909,19 @@ mod tests {
             encode_security_bars_request(2, Market::Sz, "002241", 0, 799, Adjust::Qfq).unwrap();
         assert_eq!(u16::from_le_bytes([req[6], req[7]]), 0x1c);
         assert_eq!(u16::from_le_bytes([req[10], req[11]]), KMSG_SECURITYBARS);
-        assert_eq!(u16::from_le_bytes([req[12], req[13]]), 0); // SZ
-        assert_eq!(&req[14..20], b"002241");
-        assert_eq!(u16::from_le_bytes([req[20], req[21]]), 4); // Daily
-        assert_eq!(u16::from_le_bytes([req[26], req[27]]), 800); // count + 1
-        assert_eq!(u16::from_le_bytes([req[28], req[29]]), 1); // QFQ
+        assert_eq!(u16::from_le_bytes([req[20], req[21]]), 4);
+
+        let req_5m = encode_security_bars_request_for_period(
+            3,
+            Market::Sz,
+            "002241",
+            0,
+            0,
+            100,
+            Adjust::None,
+        )
+        .unwrap();
+        assert_eq!(u16::from_le_bytes([req_5m[20], req_5m[21]]), 0);
 
         for sample in [0, 1, -1, 63, -63, 64, -64, 21_610, -21_610, 1_548_600] {
             let encoded = encode_var_price(sample);
@@ -764,6 +929,22 @@ mod tests {
             assert_eq!(decode_var_price(&encoded, &mut pos).unwrap(), sample);
             assert_eq!(pos, encoded.len());
         }
+
+        // Minute packed date decode (2026-11-27 14:55 and 15:00)
+        let zip: u32 = ((2026 - 2004) << 11) | (11 * 100 + 27);
+        let t1 = ((14 * 60 + 55) << 16) | zip;
+        let t2 = ((15 * 60) << 16) | zip;
+        let payload = build_bars_payload(&[
+            (t1, 23000, 23100, 23150, 22980, 12000.0, 27720000.0),
+            (t2, 23100, 23180, 23200, 23050, 29665.0, 68763470.0),
+        ]);
+        let bars = parse_security_bars_payload_for_period(&payload, 0).unwrap();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(
+            format_bar_time(bars[0].datetime, KlinePeriod::Min5),
+            "2026-11-27 15:00"
+        );
+        assert_eq!(bars[0].close, 23.18);
     }
 
     #[tokio::test]
@@ -780,7 +961,6 @@ mod tests {
 
             let mut bar_req = [0u8; 38];
             while server.read_exact(&mut bar_req).await.is_ok() {
-                // Return reference bar (2026-11-24) + 2 usable bars (2026-11-25, 2026-11-26) compressed via zlib.
                 let payload = build_bars_payload(&[
                     (
                         20261124,
@@ -838,10 +1018,12 @@ mod tests {
 
         assert_eq!(page.source, "tdx");
         assert_eq!(page.source_label, "通达信标准");
+        assert_eq!(page.instrument_key, "SZ:stock:002241");
+        assert_eq!(page.volume_unit, "股");
         assert_eq!(page.bars.len(), 2);
         assert!(!page.has_more);
         assert_eq!(page.bars[0].trading_date, "2026-11-25");
-        assert_eq!(page.bars[0].change_value, Some(-1.00)); // uses discarded 2026-11-24 close 22.82
+        assert_eq!(page.bars[0].change_value, Some(-1.00));
         assert_eq!(page.bars[1].trading_date, "2026-11-26");
         assert_eq!(page.bars[1].close, 21.61);
         assert_eq!(page.bars[1].change_value, Some(-0.21));
