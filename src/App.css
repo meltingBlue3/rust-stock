@@ -1836,7 +1836,7 @@ input:focus-visible {
 }
 
 .alert-modal-card {
-  width: min(560px, 100%);
+  width: min(680px, 100%);
 }
 
 .close-modal-card {
@@ -1879,7 +1879,7 @@ input:focus-visible {
 
 .alert-form-grid {
   display: grid;
-  grid-template-columns: 1.35fr 0.8fr 1.15fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0.55fr) minmax(0, 1fr);
   gap: 10px;
 }
 
@@ -1897,6 +1897,7 @@ input:focus-visible {
 
 .field-row input,
 .field-row select {
+  width: 100%;
   height: 32px;
   padding: 0 9px;
   border: 1px solid var(--border);
@@ -2115,9 +2116,9 @@ input:focus-visible {
   font-size: 13px;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 700px) {
   .alert-form-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
