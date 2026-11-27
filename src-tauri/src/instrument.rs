@@ -16,13 +16,17 @@ pub(crate) const SAMPLE: Instrument = Instrument {
 };
 
 impl Instrument {
+    pub fn ts_code(self) -> String {
+        format!("{}.{}", self.symbol, self.market)
+    }
+
     pub fn tencent_code(self) -> String {
         format!("{}{}", self.market.to_ascii_lowercase(), self.symbol)
     }
 
     pub fn lookup(input: &str) -> Result<Self, String> {
         let input = input.trim();
-        let ts_code = format!("{}.{}", SAMPLE.symbol, SAMPLE.market);
+        let ts_code = SAMPLE.ts_code();
         if input == SAMPLE.name
             || [SAMPLE.symbol, &ts_code, &SAMPLE.tencent_code(), "gegf"]
                 .iter()

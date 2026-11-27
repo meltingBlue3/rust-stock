@@ -1,0 +1,1420 @@
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    ops::AsyncFnMut,
+    time::{Duration, Instant},
+};
+
+use chrono::NaiveDate;
+use encoding_rs::GB18030;
+use flate2::read::ZlibDecoder;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    task::JoinSet,
+    time::timeout,
+};
+
+pub const SOURCE_ID: &str = "tdx-mac";
+pub const SOURCE_LABEL: &str = "通达信 MAC";
+pub const DAILY_PERIOD_CODE: &str = "101";
+pub const DEFAULT_INITIAL_LIMIT: usize = 800;
+pub const DEFAULT_PAGE_LIMIT: usize = 400;
+
+/// Built-in TDX MAC main hosts from locked gotdx (`v0.0.0-20261104115407-efb26be10d62`).
+pub const MAC_HOSTS: &[(&str, &str)] = &[
+    ("行情主站1", "121.36.248.138:7709"),
+    ("行情主站2", "123.60.47.136:7709"),
+    ("行情主站3", "121.37.207.165:7709"),
+];
+
+const KMSG_MACSYMBOLBARS: u16 = 0x122e;
+const KLINE_TYPE_DAILY: u16 = 4;
+const MAC_REQUEST_PAGE_SIZE: u16 = 700;
+const MAX_DEEP_BARS: usize = 8000;
+const REQUEST_FRAME_BYTES: usize = 58;
+const REQUEST_BODY_BYTES: u16 = 48;
+const RESPONSE_HEADER_BYTES: usize = 16;
+const PAYLOAD_HEADER_BYTES: usize = 33;
+const BAR_RECORD_BYTES: usize = 36;
+const SUMMARY_BYTES: usize = 120;
+const MAX_MESSAGE_BYTES: usize = 1 << 15;
+const MAX_UNZIP_RATIO: usize = 8;
+const MAX_UNZIP_BYTES: usize = MAX_MESSAGE_BYTES * MAX_UNZIP_RATIO;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const IO_TIMEOUT: Duration = Duration::from_secs(8);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Market {
+    Sz = 0,
+    Sh = 1,
+    Bj = 2,
+}
+
+impl Market {
+    pub fn code_u16(self) -> u16 {
+        self as u16
+    }
+
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Sz => "SZ",
+            Self::Sh => "SH",
+            Self::Bj => "BJ",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Result<Self, MacError> {
+        match code.trim().to_ascii_uppercase().as_str() {
+            "SZ" => Ok(Self::Sz),
+            "SH" | "SS" => Ok(Self::Sh),
+            "BJ" => Ok(Self::Bj),
+            other => Err(MacError::UnsupportedMarket(other.to_string())),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Adjust {
+    None = 0,
+    Qfq = 1,
+    Hfq = 2,
+}
+
+impl Adjust {
+    pub fn code_u16(self) -> u16 {
+        self as u16
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Qfq => "qfq",
+            Self::Hfq => "hfq",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "不复权",
+            Self::Qfq => "前复权",
+            Self::Hfq => "后复权",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MacClientConfig {
+    pub hosts: Vec<String>,
+    pub probe_timeout: Duration,
+    pub io_timeout: Duration,
+    pub request_timeout: Duration,
+}
+
+impl Default for MacClientConfig {
+    fn default() -> Self {
+        Self {
+            hosts: MAC_HOSTS
+                .iter()
+                .map(|(_, addr)| (*addr).to_string())
+                .collect(),
+            probe_timeout: PROBE_TIMEOUT,
+            io_timeout: IO_TIMEOUT,
+            request_timeout: REQUEST_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacSymbolBarsRequest {
+    pub market: Market,
+    pub symbol: String,
+    pub period: u16,
+    pub times: u16,
+    pub start: u32,
+    pub count: u16,
+    pub adjust: Adjust,
+}
+
+impl MacSymbolBarsRequest {
+    pub fn daily(market: Market, symbol: impl Into<String>, start: u32, count: u16, adjust: Adjust) -> Self {
+        Self {
+            market,
+            symbol: symbol.into(),
+            period: KLINE_TYPE_DAILY,
+            times: 1,
+            start,
+            count,
+            adjust,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResponseHeader {
+    pub i1: u32,
+    pub i2: u8,
+    pub seq_id: u32,
+    pub i3: u8,
+    pub method: u16,
+    pub zip_size: u16,
+    pub unzip_size: u16,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawMacBar {
+    pub trading_date: NaiveDate,
+    pub raw_ymd: u32,
+    pub raw_seconds: u32,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub amount: f64,
+    pub volume: f64,
+    pub float_shares: f64,
+    pub pre_close: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MacSymbolBarsReply {
+    pub market: u16,
+    pub code: String,
+    pub period: u8,
+    pub start: u32,
+    pub name: String,
+    pub decimal: u8,
+    pub bars: Vec<RawMacBar>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyBar {
+    pub trading_date: String,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+    pub amount: f64,
+    pub turnover_rate: Option<f64>,
+    pub change_value: Option<f64>,
+    pub change_percent: Option<f64>,
+    pub amplitude: Option<f64>,
+    pub volume_ratio: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyKLinePage {
+    pub code: String,
+    pub name: String,
+    pub source: String,
+    pub source_label: String,
+    pub host: Option<String>,
+    pub period: String,
+    pub requested_adjust: Adjust,
+    pub actual_adjust: Adjust,
+    pub latest_trading_date: Option<String>,
+    pub oldest_trading_date: Option<String>,
+    pub next_before_date: Option<String>,
+    pub has_more: bool,
+    pub bars: Vec<DailyBar>,
+}
+
+#[derive(Debug, Error, PartialEq)]
+pub enum MacError {
+    #[error("通达信 MAC 主站不支持市场「{0}」。")]
+    UnsupportedMarket(String),
+    #[error("无效的通达信 MAC 查询参数：{0}")]
+    InvalidParameter(String),
+    #[error("无效的截止日期「{0}」，请使用 YYYY-MM-DD 或 YYYYMMDD 格式。")]
+    InvalidDate(String),
+    #[error("通达信 MAC 请求超时。")]
+    Timeout,
+    #[error("连接通达信 MAC 主站失败（{0}）。")]
+    Connect(String),
+    #[error("通达信 MAC 网络读写失败（{0}）。")]
+    Io(String),
+    #[error("通达信 MAC 返回了不匹配的命令码（期望 0x{expected:04x}，实际 0x{actual:04x}）。")]
+    WrongMethod { expected: u16, actual: u16 },
+    #[error("通达信 MAC 响应帧超出安全大小上限。")]
+    FrameTooLarge,
+    #[error("通达信 MAC 响应解压失败（{0}）。")]
+    Decompress(String),
+    #[error("通达信 MAC 响应数据不完整。")]
+    Truncated,
+    #[error("通达信 MAC 返回了错误的标的（期望市场 {expected_market} 代码 {expected_symbol}，实际市场 {actual_market} 代码 {actual_symbol}）。")]
+    WrongInstrument {
+        expected_market: u16,
+        expected_symbol: String,
+        actual_market: u16,
+        actual_symbol: String,
+    },
+    #[error("通达信 MAC 返回了异常的 K 线记录。")]
+    InvalidRecord,
+    #[error("通达信 MAC 未返回该标的的日 K 数据。")]
+    NoData,
+}
+
+/// Encodes a `KMSG_MACSYMBOLBARS` (`0x122e`) request frame matching locked `gotdx`.
+///
+/// `gotdx` increments `Count` by 1 on the wire so the first returned bar acts as the
+/// previous-close reference for the first usable bar and is discarded during parsing.
+pub fn encode_symbol_bars_request(
+    request: &MacSymbolBarsRequest,
+) -> Result<[u8; REQUEST_FRAME_BYTES], MacError> {
+    let symbol = request.symbol.trim();
+    if symbol.is_empty() || !symbol.is_ascii() || symbol.len() > 22 {
+        return Err(MacError::InvalidParameter(format!(
+            "标的代码「{}」长度须为 1..=22 字节的 ASCII 字符。",
+            request.symbol
+        )));
+    }
+    let wire_count = request
+        .count
+        .checked_add(1)
+        .ok_or_else(|| MacError::InvalidParameter("单页请求条数溢出。".into()))?;
+    let times = if request.times == 0 { 1 } else { request.times };
+
+    let mut frame = [0u8; REQUEST_FRAME_BYTES];
+    // exReqHeader (10 bytes): head=0x01, customize=0, packet_type=0x01, len1=48, len2=48.
+    frame[0] = 0x01;
+    frame[5] = 0x01;
+    frame[6..8].copy_from_slice(&REQUEST_BODY_BYTES.to_le_bytes());
+    frame[8..10].copy_from_slice(&REQUEST_BODY_BYTES.to_le_bytes());
+    // Method (2 bytes): 0x122e.
+    frame[10..12].copy_from_slice(&KMSG_MACSYMBOLBARS.to_le_bytes());
+    // MACSymbolBarsRequest payload (46 bytes).
+    frame[12..14].copy_from_slice(&request.market.code_u16().to_le_bytes());
+    frame[14..14 + symbol.len()].copy_from_slice(symbol.as_bytes());
+    frame[36..38].copy_from_slice(&request.period.to_le_bytes());
+    frame[38..40].copy_from_slice(&times.to_le_bytes());
+    frame[40..44].copy_from_slice(&request.start.to_le_bytes());
+    frame[44..46].copy_from_slice(&wire_count.to_le_bytes());
+    frame[46..48].copy_from_slice(&request.adjust.code_u16().to_le_bytes());
+    // Protocol default flags matching gotdx: Flag1=1, Flag2=1, Flag3=0, Flag4=1.
+    frame[48] = 1;
+    frame[49] = 1;
+    frame[50] = 0;
+    frame[51] = 1;
+    Ok(frame)
+}
+
+pub fn decode_response_header(bytes: &[u8]) -> Result<ResponseHeader, MacError> {
+    if bytes.len() < RESPONSE_HEADER_BYTES {
+        return Err(MacError::Truncated);
+    }
+    let header = ResponseHeader {
+        i1: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        i2: bytes[4],
+        seq_id: u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]),
+        i3: bytes[9],
+        method: u16::from_le_bytes([bytes[10], bytes[11]]),
+        zip_size: u16::from_le_bytes([bytes[12], bytes[13]]),
+        unzip_size: u16::from_le_bytes([bytes[14], bytes[15]]),
+    };
+    if header.method != KMSG_MACSYMBOLBARS {
+        return Err(MacError::WrongMethod {
+            expected: KMSG_MACSYMBOLBARS,
+            actual: header.method,
+        });
+    }
+    if usize::from(header.zip_size) > MAX_MESSAGE_BYTES {
+        return Err(MacError::FrameTooLarge);
+    }
+    if header.zip_size != header.unzip_size && usize::from(header.unzip_size) > MAX_UNZIP_BYTES {
+        return Err(MacError::FrameTooLarge);
+    }
+    Ok(header)
+}
+
+pub fn decompress_body(header: ResponseHeader, body: &[u8]) -> Result<Vec<u8>, MacError> {
+    if body.len() != usize::from(header.zip_size) {
+        return Err(MacError::Truncated);
+    }
+    if header.zip_size == header.unzip_size {
+        return Ok(body.to_vec());
+    }
+    let mut decoder = ZlibDecoder::new(body).take((MAX_UNZIP_BYTES + 1) as u64);
+    let mut out = Vec::with_capacity(usize::from(header.unzip_size));
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|error| MacError::Decompress(error.to_string()))?;
+    if out.len() > MAX_UNZIP_BYTES {
+        return Err(MacError::FrameTooLarge);
+    }
+    Ok(out)
+}
+
+/// Decodes a complete raw MAC TCP response frame (`16-byte RespHeader + zip_size body`).
+pub fn decode_raw_frame(
+    frame: &[u8],
+    expected_market: Market,
+    expected_symbol: &str,
+) -> Result<MacSymbolBarsReply, MacError> {
+    let header = decode_response_header(frame)?;
+    let expected_len = RESPONSE_HEADER_BYTES + usize::from(header.zip_size);
+    if frame.len() < expected_len {
+        return Err(MacError::Truncated);
+    }
+    let body = &frame[RESPONSE_HEADER_BYTES..expected_len];
+    let payload = decompress_body(header, body)?;
+    parse_symbol_bars_payload(&payload, expected_market, expected_symbol)
+}
+
+pub fn parse_symbol_bars_payload(
+    data: &[u8],
+    expected_market: Market,
+    expected_symbol: &str,
+) -> Result<MacSymbolBarsReply, MacError> {
+    if data.len() < PAYLOAD_HEADER_BYTES {
+        return Err(MacError::Truncated);
+    }
+    let market = u16::from_le_bytes([data[0], data[1]]);
+    let code = decode_gbk_field(&data[2..14]);
+    let period = data[24];
+    let raw_count = u16::from_le_bytes([data[27], data[28]]);
+    let start = u32::from_le_bytes([data[29], data[30], data[31], data[32]]);
+
+    if raw_count > 0 || !code.is_empty() {
+        if market != expected_market.code_u16() || !code.eq_ignore_ascii_case(expected_symbol) {
+            return Err(MacError::WrongInstrument {
+                expected_market: expected_market.code_u16(),
+                expected_symbol: expected_symbol.to_string(),
+                actual_market: market,
+                actual_symbol: code,
+            });
+        }
+    }
+
+    let records_bytes = usize::from(raw_count) * BAR_RECORD_BYTES;
+    if PAYLOAD_HEADER_BYTES + records_bytes > data.len() {
+        return Err(MacError::Truncated);
+    }
+
+    let mut pos = PAYLOAD_HEADER_BYTES;
+    let mut prev_close: Option<f64> = None;
+    let mut bars = Vec::with_capacity(usize::from(raw_count).saturating_sub(1));
+
+    for idx in 0..raw_count {
+        let raw_ymd = read_u32_le(data, pos)?;
+        let raw_seconds = read_u32_le(data, pos + 4)?;
+        let trading_date = parse_packed_ymd(raw_ymd)?;
+        let open = read_f32_as_f64_le(data, pos + 8)?;
+        let high = read_f32_as_f64_le(data, pos + 12)?;
+        let low = read_f32_as_f64_le(data, pos + 16)?;
+        let close = read_f32_as_f64_le(data, pos + 20)?;
+        let amount = read_f32_as_f64_le(data, pos + 24)?;
+        let volume = read_f32_as_f64_le(data, pos + 28)?;
+        let float_shares = read_f32_as_f64_le(data, pos + 32)?;
+        pos += BAR_RECORD_BYTES;
+
+        let bar_pre_close = prev_close;
+        prev_close = Some(close);
+        // The first returned bar is the extra reference bar requested by `count + 1`.
+        if idx == 0 {
+            continue;
+        }
+        bars.push(RawMacBar {
+            trading_date,
+            raw_ymd,
+            raw_seconds,
+            open,
+            high,
+            low,
+            close,
+            amount,
+            volume,
+            float_shares,
+            pre_close: bar_pre_close,
+        });
+    }
+
+    let (name, decimal) = if pos + SUMMARY_BYTES <= data.len() {
+        let name = decode_gbk_field(&data[pos..pos + 44]);
+        let raw_decimal = data[pos + 44];
+        let decimal = if (1..=6).contains(&raw_decimal) {
+            raw_decimal
+        } else {
+            2
+        };
+        (name, decimal)
+    } else {
+        (String::new(), 2)
+    };
+
+    Ok(MacSymbolBarsReply {
+        market,
+        code,
+        period,
+        start,
+        name,
+        decimal,
+        bars,
+    })
+}
+
+/// Parses daily cutoff date strings (`YYYY-MM-DD`, `YYYYMMDD`, or timestamp forms with date prefix).
+pub fn parse_cutoff_date(input: &str) -> Result<NaiveDate, MacError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(MacError::InvalidDate(input.to_string()));
+    }
+    if trimmed.len() >= 10
+        && trimmed.as_bytes()[4] == b'-'
+        && trimmed.as_bytes()[7] == b'-'
+    {
+        return NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d")
+            .map_err(|_| MacError::InvalidDate(input.to_string()));
+    }
+    if (trimmed.len() == 8 || trimmed.len() == 14) && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return NaiveDate::parse_from_str(&trimmed[..8], "%Y%m%d")
+            .map_err(|_| MacError::InvalidDate(input.to_string()));
+    }
+    Err(MacError::InvalidDate(input.to_string()))
+}
+
+pub async fn exchange_symbol_bars<S>(
+    stream: &mut S,
+    request: &MacSymbolBarsRequest,
+) -> Result<MacSymbolBarsReply, MacError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let req_bytes = encode_symbol_bars_request(request)?;
+    stream
+        .write_all(&req_bytes)
+        .await
+        .map_err(|error| MacError::Io(error.to_string()))?;
+
+    let mut header_bytes = [0u8; RESPONSE_HEADER_BYTES];
+    stream
+        .read_exact(&mut header_bytes)
+        .await
+        .map_err(|error| MacError::Io(error.to_string()))?;
+    let header = decode_response_header(&header_bytes)?;
+
+    let mut body = vec![0u8; usize::from(header.zip_size)];
+    stream
+        .read_exact(&mut body)
+        .await
+        .map_err(|error| MacError::Io(error.to_string()))?;
+
+    let payload = decompress_body(header, &body)?;
+    parse_symbol_bars_payload(&payload, request.market, &request.symbol)
+}
+
+/// Paginates daily MAC bars backwards from newest (`start = 0`), advancing `start` by each
+/// page's actual returned bar count (typically 699 rather than 700) to match legacy `go-stock`
+/// without gaps or duplicates.
+pub async fn paginate_daily_bars<F>(
+    market: Market,
+    symbol: &str,
+    adjust: Adjust,
+    limit: usize,
+    before: Option<NaiveDate>,
+    host: Option<String>,
+    mut fetch_chunk: F,
+) -> Result<DailyKLinePage, MacError>
+where
+    F: AsyncFnMut(u32, u16) -> Result<MacSymbolBarsReply, MacError>,
+{
+    if limit == 0 {
+        return Err(MacError::InvalidParameter("请求条数必须大于 0。".into()));
+    }
+    let effective_limit = limit.min(MAX_DEEP_BARS);
+
+    let mut by_date: BTreeMap<NaiveDate, RawMacBar> = BTreeMap::new();
+    let mut offset: u32 = 0;
+    let mut name = String::new();
+    let mut decimal: u8 = 2;
+    let mut saw_any_bar = false;
+    let mut server_exhausted = false;
+
+    loop {
+        let reply = fetch_chunk(offset, MAC_REQUEST_PAGE_SIZE).await?;
+        if name.is_empty() && !reply.name.is_empty() {
+            name = reply.name;
+        }
+        if (1..=6).contains(&reply.decimal) {
+            decimal = reply.decimal;
+        }
+
+        let page_len = reply.bars.len();
+        if page_len == 0 {
+            server_exhausted = true;
+            break;
+        }
+        saw_any_bar = true;
+
+        let mut added = 0usize;
+        for bar in reply.bars {
+            if !by_date.contains_key(&bar.trading_date) {
+                by_date.insert(bar.trading_date, bar);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            server_exhausted = true;
+            break;
+        }
+
+        offset = offset.saturating_add(page_len as u32);
+
+        let matching = match before {
+            Some(cutoff) => by_date.range(..=cutoff).count(),
+            None => by_date.len(),
+        };
+        if matching > effective_limit || by_date.len() >= MAX_DEEP_BARS {
+            break;
+        }
+    }
+
+    if !saw_any_bar {
+        return Err(MacError::NoData);
+    }
+
+    let all_sorted: Vec<RawMacBar> = by_date.into_values().collect();
+    let matching_indices: Vec<usize> = all_sorted
+        .iter()
+        .enumerate()
+        .filter(|(_, bar)| before.is_none_or(|cutoff| bar.trading_date <= cutoff))
+        .map(|(index, _)| index)
+        .collect();
+
+    let total_matching = matching_indices.len();
+    let has_more = if total_matching > effective_limit {
+        true
+    } else {
+        !server_exhausted && total_matching > 0
+    };
+
+    let selected_indices = if total_matching > effective_limit {
+        &matching_indices[total_matching - effective_limit..]
+    } else {
+        &matching_indices[..]
+    };
+
+    let mut bars = Vec::with_capacity(selected_indices.len());
+    for &idx in selected_indices {
+        let raw = &all_sorted[idx];
+        let prev_close = if idx > 0 {
+            Some(all_sorted[idx - 1].close)
+        } else {
+            raw.pre_close
+        };
+        bars.push(convert_bar(raw, prev_close, decimal));
+    }
+    fill_volume_ratio(&mut bars);
+
+    let oldest_date = selected_indices.first().map(|&idx| all_sorted[idx].trading_date);
+    let latest_date = selected_indices.last().map(|&idx| all_sorted[idx].trading_date);
+    let next_before_date = if has_more {
+        oldest_date
+            .and_then(|date| date.pred_opt())
+            .map(|date| date.format("%Y-%m-%d").to_string())
+    } else {
+        None
+    };
+
+    Ok(DailyKLinePage {
+        code: format!("{}.{}", symbol.trim(), market.suffix()),
+        name,
+        source: SOURCE_ID.to_string(),
+        source_label: SOURCE_LABEL.to_string(),
+        host,
+        period: DAILY_PERIOD_CODE.to_string(),
+        requested_adjust: adjust,
+        actual_adjust: adjust,
+        latest_trading_date: latest_date.map(|date| date.format("%Y-%m-%d").to_string()),
+        oldest_trading_date: oldest_date.map(|date| date.format("%Y-%m-%d").to_string()),
+        next_before_date,
+        has_more,
+        bars,
+    })
+}
+
+pub async fn probe_reachable_hosts(hosts: &[String], probe_timeout: Duration) -> Vec<String> {
+    let mut set = JoinSet::new();
+    for addr in hosts {
+        let addr = addr.clone();
+        set.spawn(async move {
+            let started = Instant::now();
+            match timeout(probe_timeout, TcpStream::connect(&addr)).await {
+                Ok(Ok(stream)) => {
+                    drop(stream);
+                    Some((started.elapsed(), addr))
+                }
+                _ => None,
+            }
+        });
+    }
+
+    let mut reachable = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some(item)) = joined {
+            reachable.push(item);
+        }
+    }
+    reachable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    reachable.into_iter().map(|(_, addr)| addr).collect()
+}
+
+pub async fn fetch_daily_kline(
+    market: Market,
+    symbol: &str,
+    limit: usize,
+    adjust: Adjust,
+    config: &MacClientConfig,
+) -> Result<DailyKLinePage, MacError> {
+    fetch_daily_kline_inner(market, symbol, limit, None, adjust, config).await
+}
+
+pub async fn fetch_daily_kline_before(
+    market: Market,
+    symbol: &str,
+    limit: usize,
+    before: &str,
+    adjust: Adjust,
+    config: &MacClientConfig,
+) -> Result<DailyKLinePage, MacError> {
+    let cutoff = parse_cutoff_date(before)?;
+    fetch_daily_kline_inner(market, symbol, limit, Some(cutoff), adjust, config).await
+}
+
+async fn fetch_daily_kline_inner(
+    market: Market,
+    symbol: &str,
+    limit: usize,
+    before: Option<NaiveDate>,
+    adjust: Adjust,
+    config: &MacClientConfig,
+) -> Result<DailyKLinePage, MacError> {
+    if limit == 0 {
+        return Err(MacError::InvalidParameter("请求条数必须大于 0。".into()));
+    }
+    if config.hosts.is_empty() {
+        return Err(MacError::Connect("未配置通达信 MAC 主站地址。".into()));
+    }
+
+    let fut = async {
+        let mut candidates = probe_reachable_hosts(&config.hosts, config.probe_timeout).await;
+        if candidates.is_empty() {
+            candidates = config.hosts.iter().take(3).cloned().collect();
+        }
+
+        let mut last_error: Option<MacError> = None;
+        for addr in candidates {
+            match fetch_daily_from_host(&addr, market, symbol, limit, before, adjust, config.io_timeout).await {
+                Ok(page) => return Ok(page),
+                Err(error) => {
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| MacError::Connect("无可用的通达信 MAC 主站。".into())))
+    };
+
+    timeout(config.request_timeout, fut)
+        .await
+        .map_err(|_| MacError::Timeout)?
+}
+
+async fn fetch_daily_from_host(
+    addr: &str,
+    market: Market,
+    symbol: &str,
+    limit: usize,
+    before: Option<NaiveDate>,
+    adjust: Adjust,
+    io_timeout: Duration,
+) -> Result<DailyKLinePage, MacError> {
+    let mut stream = timeout(io_timeout, TcpStream::connect(addr))
+        .await
+        .map_err(|_| MacError::Timeout)?
+        .map_err(|error| MacError::Connect(format!("{addr}: {error}")))?;
+    let _ = stream.set_nodelay(true);
+
+    let symbol_owned = symbol.trim().to_string();
+    paginate_daily_bars(
+        market,
+        &symbol_owned,
+        adjust,
+        limit,
+        before,
+        Some(addr.to_string()),
+        async |start, count| {
+            let req = MacSymbolBarsRequest::daily(market, symbol_owned.clone(), start, count, adjust);
+            timeout(io_timeout, exchange_symbol_bars(&mut stream, &req))
+                .await
+                .map_err(|_| MacError::Timeout)?
+        },
+    )
+    .await
+}
+
+fn convert_bar(raw: &RawMacBar, prev_close: Option<f64>, decimal: u8) -> DailyBar {
+    let turnover_rate = if raw.float_shares > 0.0 && raw.volume > 0.0 {
+        let rate = round_half_away_2(raw.volume / (raw.float_shares * 10_000.0) * 100.0);
+        (rate > 0.0 && rate <= 1000.0).then_some(rate)
+    } else {
+        None
+    };
+
+    let (change_value, change_percent, amplitude) = match prev_close.filter(|price| *price > 0.0) {
+        Some(prev) => (
+            Some(round_ties_even(raw.close - prev, 2)),
+            Some(round_ties_even((raw.close - prev) / prev * 100.0, 2)),
+            Some(round_ties_even((raw.high - raw.low) / prev * 100.0, 2)),
+        ),
+        None => (None, None, None),
+    };
+
+    DailyBar {
+        trading_date: raw.trading_date.format("%Y-%m-%d").to_string(),
+        open: round_ties_even(raw.open, decimal),
+        high: round_ties_even(raw.high, decimal),
+        low: round_ties_even(raw.low, decimal),
+        close: round_ties_even(raw.close, decimal),
+        volume: normalize_zero(raw.volume.round_ties_even()),
+        amount: round_ties_even(raw.amount, 2),
+        turnover_rate,
+        change_value,
+        change_percent,
+        amplitude,
+        volume_ratio: None,
+    }
+}
+
+/// Fills 5-day volume ratio starting at index 5 (`cur_vol / avg(prev 5 positive vols)`),
+/// matching legacy `FetchKLineWithFallback`'s `fillVolumeRatio`.
+fn fill_volume_ratio(bars: &mut [DailyBar]) {
+    if bars.len() < 6 {
+        return;
+    }
+    for i in 5..bars.len() {
+        let cur_vol = bars[i].volume;
+        if cur_vol <= 0.0 {
+            continue;
+        }
+        let mut sum = 0.0;
+        let mut valid_days = 0usize;
+        for prev in &bars[i - 5..i] {
+            if prev.volume > 0.0 {
+                sum += prev.volume;
+                valid_days += 1;
+            }
+        }
+        if valid_days > 0 {
+            let avg = sum / valid_days as f64;
+            if avg > 0.0 {
+                bars[i].volume_ratio = Some(round_ties_even(cur_vol / avg, 2));
+            }
+        }
+    }
+}
+
+fn decode_gbk_field(bytes: &[u8]) -> String {
+    let (decoded, _) = GB18030.decode_without_bom_handling(bytes);
+    decoded
+        .replace('\0', "")
+        .trim_end_matches('\u{FFFD}')
+        .trim_matches(|ch: char| ch.is_control())
+        .to_string()
+}
+
+fn parse_packed_ymd(ymd: u32) -> Result<NaiveDate, MacError> {
+    let year = i32::try_from(ymd / 10_000).map_err(|_| MacError::InvalidRecord)?;
+    let month = (ymd % 10_000) / 100;
+    let day = ymd % 100;
+    if !(1990..=2100).contains(&year) {
+        return Err(MacError::InvalidRecord);
+    }
+    NaiveDate::from_ymd_opt(year, month, day).ok_or(MacError::InvalidRecord)
+}
+
+fn read_u32_le(data: &[u8], offset: usize) -> Result<u32, MacError> {
+    let slice = data.get(offset..offset + 4).ok_or(MacError::Truncated)?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_f32_as_f64_le(data: &[u8], offset: usize) -> Result<f64, MacError> {
+    let bits = read_u32_le(data, offset)?;
+    let value = f64::from(f32::from_bits(bits));
+    if !value.is_finite() {
+        return Err(MacError::InvalidRecord);
+    }
+    Ok(value)
+}
+
+fn round_ties_even(value: f64, decimals: u8) -> f64 {
+    let scale = 10_f64.powi(i32::from(decimals));
+    normalize_zero((value * scale).round_ties_even() / scale)
+}
+
+fn round_half_away_2(value: f64) -> f64 {
+    normalize_zero((value * 100.0).round() / 100.0)
+}
+
+fn normalize_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::io::Write;
+
+    use flate2::{Compression, write::ZlibEncoder};
+    use serde::Deserialize;
+
+    use super::*;
+    use crate::instrument::SAMPLE;
+
+    const QFQ_START0_FRAME: &[u8] =
+        include_bytes!("../tests/fixtures/mac-sz002241-daily-qfq-start0.frame.bin");
+    const QFQ_START699_FRAME: &[u8] =
+        include_bytes!("../tests/fixtures/mac-sz002241-daily-qfq-start699.frame.bin");
+    const NONE_START699_FRAME: &[u8] =
+        include_bytes!("../tests/fixtures/mac-sz002241-daily-none-start699.frame.bin");
+    const EXPECTED_JSON: &str =
+        include_str!("../tests/fixtures/mac-sz002241-daily-qfq-expected.json");
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ExpectedFixture {
+        legacy_commit: String,
+        gotdx_version: String,
+        source: String,
+        captured_host: String,
+        code: String,
+        name: String,
+        period: String,
+        adjust: String,
+        page1_limit: usize,
+        page2_limit: usize,
+        page2_before: String,
+        requests: ExpectedRequests,
+        page1: Vec<LegacyKLineRow>,
+        page2: Vec<LegacyKLineRow>,
+        unadjusted_spot_checks: Vec<LegacyKLineRow>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ExpectedRequests {
+        qfq_start0_hex: String,
+        qfq_start699_hex: String,
+        none_start699_hex: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyKLineRow {
+        day: String,
+        open: String,
+        close: String,
+        high: String,
+        low: String,
+        volume: String,
+        amount: String,
+        change_percent: String,
+        change_value: String,
+        amplitude: String,
+        turnover_rate: String,
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
+    fn format_opt_2(value: Option<f64>) -> String {
+        value.map(|v| format!("{v:.2}")).unwrap_or_default()
+    }
+
+    fn assert_bar_matches_legacy(bar: &DailyBar, legacy: &LegacyKLineRow, check_changes: bool) {
+        assert_eq!(bar.trading_date, legacy.day, "date mismatch");
+        assert_eq!(format!("{:.2}", bar.open), legacy.open, "open mismatch on {}", legacy.day);
+        assert_eq!(format!("{:.2}", bar.close), legacy.close, "close mismatch on {}", legacy.day);
+        assert_eq!(format!("{:.2}", bar.high), legacy.high, "high mismatch on {}", legacy.day);
+        assert_eq!(format!("{:.2}", bar.low), legacy.low, "low mismatch on {}", legacy.day);
+        assert_eq!(format!("{:.0}", bar.volume), legacy.volume, "volume mismatch on {}", legacy.day);
+        assert_eq!(format!("{:.2}", bar.amount), legacy.amount, "amount mismatch on {}", legacy.day);
+        assert_eq!(
+            format_opt_2(bar.turnover_rate),
+            legacy.turnover_rate,
+            "turnover mismatch on {}",
+            legacy.day
+        );
+        if check_changes {
+            assert_eq!(
+                format_opt_2(bar.change_percent),
+                legacy.change_percent,
+                "changePercent mismatch on {}",
+                legacy.day
+            );
+            assert_eq!(
+                format_opt_2(bar.change_value),
+                legacy.change_value,
+                "changeValue mismatch on {}",
+                legacy.day
+            );
+            assert_eq!(
+                format_opt_2(bar.amplitude),
+                legacy.amplitude,
+                "amplitude mismatch on {}",
+                legacy.day
+            );
+        }
+    }
+
+    #[test]
+    fn encodes_requests_byte_for_byte_with_locked_gotdx() {
+        let expected: ExpectedFixture = serde_json::from_str(EXPECTED_JSON).unwrap();
+        assert_eq!(expected.legacy_commit, "b8535cbb0f876c51f8e2f0b5e24736357de4faef");
+        assert_eq!(expected.gotdx_version, "v0.0.0-20261104115407-efb26be10d62");
+
+        let req0 = encode_symbol_bars_request(&MacSymbolBarsRequest::daily(
+            Market::Sz,
+            "002241",
+            0,
+            MAC_REQUEST_PAGE_SIZE,
+            Adjust::Qfq,
+        ))
+        .unwrap();
+        let req699 = encode_symbol_bars_request(&MacSymbolBarsRequest::daily(
+            Market::Sz,
+            "002241",
+            699,
+            MAC_REQUEST_PAGE_SIZE,
+            Adjust::Qfq,
+        ))
+        .unwrap();
+        let req_none = encode_symbol_bars_request(&MacSymbolBarsRequest::daily(
+            Market::Sz,
+            "002241",
+            699,
+            MAC_REQUEST_PAGE_SIZE,
+            Adjust::None,
+        ))
+        .unwrap();
+
+        assert_eq!(to_hex(&req0), expected.requests.qfq_start0_hex);
+        assert_eq!(to_hex(&req699), expected.requests.qfq_start699_hex);
+        assert_eq!(to_hex(&req_none), expected.requests.none_start699_hex);
+    }
+
+    #[tokio::test]
+    async fn replays_legacy_qfq_recent_and_earlier_pages_offline() {
+        let expected: ExpectedFixture = serde_json::from_str(EXPECTED_JSON).unwrap();
+        assert_eq!(expected.code, SAMPLE.ts_code());
+        assert_eq!(expected.source, SOURCE_ID);
+        assert_eq!(expected.period, DAILY_PERIOD_CODE);
+        assert_eq!(expected.adjust, Adjust::Qfq.as_str());
+        assert_eq!(expected.page1.len(), expected.page1_limit);
+        assert_eq!(expected.page2.len(), expected.page2_limit);
+
+        let fixture_chunk = |start: u32, count: u16| {
+            assert_eq!(count, MAC_REQUEST_PAGE_SIZE);
+            let frame = match start {
+                0 => QFQ_START0_FRAME,
+                699 => QFQ_START699_FRAME,
+                other => panic!("unexpected MAC start offset {other}"),
+            };
+            let result = decode_raw_frame(frame, Market::Sz, SAMPLE.symbol);
+            async move { result }
+        };
+
+        // Page 1: recent 800 daily QFQ bars (spans start=0 and start=699 across the 699-bar server cap).
+        let page1 = paginate_daily_bars(
+            Market::Sz,
+            SAMPLE.symbol,
+            Adjust::Qfq,
+            expected.page1_limit,
+            None,
+            Some(expected.captured_host.clone()),
+            fixture_chunk,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(page1.code, expected.code);
+        assert_eq!(page1.name, expected.name);
+        assert_eq!(page1.source, SOURCE_ID);
+        assert_eq!(page1.requested_adjust, Adjust::Qfq);
+        assert_eq!(page1.actual_adjust, Adjust::Qfq);
+        assert!(page1.has_more);
+        assert_eq!(page1.bars.len(), 800);
+        assert_eq!(page1.oldest_trading_date.as_deref(), Some("2023-08-08"));
+        assert_eq!(page1.latest_trading_date.as_deref(), Some("2026-11-26"));
+        assert_eq!(page1.next_before_date.as_deref(), Some("2023-08-07"));
+
+        // Page 2: earlier 400 daily QFQ bars strictly before page 1's earliest date.
+        let cutoff = parse_cutoff_date(&expected.page2_before).unwrap();
+        assert_eq!(cutoff, parse_cutoff_date(page1.next_before_date.as_deref().unwrap()).unwrap());
+        let page2 = paginate_daily_bars(
+            Market::Sz,
+            SAMPLE.symbol,
+            Adjust::Qfq,
+            expected.page2_limit,
+            Some(cutoff),
+            Some(expected.captured_host.clone()),
+            fixture_chunk,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(page2.code, expected.code);
+        assert_eq!(page2.name, expected.name);
+        assert_eq!(page2.source, SOURCE_ID);
+        assert_eq!(page2.requested_adjust, Adjust::Qfq);
+        assert_eq!(page2.actual_adjust, Adjust::Qfq);
+        assert!(page2.has_more);
+        assert_eq!(page2.bars.len(), 400);
+        assert_eq!(page2.oldest_trading_date.as_deref(), Some("2021-12-14"));
+        assert_eq!(page2.latest_trading_date.as_deref(), Some("2023-08-07"));
+        assert_eq!(page2.next_before_date.as_deref(), Some("2021-12-13"));
+
+        // Compare every single bar of Page 1 (800 bars) against unmodified legacy go-stock.
+        // Note: legacy GetMACKLineData drops change fields on bar 0 after slicing, while our
+        // paginator retains the true prior trading day (2023-08-07 close 17.06) already loaded.
+        for (index, (bar, legacy)) in page1.bars.iter().zip(expected.page1.iter()).enumerate() {
+            assert_bar_matches_legacy(bar, legacy, index > 0);
+        }
+        assert_eq!(page1.bars[0].change_value, Some(-0.07));
+        assert_eq!(page1.bars[0].change_percent, Some(-0.41));
+        assert_eq!(page1.bars[0].amplitude, Some(1.47));
+
+        // Compare every single bar of Page 2 (400 bars) against unmodified legacy go-stock.
+        for (bar, legacy) in page2.bars.iter().zip(expected.page2.iter()) {
+            assert_bar_matches_legacy(bar, legacy, true);
+        }
+
+        // Verify strict ordering, uniqueness, and zero overlap across Page 2 -> Page 1.
+        let page1_oldest = &page1.bars[0].trading_date;
+        let page2_newest = &page2.bars[page2.bars.len() - 1].trading_date;
+        assert!(
+            page2_newest < page1_oldest,
+            "page2 newest ({page2_newest}) must be strictly earlier than page1 oldest ({page1_oldest})"
+        );
+
+        let mut seen = HashSet::with_capacity(page1.bars.len() + page2.bars.len());
+        let combined: Vec<&DailyBar> = page2.bars.iter().chain(page1.bars.iter()).collect();
+        for pair in combined.windows(2) {
+            assert!(
+                pair[0].trading_date < pair[1].trading_date,
+                "dates must be strictly ascending: {} vs {}",
+                pair[0].trading_date,
+                pair[1].trading_date
+            );
+        }
+        for bar in &combined {
+            assert!(seen.insert(bar.trading_date.as_str()), "duplicate date {}", bar.trading_date);
+        }
+        assert_eq!(seen.len(), 1200);
+
+        // Verify chunk boundary continuity (2024-01-04 from start=699 -> 2024-01-05 from start=0).
+        let jan04 = page1.bars.iter().find(|b| b.trading_date == "2024-01-04").unwrap();
+        let jan05 = page1.bars.iter().find(|b| b.trading_date == "2024-01-05").unwrap();
+        assert_eq!(jan04.close, 18.77);
+        assert_eq!(jan05.close, 18.88);
+        assert_eq!(jan05.change_value, Some(0.11));
+        assert_eq!(jan05.change_percent, Some(0.59));
+
+        // Verify 5-day volume ratio matches legacy FetchKLineWithFallback's fillVolumeRatio.
+        assert!(page1.bars[..5].iter().all(|bar| bar.volume_ratio.is_none()));
+        assert_eq!(page1.bars[5].volume_ratio, Some(1.25));
+        assert_eq!(page1.bars.last().unwrap().volume_ratio, Some(0.69));
+    }
+
+    #[test]
+    fn distinguishes_qfq_from_unadjusted_on_fixed_historical_dates() {
+        let expected: ExpectedFixture = serde_json::from_str(EXPECTED_JSON).unwrap();
+        let qfq_chunk = decode_raw_frame(QFQ_START699_FRAME, Market::Sz, SAMPLE.symbol).unwrap();
+        let none_chunk = decode_raw_frame(NONE_START699_FRAME, Market::Sz, SAMPLE.symbol).unwrap();
+        assert_eq!(qfq_chunk.bars.len(), 699);
+        assert_eq!(none_chunk.bars.len(), 699);
+
+        let find_close = |reply: &MacSymbolBarsReply, date: &str| {
+            let target = NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
+            let bar = reply.bars.iter().find(|b| b.trading_date == target).unwrap();
+            round_ties_even(bar.close, reply.decimal)
+        };
+
+        // Fixed historical dates before subsequent dividends must differ between QFQ and None,
+        // and unadjusted values must match legacy GetMACKLineData(..., "none").
+        for spot in &expected.unadjusted_spot_checks {
+            if spot.day == "2023-08-08" || spot.day == "2024-01-04" {
+                let qfq_close = find_close(&qfq_chunk, &spot.day);
+                let none_close = find_close(&none_chunk, &spot.day);
+                assert_eq!(format!("{none_close:.2}"), spot.close);
+                assert!(
+                    qfq_close < none_close,
+                    "expected QFQ ({qfq_close}) < unadjusted ({none_close}) on {}",
+                    spot.day
+                );
+            }
+        }
+        assert_eq!(find_close(&qfq_chunk, "2023-08-08"), 16.99);
+        assert_eq!(find_close(&none_chunk, "2023-08-08"), 17.89);
+    }
+
+    #[tokio::test]
+    async fn exchanges_zlib_compressed_frame_over_async_stream() {
+        let uncompressed_payload = &QFQ_START0_FRAME[RESPONSE_HEADER_BYTES..];
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(uncompressed_payload).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() < uncompressed_payload.len());
+
+        let mut header = [0u8; RESPONSE_HEADER_BYTES];
+        header.copy_from_slice(&QFQ_START0_FRAME[..RESPONSE_HEADER_BYTES]);
+        let zip_size = u16::try_from(compressed.len()).unwrap();
+        let unzip_size = u16::try_from(uncompressed_payload.len()).unwrap();
+        header[12..14].copy_from_slice(&zip_size.to_le_bytes());
+        header[14..16].copy_from_slice(&unzip_size.to_le_bytes());
+
+        let (mut client, mut server) = tokio::io::duplex(65_536);
+        let req = MacSymbolBarsRequest::daily(
+            Market::Sz,
+            SAMPLE.symbol,
+            0,
+            MAC_REQUEST_PAGE_SIZE,
+            Adjust::Qfq,
+        );
+        let expected_req = encode_symbol_bars_request(&req).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut got_req = [0u8; REQUEST_FRAME_BYTES];
+            server.read_exact(&mut got_req).await.unwrap();
+            assert_eq!(got_req, expected_req);
+            server.write_all(&header).await.unwrap();
+            server.write_all(&compressed).await.unwrap();
+        });
+
+        let reply = exchange_symbol_bars(&mut client, &req).await.unwrap();
+        server_task.await.unwrap();
+
+        let direct = decode_raw_frame(QFQ_START0_FRAME, Market::Sz, SAMPLE.symbol).unwrap();
+        assert_eq!(reply, direct);
+    }
+
+    #[tokio::test]
+    async fn distinguishes_exhausted_history_empty_server_and_bad_frames() {
+        // 1. Exhausted history when cutoff precedes earliest available bar -> Ok(empty, has_more=false).
+        let exhausted = paginate_daily_bars(
+            Market::Sz,
+            SAMPLE.symbol,
+            Adjust::Qfq,
+            400,
+            Some(NaiveDate::from_ymd_opt(2020, 1, 1).unwrap()),
+            None,
+            |start, _| async move {
+                match start {
+                    0 => decode_raw_frame(QFQ_START0_FRAME, Market::Sz, SAMPLE.symbol),
+                    699 => decode_raw_frame(QFQ_START699_FRAME, Market::Sz, SAMPLE.symbol),
+                    _ => Ok(MacSymbolBarsReply {
+                        market: Market::Sz.code_u16(),
+                        code: SAMPLE.symbol.to_string(),
+                        period: KLINE_TYPE_DAILY as u8,
+                        start,
+                        name: SAMPLE.name.to_string(),
+                        decimal: 2,
+                        bars: Vec::new(),
+                    }),
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(exhausted.bars.is_empty());
+        assert!(!exhausted.has_more);
+        assert_eq!(exhausted.next_before_date, None);
+
+        // 2. Empty response from the very first offset -> Err(NoData) (source failure, not exhausted history).
+        let no_data = paginate_daily_bars(
+            Market::Sz,
+            SAMPLE.symbol,
+            Adjust::Qfq,
+            400,
+            None,
+            None,
+            |start, _| async move {
+                Ok(MacSymbolBarsReply {
+                    market: Market::Sz.code_u16(),
+                    code: SAMPLE.symbol.to_string(),
+                    period: KLINE_TYPE_DAILY as u8,
+                    start,
+                    name: String::new(),
+                    decimal: 2,
+                    bars: Vec::new(),
+                })
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(no_data, MacError::NoData);
+
+        // 3. Duplicate-page server terminates without looping forever.
+        let mut calls = 0usize;
+        let dup_guard = paginate_daily_bars(
+            Market::Sz,
+            SAMPLE.symbol,
+            Adjust::Qfq,
+            800,
+            None,
+            None,
+            |_, _| {
+                calls += 1;
+                async move { decode_raw_frame(QFQ_START0_FRAME, Market::Sz, SAMPLE.symbol) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(dup_guard.bars.len(), 699);
+        assert!(!dup_guard.has_more);
+
+        // 4. Wrong method, oversized frame, corrupt zlib, truncated payload, wrong instrument.
+        let mut bad_method = QFQ_START0_FRAME[..64].to_vec();
+        bad_method[10..12].copy_from_slice(&0x0523u16.to_le_bytes());
+        assert_eq!(
+            decode_raw_frame(&bad_method, Market::Sz, SAMPLE.symbol).unwrap_err(),
+            MacError::WrongMethod {
+                expected: KMSG_MACSYMBOLBARS,
+                actual: 0x0523,
+            }
+        );
+
+        let mut oversized = [0u8; RESPONSE_HEADER_BYTES];
+        oversized.copy_from_slice(&QFQ_START0_FRAME[..RESPONSE_HEADER_BYTES]);
+        oversized[12..14].copy_from_slice(&((MAX_MESSAGE_BYTES + 1) as u16).to_le_bytes());
+        assert_eq!(
+            decode_response_header(&oversized).unwrap_err(),
+            MacError::FrameTooLarge
+        );
+
+        let mut bad_zlib = QFQ_START0_FRAME[..RESPONSE_HEADER_BYTES].to_vec();
+        bad_zlib[12..14].copy_from_slice(&4u16.to_le_bytes());
+        bad_zlib[14..16].copy_from_slice(&64u16.to_le_bytes());
+        bad_zlib.extend_from_slice(&[0xff, 0x00, 0xaa, 0x55]);
+        assert!(matches!(
+            decode_raw_frame(&bad_zlib, Market::Sz, SAMPLE.symbol),
+            Err(MacError::Decompress(_))
+        ));
+
+        assert_eq!(
+            decode_raw_frame(&QFQ_START0_FRAME[..100], Market::Sz, SAMPLE.symbol).unwrap_err(),
+            MacError::Truncated
+        );
+
+        assert!(matches!(
+            decode_raw_frame(QFQ_START0_FRAME, Market::Sh, SAMPLE.symbol),
+            Err(MacError::WrongInstrument { .. })
+        ));
+        assert!(matches!(
+            decode_raw_frame(QFQ_START0_FRAME, Market::Sz, "000001"),
+            Err(MacError::WrongInstrument { .. })
+        ));
+
+        assert!(matches!(parse_cutoff_date("20231345"), Err(MacError::InvalidDate(_))));
+        assert!(matches!(parse_cutoff_date("bad-date"), Err(MacError::InvalidDate(_))));
+    }
+
+    #[tokio::test]
+    #[ignore = "makes a read-only request to TDX MAC"]
+    async fn live_tdx_mac_daily_kline_pages() {
+        let config = MacClientConfig::default();
+        let market = Market::from_code(SAMPLE.market).unwrap();
+        let page1 = fetch_daily_kline(
+            market,
+            SAMPLE.symbol,
+            DEFAULT_INITIAL_LIMIT,
+            Adjust::Qfq,
+            &config,
+        )
+        .await
+        .unwrap();
+        assert_eq!(page1.code, SAMPLE.ts_code());
+        assert_eq!(page1.source, SOURCE_ID);
+        assert_eq!(page1.requested_adjust, Adjust::Qfq);
+        assert_eq!(page1.actual_adjust, Adjust::Qfq);
+        assert_eq!(page1.bars.len(), DEFAULT_INITIAL_LIMIT);
+        assert!(page1.has_more);
+
+        let next_before = page1
+            .next_before_date
+            .as_deref()
+            .expect("page1 must provide next_before_date");
+        let page2 = fetch_daily_kline_before(
+            market,
+            SAMPLE.symbol,
+            DEFAULT_PAGE_LIMIT,
+            next_before,
+            Adjust::Qfq,
+            &config,
+        )
+        .await
+        .unwrap();
+        assert_eq!(page2.code, SAMPLE.ts_code());
+        assert_eq!(page2.source, SOURCE_ID);
+        assert_eq!(page2.bars.len(), DEFAULT_PAGE_LIMIT);
+
+        let page1_oldest = page1.oldest_trading_date.as_deref().unwrap();
+        let page2_newest = page2.latest_trading_date.as_deref().unwrap();
+        assert!(page2_newest < page1_oldest);
+
+        let mut seen = HashSet::new();
+        for bar in page2.bars.iter().chain(page1.bars.iter()) {
+            assert!(seen.insert(bar.trading_date.as_str()));
+        }
+        assert_eq!(seen.len(), page1.bars.len() + page2.bars.len());
+
+        // Also check unadjusted on the same recent window to confirm QFQ adjustment is active.
+        let page1_none = fetch_daily_kline(
+            market,
+            SAMPLE.symbol,
+            DEFAULT_INITIAL_LIMIT,
+            Adjust::None,
+            &config,
+        )
+        .await
+        .unwrap();
+        assert_eq!(page1_none.bars.len(), page1.bars.len());
+        assert_eq!(page1_none.bars[0].trading_date, page1.bars[0].trading_date);
+        assert_ne!(page1_none.bars[0].close, page1.bars[0].close);
+
+        println!(
+            "source={} host={:?} code={} name={}\npage1 ({} bars): {} ~ {} (first={:?}, last={:?})\npage2 ({} bars, before={}): {} ~ {} (first={:?}, last={:?})\nunadjusted first close on {}: {} vs qfq {}",
+            page1.source,
+            page1.host,
+            page1.code,
+            page1.name,
+            page1.bars.len(),
+            page1.oldest_trading_date.as_deref().unwrap_or(""),
+            page1.latest_trading_date.as_deref().unwrap_or(""),
+            page1.bars.first(),
+            page1.bars.last(),
+            page2.bars.len(),
+            next_before,
+            page2.oldest_trading_date.as_deref().unwrap_or(""),
+            page2.latest_trading_date.as_deref().unwrap_or(""),
+            page2.bars.first(),
+            page2.bars.last(),
+            page1.bars[0].trading_date,
+            page1_none.bars[0].close,
+            page1.bars[0].close,
+        );
+    }
+}

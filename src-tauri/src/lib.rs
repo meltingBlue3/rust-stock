@@ -1,5 +1,6 @@
 mod commands;
 mod instrument;
+pub mod tdx_mac;
 mod tencent;
 mod watchlist;
 

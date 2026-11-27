@@ -20,13 +20,16 @@ tauri-build = { version = "2", features = [] }
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 encoding_rs = "0.8"
+flate2 = "1"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "query", "gzip"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 tauri = { version = "2", features = [] }
 thiserror = "2"
+tokio = { version = "1", features = ["io-util", "net", "time"] }
 
 [dev-dependencies]
+serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }
 
