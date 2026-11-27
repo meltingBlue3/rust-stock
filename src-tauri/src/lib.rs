@@ -1,28 +1,117 @@
+pub mod alerts;
 mod commands;
+pub mod eastmoney;
 mod instrument;
+pub mod kline_router;
+mod monitor;
+pub mod sina_kline;
 pub mod tdx_mac;
+pub mod tdx_std;
 mod tencent;
+pub mod tencent_kline;
+mod tray;
 mod watchlist;
 
-use tauri::Manager;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+use tauri::{Emitter, Manager, WindowEvent};
+use tokio::sync::{Notify, watch};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            let database_path = app.path().app_local_data_dir()?.join("stock.sqlite3");
+            let quote_client = tencent::client()?;
+            let kline_router = Arc::new(kline_router::KlineRouter::live(
+                tdx_mac::MacClientConfig::default(),
+                tdx_std::TdxStdConfig::default(),
+                eastmoney::client()?,
+                sina_kline::client()?,
+                tencent_kline::client()?,
+            ));
+
+            let (initial_enabled_alerts, initial_latest_event) = watchlist::open(&database_path)
+                .ok()
+                .map(|conn| {
+                    let enabled = alerts::list_enabled_alerts(&conn)
+                        .map(|list| list.len())
+                        .unwrap_or(0);
+                    let latest = alerts::list_recent_events(&conn, 1)
+                        .ok()
+                        .and_then(|mut list| list.pop());
+                    (enabled, latest)
+                })
+                .unwrap_or((0, None));
+
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let monitor_wake = Arc::new(Notify::new());
+            let allow_exit = Arc::new(AtomicBool::new(false));
+            let latest_alert_event = Arc::new(Mutex::new(initial_latest_event.clone()));
+
             app.manage(commands::AppState {
-                database_path: app.path().app_local_data_dir()?.join("stock.sqlite3"),
-                quote_client: tencent::client()?,
-                mac_config: tdx_mac::MacClientConfig::default(),
+                database_path: database_path.clone(),
+                quote_client: quote_client.clone(),
+                kline_router,
+                shutdown_tx,
+                monitor_wake: Arc::clone(&monitor_wake),
+                allow_exit,
+                latest_alert_event: Arc::clone(&latest_alert_event),
             });
+
+            tray::setup_tray(
+                app.handle(),
+                initial_enabled_alerts,
+                initial_latest_event.as_ref(),
+            )?;
+
+            monitor::spawn_monitor(
+                app.handle().clone(),
+                database_path,
+                quote_client,
+                shutdown_rx,
+                monitor_wake,
+                latest_alert_event,
+            );
+
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && let WindowEvent::CloseRequested { api, .. } = event
+            {
+                let allow_exit = window
+                    .app_handle()
+                    .try_state::<commands::AppState>()
+                    .map(|state| state.allow_exit.load(Ordering::SeqCst))
+                    .unwrap_or(true);
+                if !allow_exit {
+                    api.prevent_close();
+                    let _ = window.emit("close-requested", ());
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::open_workspace,
+            commands::search_instruments,
             commands::quote_stock,
+            commands::quote_batch,
             commands::daily_kline,
             commands::follow_stock,
             commands::unfollow_stock,
+            commands::list_alerts,
+            commands::create_alert,
+            commands::toggle_alert,
+            commands::delete_alert,
+            commands::acknowledge_alert_event,
+            commands::set_after_hours_alerts,
+            commands::send_test_alert_notification,
+            commands::hide_to_tray,
+            commands::confirm_quit,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

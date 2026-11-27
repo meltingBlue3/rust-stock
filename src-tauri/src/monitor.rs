@@ -1,0 +1,188 @@
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::{Notify, watch};
+
+use crate::{
+    alerts::{self, AlertEvent, HolidayCache},
+    instrument::Instrument,
+    tencent::{self, Quote},
+    tray, watchlist,
+};
+
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotesUpdatedEvent {
+    pub quotes: Vec<Quote>,
+    pub fetched_at: String,
+    pub trading_session: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotesRefreshErrorEvent {
+    pub error: String,
+    pub attempted_at: String,
+}
+
+struct MonitorSnapshot {
+    instruments: Vec<Instrument>,
+    enabled_alerts: Vec<alerts::PriceAlert>,
+    allow_after_hours: bool,
+}
+
+async fn load_monitor_snapshot(database_path: PathBuf) -> Result<MonitorSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = watchlist::open(&database_path)?;
+        let watch_items = watchlist::list(&conn)?;
+        let enabled_alerts = alerts::list_enabled_alerts(&conn)?;
+        let allow_after_hours = alerts::get_allow_after_hours(&conn)?;
+
+        let mut instruments = Vec::new();
+        let mut seen = HashSet::new();
+        for item in &watch_items {
+            if let Some(inst) = item.instrument()
+                && seen.insert((inst.market, inst.kind, inst.symbol))
+            {
+                instruments.push(inst);
+            }
+        }
+        for alert in &enabled_alerts {
+            if let Some(inst) = alert.instrument()
+                && seen.insert((inst.market, inst.kind, inst.symbol))
+            {
+                instruments.push(inst);
+            }
+        }
+
+        Ok::<MonitorSnapshot, anyhow::Error>(MonitorSnapshot {
+            instruments,
+            enabled_alerts,
+            allow_after_hours,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+pub fn spawn_monitor(
+    app: AppHandle,
+    database_path: PathBuf,
+    quote_client: reqwest::Client,
+    mut shutdown_rx: watch::Receiver<bool>,
+    wake_notify: Arc<Notify>,
+    latest_alert_event: Arc<Mutex<Option<AlertEvent>>>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let holiday_cache = HolidayCache::new();
+        let mut interval = tokio::time::interval(POLL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = wake_notify.notified() => {}
+                _ = interval.tick() => {}
+            }
+
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            let Ok(snapshot) = load_monitor_snapshot(database_path.clone()).await else {
+                continue;
+            };
+
+            let enabled_count = snapshot.enabled_alerts.len();
+            let now_bj = alerts::beijing_now();
+            let is_holiday = holiday_cache.is_holiday(&quote_client, now_bj).await;
+            let is_trading = alerts::is_a_share_trading_time(now_bj, is_holiday);
+
+            let main_visible = app
+                .get_webview_window("main")
+                .and_then(|window| window.is_visible().ok())
+                .unwrap_or(false);
+
+            let should_poll_quotes = !snapshot.instruments.is_empty()
+                && (is_trading || snapshot.allow_after_hours || main_visible);
+
+            if !should_poll_quotes {
+                continue;
+            }
+
+            let time_text = now_bj.format("%H:%M:%S").to_string();
+            match tencent::fetch_batch(&quote_client, &snapshot.instruments).await {
+                Ok(quotes) => {
+                    let _ = app.emit(
+                        "quotes-updated",
+                        QuotesUpdatedEvent {
+                            quotes: quotes.clone(),
+                            fetched_at: time_text,
+                            trading_session: is_trading,
+                        },
+                    );
+
+                    if !snapshot.enabled_alerts.is_empty()
+                        && (is_trading || snapshot.allow_after_hours)
+                    {
+                        let quotes_by_key: HashMap<String, Quote> = quotes
+                            .into_iter()
+                            .map(|quote| (quote.storage_key(), quote))
+                            .collect();
+                        let hits = alerts::evaluate_alerts(
+                            &snapshot.enabled_alerts,
+                            &quotes_by_key,
+                            now_bj,
+                            is_trading,
+                            snapshot.allow_after_hours,
+                        );
+
+                        for hit in hits {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            let db_path = database_path.clone();
+                            let hit_clone = hit.clone();
+                            let persisted = tauri::async_runtime::spawn_blocking(move || {
+                                let mut conn = watchlist::open(&db_path)?;
+                                alerts::record_trigger(&mut conn, &hit_clone)
+                            })
+                            .await;
+
+                            if let Ok(Ok(event)) = persisted {
+                                if let Ok(mut guard) = latest_alert_event.lock() {
+                                    *guard = Some(event.clone());
+                                }
+                                let _ = app.emit("alert-triggered", &event);
+                                tray::send_alert_notification(&app, &event);
+                                tray::refresh_tray(&app, enabled_count, Some(&event));
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = app.emit(
+                        "quotes-refresh-error",
+                        QuotesRefreshErrorEvent {
+                            error,
+                            attempted_at: time_text,
+                        },
+                    );
+                }
+            }
+        }
+    });
+}

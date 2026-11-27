@@ -1,6 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
+import {
+  AlertModal,
+  type CreateAlertPayload,
+} from "./components/AlertModal.tsx";
+import { CloseConfirmModal } from "./components/CloseConfirmModal.tsx";
 import { DailyKlineChart } from "./components/DailyKlineChart.tsx";
 import {
   DEFAULT_INITIAL_LIMIT,
@@ -9,6 +15,7 @@ import {
   applyInitialKlineFailure,
   applyInitialKlineSuccess,
   beginInitialKlineRequest,
+  beginStockSwitchKlineRequest,
   createEmptyKlineState,
   directionClass,
   formatAdjustLabel,
@@ -18,11 +25,26 @@ import {
   previousCalendarDate,
   type KlineViewState,
 } from "./kline.ts";
+import {
+  createEmptyQuotesStore,
+  formatAlertRuleThreshold,
+  instrumentDisplayCode,
+  instrumentKey,
+  markQuotesRefreshError,
+  mergeQuoteBatch,
+  mergeQuoteSingle,
+  type QuotesStore,
+} from "./quotes.ts";
 import type {
   Adjust,
+  AlertEvent,
   DailyKLinePage,
+  FocusAlertPayload,
   Instrument,
+  PriceAlert,
   Quote,
+  QuotesRefreshErrorPayload,
+  QuotesUpdatedPayload,
   Workspace,
 } from "./types.ts";
 import "./App.css";
@@ -30,8 +52,16 @@ import "./App.css";
 const quantityFormat = new Intl.NumberFormat("zh-CN");
 const levelNames = ["一", "二", "三", "四", "五"];
 
-function displayCode(instrument: Instrument): string {
-  return `${instrument.symbol}.${instrument.market}`;
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function nowTimeString(): string {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  const ss = String(now.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
 }
 
 function marketLabel(market: string): string {
@@ -165,24 +195,51 @@ function OrderBookPopover({
 }
 
 function App() {
-  const [workspace, setWorkspace] = useState<Workspace | null>(null);
+  const [workspaceReady, setWorkspaceReady] = useState(false);
   const [startupError, setStartupError] = useState("");
   const [startupAttempt, setStartupAttempt] = useState(0);
 
-  const [query, setQuery] = useState("");
-  const [quote, setQuote] = useState<Quote | null>(null);
+  const [activeInstrument, setActiveInstrument] = useState<Instrument | null>(
+    null,
+  );
+  const [watchlist, setWatchlist] = useState<Instrument[]>([]);
+  const [alerts, setAlerts] = useState<PriceAlert[]>([]);
+  const [recentEvents, setRecentEvents] = useState<AlertEvent[]>([]);
+  const [allowAfterHoursAlerts, setAllowAfterHoursAlerts] = useState(false);
+
+  const [quotesStore, setQuotesStore] = useState<QuotesStore>(() =>
+    createEmptyQuotesStore(),
+  );
   const [quoteBusy, setQuoteBusy] = useState(false);
-  const [watchBusy, setWatchBusy] = useState<"follow" | "remove" | null>(null);
   const [quoteError, setQuoteError] = useState("");
+  const [watchBusy, setWatchBusy] = useState<"follow" | "remove" | null>(null);
   const [orderbookOpen, setOrderbookOpen] = useState(false);
+
+  // Search autocomplete state
+  const [query, setQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<Instrument[]>([]);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchHighlight, setSearchHighlight] = useState(0);
+
+  // Alert & close confirmation modal state
+  const [alertModalOpen, setAlertModalOpen] = useState(false);
+  const [alertBusy, setAlertBusy] = useState(false);
+  const [alertError, setAlertError] = useState("");
+  const [alertNotice, setAlertNotice] = useState("");
+  const [focusedAlertEventId, setFocusedAlertEventId] = useState<number | null>(
+    null,
+  );
+  const [closeModalOpen, setCloseModalOpen] = useState(false);
+  const [closeBusy, setCloseBusy] = useState(false);
 
   const [kline, setKline] = useState<KlineViewState>(() =>
     createEmptyKlineState("qfq"),
   );
-  const [watchlistWidth, setWatchlistWidth] = useState(252);
+  const [watchlistWidth, setWatchlistWidth] = useState(264);
   const [resizingPane, setResizingPane] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchWrapRef = useRef<HTMLDivElement | null>(null);
   const orderbookWrapRef = useRef<HTMLDivElement | null>(null);
 
   // Unified request ownership: `selectionSeqRef` binds quote and K-line together
@@ -193,10 +250,18 @@ function App() {
   const klineStateRef = useRef(kline);
   klineStateRef.current = kline;
   const activeCodeRef = useRef("");
+  const watchlistRef = useRef(watchlist);
+  watchlistRef.current = watchlist;
+  const alertsRef = useRef(alerts);
+  alertsRef.current = alerts;
 
-  const instrument = workspace?.instrument ?? null;
-  const code = instrument ? displayCode(instrument) : "";
+  const code = activeInstrument ? instrumentDisplayCode(activeInstrument) : "";
   activeCodeRef.current = code;
+
+  const activeQuoteEntry = activeInstrument
+    ? quotesStore.byKey[instrumentKey(activeInstrument)]
+    : undefined;
+  const quote = activeQuoteEntry?.quote ?? null;
 
   const loadQuote = useCallback(async (input: string, selectionId: number) => {
     const reqId = ++quoteReqSeqRef.current;
@@ -209,15 +274,17 @@ function App() {
     try {
       const nextQuote = await invoke<Quote>("quote_stock", { input });
       if (!isCurrent()) {
-        return false;
+        return null;
       }
-      setQuote(nextQuote);
-      return true;
+      setQuotesStore((prev) =>
+        mergeQuoteSingle(prev, nextQuote, nowTimeString()),
+      );
+      return nextQuote;
     } catch (error) {
       if (isCurrent()) {
         setQuoteError(String(error));
       }
-      return false;
+      return null;
     } finally {
       if (isCurrent()) {
         setQuoteBusy(false);
@@ -225,8 +292,31 @@ function App() {
     }
   }, []);
 
+  const refreshWatchlistQuotesNow = useCallback(
+    async (items: Instrument[]) => {
+      if (items.length === 0) return;
+      const inputs = items.map((item) => instrumentDisplayCode(item));
+      try {
+        const quotes = await invoke<Quote[]>("quote_batch", { inputs });
+        setQuotesStore((prev) =>
+          mergeQuoteBatch(prev, quotes, nowTimeString(), prev.tradingSession),
+        );
+      } catch (error) {
+        setQuotesStore((prev) =>
+          markQuotesRefreshError(prev, String(error), nowTimeString()),
+        );
+      }
+    },
+    [],
+  );
+
   const loadInitialKline = useCallback(
-    async (input: string, adjust: Adjust, selectionId: number) => {
+    async (
+      input: string,
+      adjust: Adjust,
+      selectionId: number,
+      pinnedSource?: string,
+    ) => {
       const reqId = ++klineReqSeqRef.current;
       const isCurrent = () =>
         selectionSeqRef.current === selectionId &&
@@ -239,6 +329,7 @@ function App() {
           input,
           adjust,
           limit: DEFAULT_INITIAL_LIMIT,
+          source: pinnedSource ?? null,
         });
         if (!isCurrent()) return;
         setKline((prev) => applyInitialKlineSuccess(prev, page));
@@ -250,6 +341,24 @@ function App() {
       }
     },
     [],
+  );
+
+  const selectInstrument = useCallback(
+    (target: Instrument) => {
+      const targetCode = instrumentDisplayCode(target);
+      const selectionId = ++selectionSeqRef.current;
+      const adjust = klineStateRef.current.requestedAdjust;
+
+      setActiveInstrument(target);
+      setOrderbookOpen(false);
+      setSearchOpen(false);
+      setQuoteError("");
+      setKline((prev) => beginStockSwitchKlineRequest(prev, adjust));
+
+      void loadQuote(targetCode, selectionId);
+      void loadInitialKline(targetCode, adjust, selectionId);
+    },
+    [loadQuote, loadInitialKline],
   );
 
   const loadEarlierKline = useCallback(async (origin: "drag" | "button") => {
@@ -303,6 +412,8 @@ function App() {
       loadingMore: true,
       pageError: "",
       pageErrorRequiresReload: false,
+      pageErrorReloadSource: null,
+      pageErrorReloadSourceLabel: null,
       pageFeedback: {
         type: "loading",
         text: `正在向 ${sourceLabel} 请求 ${oldestBefore} 之前日 K…`,
@@ -327,6 +438,8 @@ function App() {
         loadingMore: false,
         pageError: message,
         pageErrorRequiresReload: false,
+        pageErrorReloadSource: null,
+        pageErrorReloadSourceLabel: null,
         pageFeedback: {
           type: "error",
           text: "加载更早历史失败，可重试",
@@ -335,17 +448,26 @@ function App() {
     }
   }, []);
 
-  // Open SQLite workspace and immediately load initial quote + TDX MAC daily K-line.
+  // Open SQLite workspace and load initial stock quote + daily K-line + batch watchlist quotes.
   useEffect(() => {
     let active = true;
     invoke<Workspace>("open_workspace").then(
       (result) => {
         if (!active) return;
-        setWorkspace(result);
-        const initialCode = displayCode(result.instrument);
+        setWorkspaceReady(true);
+        setActiveInstrument(result.instrument);
+        setWatchlist(result.watchlist);
+        setAlerts(result.alerts);
+        setRecentEvents(result.recentEvents);
+        setAllowAfterHoursAlerts(result.allowAfterHoursAlerts);
+
+        const initialCode = instrumentDisplayCode(result.instrument);
         const selectionId = ++selectionSeqRef.current;
         void loadQuote(initialCode, selectionId);
         void loadInitialKline(initialCode, "qfq", selectionId);
+        if (result.watchlist.length > 0) {
+          void refreshWatchlistQuotesNow(result.watchlist);
+        }
       },
       (error: unknown) => {
         if (active) setStartupError(String(error));
@@ -354,15 +476,181 @@ function App() {
     return () => {
       active = false;
     };
-  }, [startupAttempt, loadQuote, loadInitialKline]);
+  }, [startupAttempt, loadQuote, loadInitialKline, refreshWatchlistQuotesNow]);
 
-  // Global "/" and Ctrl+K search focus shortcuts, plus click-outside to close order book popover.
+  // Subscribe to Rust background monitor & tray/window Tauri events.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+
+    const setupListeners = async () => {
+      const unlistenQuotes = await listen<QuotesUpdatedPayload>(
+        "quotes-updated",
+        (event) => {
+          setQuotesStore((prev) =>
+            mergeQuoteBatch(
+              prev,
+              event.payload.quotes,
+              event.payload.fetchedAt,
+              event.payload.tradingSession,
+            ),
+          );
+        },
+      );
+      if (disposed) {
+        unlistenQuotes();
+        return;
+      }
+      unlisteners.push(unlistenQuotes);
+
+      const unlistenQuotesErr = await listen<QuotesRefreshErrorPayload>(
+        "quotes-refresh-error",
+        (event) => {
+          setQuotesStore((prev) =>
+            markQuotesRefreshError(
+              prev,
+              event.payload.error,
+              event.payload.attemptedAt,
+            ),
+          );
+        },
+      );
+      if (disposed) {
+        unlistenQuotesErr();
+        return;
+      }
+      unlisteners.push(unlistenQuotesErr);
+
+      const unlistenTriggered = await listen<AlertEvent>(
+        "alert-triggered",
+        (event) => {
+          const triggered = event.payload;
+          setRecentEvents((prev) => [
+            triggered,
+            ...prev.filter((item) => item.id !== triggered.id),
+          ]);
+          void invoke<PriceAlert[]>("list_alerts")
+            .then((nextAlerts) => setAlerts(nextAlerts))
+            .catch(() => {});
+        },
+      );
+      if (disposed) {
+        unlistenTriggered();
+        return;
+      }
+      unlisteners.push(unlistenTriggered);
+
+      const unlistenFocus = await listen<FocusAlertPayload>(
+        "focus-alert-instrument",
+        async (event) => {
+          const { tsCode, eventId } = event.payload;
+          setCloseModalOpen(false);
+          setAlertModalOpen(false);
+
+          let target =
+            watchlistRef.current.find(
+              (item) => instrumentDisplayCode(item) === tsCode,
+            ) ?? null;
+          if (!target) {
+            const matchedAlert = alertsRef.current.find(
+              (a) => a.tsCode === tsCode,
+            );
+            if (matchedAlert) {
+              target = {
+                market: matchedAlert.market,
+                kind: matchedAlert.kind,
+                symbol: matchedAlert.symbol,
+                name: matchedAlert.name,
+              };
+            }
+          }
+          if (!target) {
+            try {
+              const found = await invoke<Instrument[]>("search_instruments", {
+                query: tsCode,
+                limit: 1,
+              });
+              if (found.length > 0) {
+                target = found[0];
+              }
+            } catch {
+              // Ignore lookup failure
+            }
+          }
+          if (target) {
+            selectInstrument(target);
+          }
+          if (eventId !== null) {
+            setFocusedAlertEventId(eventId);
+          }
+        },
+      );
+      if (disposed) {
+        unlistenFocus();
+        return;
+      }
+      unlisteners.push(unlistenFocus);
+
+      const unlistenClose = await listen("close-requested", () => {
+        setCloseModalOpen(true);
+      });
+      if (disposed) {
+        unlistenClose();
+        return;
+      }
+      unlisteners.push(unlistenClose);
+    };
+
+    void setupListeners();
+    return () => {
+      disposed = true;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+    };
+  }, [selectInstrument]);
+
+  // Debounced A-share search autocomplete via Rust `search_instruments`.
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!workspaceReady || !trimmed) {
+      setSearchResults([]);
+      setSearchHighlight(0);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      invoke<Instrument[]>("search_instruments", {
+        query: trimmed,
+        limit: 10,
+      }).then(
+        (results) => {
+          if (cancelled) return;
+          setSearchResults(results);
+          setSearchHighlight(0);
+          setSearchOpen(true);
+        },
+        () => {
+          if (!cancelled) setSearchResults([]);
+        },
+      );
+    }, 80);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query, workspaceReady]);
+
+  // Global "/" & Ctrl+K shortcuts, Escape dismiss, and click-outside handlers.
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (
         (event.key === "/" &&
           document.activeElement !== searchInputRef.current &&
-          !(document.activeElement instanceof HTMLInputElement)) ||
+          !(document.activeElement instanceof HTMLInputElement) &&
+          !(document.activeElement instanceof HTMLSelectElement)) ||
         ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k")
       ) {
         event.preventDefault();
@@ -370,16 +658,29 @@ function App() {
         searchInputRef.current?.select();
       } else if (event.key === "Escape") {
         setOrderbookOpen(false);
+        setSearchOpen(false);
+        setAlertModalOpen(false);
+        if (!closeBusy) {
+          setCloseModalOpen(false);
+        }
       }
     };
 
     const handlePointerDown = (event: MouseEvent) => {
+      const targetNode = event.target as Node;
       if (
         orderbookOpen &&
         orderbookWrapRef.current &&
-        !orderbookWrapRef.current.contains(event.target as Node)
+        !orderbookWrapRef.current.contains(targetNode)
       ) {
         setOrderbookOpen(false);
+      }
+      if (
+        searchOpen &&
+        searchWrapRef.current &&
+        !searchWrapRef.current.contains(targetNode)
+      ) {
+        setSearchOpen(false);
       }
     };
 
@@ -389,7 +690,7 @@ function App() {
       window.removeEventListener("keydown", handleKeyDown);
       document.removeEventListener("mousedown", handlePointerDown);
     };
-  }, [orderbookOpen]);
+  }, [orderbookOpen, searchOpen, closeBusy]);
 
   // Resizable watchlist splitter drag handlers.
   const startWatchlistResize = (event: React.MouseEvent<HTMLDivElement>) => {
@@ -401,8 +702,8 @@ function App() {
 
     const handleMove = (moveEvent: MouseEvent) => {
       const nextWidth = Math.max(
-        216,
-        Math.min(344, startWidth + (moveEvent.clientX - startX)),
+        220,
+        Math.min(360, startWidth + (moveEvent.clientX - startX)),
       );
       setWatchlistWidth(nextWidth);
     };
@@ -418,43 +719,138 @@ function App() {
     window.addEventListener("mouseup", handleUp);
   };
 
-  const followed =
-    workspace?.watchlist.some(
-      (item) =>
-        item.market === instrument?.market &&
-        item.kind === instrument.kind &&
-        item.symbol === instrument.symbol,
-    ) ?? false;
+  const followedKeySet = useMemo(
+    () => new Set(watchlist.map((item) => instrumentKey(item))),
+    [watchlist],
+  );
+  const followed = activeInstrument
+    ? followedKeySet.has(instrumentKey(activeInstrument))
+    : false;
+
+  const enabledAlertCount = useMemo(
+    () => alerts.filter((a) => a.enabled).length,
+    [alerts],
+  );
+  const unackEventsByCode = useMemo(() => {
+    const map = new Map<string, AlertEvent>();
+    for (const ev of recentEvents) {
+      if (ev.acknowledgedAt === null && !map.has(ev.tsCode)) {
+        map.set(ev.tsCode, ev);
+      }
+    }
+    return map;
+  }, [recentEvents]);
+
+  const activeAlertsForCode = useMemo(
+    () => alerts.filter((a) => a.tsCode === code),
+    [alerts, code],
+  );
+  const activeEnabledAlertsCount = useMemo(
+    () => activeAlertsForCode.filter((a) => a.enabled).length,
+    [activeAlertsForCode],
+  );
+
+  const activeFocusEvent = useMemo(() => {
+    if (!code) return null;
+    if (focusedAlertEventId !== null) {
+      const exact = recentEvents.find(
+        (ev) =>
+          ev.id === focusedAlertEventId &&
+          ev.tsCode === code &&
+          ev.acknowledgedAt === null,
+      );
+      if (exact) return exact;
+    }
+    return unackEventsByCode.get(code) ?? null;
+  }, [code, focusedAlertEventId, recentEvents, unackEventsByCode]);
 
   async function handleSearchSubmit(input: string) {
     const trimmed = input.trim();
-    if (!workspace || !trimmed) return;
+    if (!workspaceReady || !trimmed) return;
+
+    if (searchResults.length > 0) {
+      const picked =
+        searchResults[
+          Math.min(searchHighlight, searchResults.length - 1)
+        ] ?? searchResults[0];
+      setQuery("");
+      setSearchResults([]);
+      setSearchOpen(false);
+      selectInstrument(picked);
+      return;
+    }
+
+    try {
+      const found = await invoke<Instrument[]>("search_instruments", {
+        query: trimmed,
+        limit: 1,
+      });
+      if (found.length > 0) {
+        setQuery("");
+        setSearchOpen(false);
+        selectInstrument(found[0]);
+        return;
+      }
+    } catch {
+      // Fall through to direct quote lookup for clear Chinese validation error
+    }
+
     const selectionId = ++selectionSeqRef.current;
-    const adjust = klineStateRef.current.requestedAdjust;
-    const ok = await loadQuote(trimmed, selectionId);
-    if (ok && selectionSeqRef.current === selectionId) {
-      void loadInitialKline(trimmed, adjust, selectionId);
+    const nextQuote = await loadQuote(trimmed, selectionId);
+    if (nextQuote && selectionSeqRef.current === selectionId) {
+      const resolved: Instrument = {
+        market: nextQuote.market,
+        kind: nextQuote.kind,
+        symbol: nextQuote.symbol,
+        name: nextQuote.name,
+      };
+      setActiveInstrument(resolved);
+      setQuery("");
+      setSearchOpen(false);
+      void loadInitialKline(
+        nextQuote.tsCode,
+        klineStateRef.current.requestedAdjust,
+        selectionId,
+      );
     }
   }
 
-  function handleSelectWatchItem(itemCode: string) {
-    const selectionId = ++selectionSeqRef.current;
-    const adjust = klineStateRef.current.requestedAdjust;
-    void loadQuote(itemCode, selectionId);
-    void loadInitialKline(itemCode, adjust, selectionId);
+  function handleSelectInstrumentByCode(tsCode: string) {
+    const fromWatch = watchlist.find(
+      (item) => instrumentDisplayCode(item) === tsCode,
+    );
+    if (fromWatch) {
+      selectInstrument(fromWatch);
+      return;
+    }
+    const fromAlert = alerts.find((item) => item.tsCode === tsCode);
+    if (fromAlert) {
+      selectInstrument({
+        market: fromAlert.market,
+        kind: fromAlert.kind,
+        symbol: fromAlert.symbol,
+        name: fromAlert.name,
+      });
+      return;
+    }
+    void invoke<Instrument[]>("search_instruments", {
+      query: tsCode,
+      limit: 1,
+    }).then((found) => {
+      if (found.length > 0) selectInstrument(found[0]);
+    });
   }
 
   async function handleToggleFollow() {
-    if (!workspace || !code || watchBusy) return;
-    const selectionId = selectionSeqRef.current;
+    if (!workspaceReady || !activeInstrument || !code || watchBusy) return;
     setQuoteError("");
     if (followed) {
       setWatchBusy("remove");
       try {
-        const watchlist = await invoke<Instrument[]>("unfollow_stock", {
+        const nextWatchlist = await invoke<Instrument[]>("unfollow_stock", {
           input: code,
         });
-        setWorkspace((prev) => (prev ? { ...prev, watchlist } : prev));
+        setWatchlist(nextWatchlist);
       } catch (error) {
         setQuoteError(String(error));
       } finally {
@@ -467,12 +863,10 @@ function App() {
           "follow_stock",
           { input: code },
         );
-        if (selectionSeqRef.current === selectionId) {
-          setQuote(result.quote);
-        }
-        setWorkspace((prev) =>
-          prev ? { ...prev, watchlist: result.watchlist } : prev,
+        setQuotesStore((prev) =>
+          mergeQuoteSingle(prev, result.quote, nowTimeString()),
         );
+        setWatchlist(result.watchlist);
       } catch (error) {
         setQuoteError(String(error));
       } finally {
@@ -482,14 +876,14 @@ function App() {
   }
 
   async function handleRemoveWatchItem(item: Instrument) {
-    if (!workspace || watchBusy) return;
+    if (!workspaceReady || watchBusy) return;
     setWatchBusy("remove");
     setQuoteError("");
     try {
-      const watchlist = await invoke<Instrument[]>("unfollow_stock", {
-        input: displayCode(item),
+      const nextWatchlist = await invoke<Instrument[]>("unfollow_stock", {
+        input: instrumentDisplayCode(item),
       });
-      setWorkspace((prev) => (prev ? { ...prev, watchlist } : prev));
+      setWatchlist(nextWatchlist);
     } catch (error) {
       setQuoteError(String(error));
     } finally {
@@ -500,6 +894,136 @@ function App() {
   function handleAdjustChange(nextAdjust: Adjust) {
     if (!code || nextAdjust === kline.requestedAdjust) return;
     void loadInitialKline(code, nextAdjust, selectionSeqRef.current);
+  }
+
+  async function handleCreateAlert(payload: CreateAlertPayload) {
+    setAlertBusy(true);
+    setAlertError("");
+    setAlertNotice("");
+    try {
+      const nextAlerts = await invoke<PriceAlert[]>("create_alert", {
+        input: payload.input,
+        ruleType: payload.ruleType,
+        threshold: payload.threshold,
+        cooldownSeconds: payload.cooldownSeconds,
+        oncePerDay: payload.oncePerDay,
+      });
+      setAlerts(nextAlerts);
+      setAlertNotice(
+        `已启用 ${payload.input} 价位预警（${formatAlertRuleThreshold(payload.ruleType, payload.threshold)}）。`,
+      );
+    } catch (error) {
+      setAlertError(String(error));
+    } finally {
+      setAlertBusy(false);
+    }
+  }
+
+  async function handleToggleAlert(id: number, enabled: boolean) {
+    setAlertBusy(true);
+    setAlertError("");
+    setAlertNotice("");
+    try {
+      const nextAlerts = await invoke<PriceAlert[]>("toggle_alert", {
+        id,
+        enabled,
+      });
+      setAlerts(nextAlerts);
+    } catch (error) {
+      setAlertError(String(error));
+    } finally {
+      setAlertBusy(false);
+    }
+  }
+
+  async function handleDeleteAlert(id: number) {
+    setAlertBusy(true);
+    setAlertError("");
+    setAlertNotice("");
+    try {
+      const nextAlerts = await invoke<PriceAlert[]>("delete_alert", { id });
+      setAlerts(nextAlerts);
+    } catch (error) {
+      setAlertError(String(error));
+    } finally {
+      setAlertBusy(false);
+    }
+  }
+
+  async function handleSetAfterHours(enabled: boolean) {
+    setAlertBusy(true);
+    setAlertError("");
+    setAlertNotice("");
+    try {
+      const next = await invoke<boolean>("set_after_hours_alerts", { enabled });
+      setAllowAfterHoursAlerts(next);
+      setAlertNotice(
+        next
+          ? "已开启盘外验证模式：非交易时段也会按 5 秒周期评估价位预警。"
+          : "已恢复仅在 A 股交易时段评估常规价位预警。",
+      );
+    } catch (error) {
+      setAlertError(String(error));
+    } finally {
+      setAlertBusy(false);
+    }
+  }
+
+  async function handleSendTestNotification(tsCode: string) {
+    setAlertBusy(true);
+    setAlertError("");
+    setAlertNotice("");
+    try {
+      const ev = await invoke<AlertEvent>("send_test_alert_notification", {
+        input: tsCode,
+      });
+      setRecentEvents((prev) => [
+        ev,
+        ...prev.filter((item) => item.id !== ev.id),
+      ]);
+      setAlertNotice(
+        `已推送 ${ev.name}（${ev.tsCode}）系统测试通知，并更新托盘定位菜单项。`,
+      );
+    } catch (error) {
+      setAlertError(String(error));
+    } finally {
+      setAlertBusy(false);
+    }
+  }
+
+  async function handleAcknowledgeEvent(eventId: number) {
+    try {
+      const nextEvents = await invoke<AlertEvent[]>("acknowledge_alert_event", {
+        eventId,
+      });
+      setRecentEvents(nextEvents);
+      if (focusedAlertEventId === eventId) {
+        setFocusedAlertEventId(null);
+      }
+    } catch {
+      // Ignore transient DB errors
+    }
+  }
+
+  async function handleHideToTray() {
+    setCloseBusy(true);
+    try {
+      setCloseModalOpen(false);
+      await invoke("hide_to_tray");
+    } catch (error) {
+      setQuoteError(String(error));
+    } finally {
+      setCloseBusy(false);
+    }
+  }
+
+  async function handleConfirmQuit() {
+    setCloseBusy(true);
+    try {
+      await invoke("confirm_quit");
+    } finally {
+      setCloseBusy(false);
+    }
   }
 
   const quoteDirection = directionClass(quote?.changePercent ?? quote?.change);
@@ -522,6 +1046,8 @@ function App() {
       ? directionClass(quote.low - quote.previousClose)
       : "flat";
 
+  const staleErrorText = activeQuoteEntry?.staleError ?? (quote ? quoteError : "");
+
   const headerStatusText = kline.loaded
     ? `${kline.loaded.sourceLabel} · ${formatAdjustLabel(kline.loaded.actualAdjust)}`
     : kline.loadingInitial
@@ -539,67 +1065,174 @@ function App() {
             <i />
           </span>
           <span className="brand-name">Rust Stock</span>
-          <span className="brand-scope">A 股看盘工作台</span>
+          <span className="brand-scope">沪深 A 股看盘工作台</span>
         </div>
 
-        <form
-          className="search-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void handleSearchSubmit(query);
-          }}
-        >
-          <div className="search-box">
-            <svg
-              className="search-icon"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              aria-hidden="true"
-            >
-              <circle cx="7" cy="7" r="4.8" />
-              <path d="M10.7 10.7L14 14" strokeLinecap="round" />
-            </svg>
-            <input
-              ref={searchInputRef}
-              aria-label="股票代码或名称"
-              value={query}
-              onChange={(event) => setQuery(event.currentTarget.value)}
-              placeholder={
-                instrument
-                  ? `输入代码、名称或拼音，如 ${instrument.name} / ${code} / gegf`
-                  : "输入股票代码或名称"
-              }
-              disabled={!workspace}
-            />
-            {query ? (
-              <button
-                type="button"
-                className="search-clear"
-                aria-label="清空搜索"
-                onClick={() => {
-                  setQuery("");
-                  searchInputRef.current?.focus();
-                }}
-              >
-                ×
-              </button>
-            ) : null}
-            <span className="search-kbd" aria-hidden="true">
-              /
-            </span>
-          </div>
-          <button
-            type="submit"
-            className="search-submit"
-            disabled={!workspace || quoteBusy || !query.trim()}
+        <div className="search-wrap" ref={searchWrapRef}>
+          <form
+            className="search-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleSearchSubmit(query);
+            }}
           >
-            查询
-          </button>
-        </form>
+            <div className="search-box">
+              <svg
+                className="search-icon"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                aria-hidden="true"
+              >
+                <circle cx="7" cy="7" r="4.8" />
+                <path d="M10.7 10.7L14 14" strokeLinecap="round" />
+              </svg>
+              <input
+                ref={searchInputRef}
+                aria-label="搜索沪深 A 股代码、名称或拼音"
+                value={query}
+                onFocus={() => {
+                  if (searchResults.length > 0) setSearchOpen(true);
+                }}
+                onChange={(event) => setQuery(event.currentTarget.value)}
+                onKeyDown={(event) => {
+                  if (!searchOpen || searchResults.length === 0) return;
+                  if (event.key === "ArrowDown") {
+                    event.preventDefault();
+                    setSearchHighlight((idx) =>
+                      (idx + 1) % searchResults.length,
+                    );
+                  } else if (event.key === "ArrowUp") {
+                    event.preventDefault();
+                    setSearchHighlight((idx) =>
+                      (idx - 1 + searchResults.length) % searchResults.length,
+                    );
+                  }
+                }}
+                placeholder="搜索沪深 A 股代码、名称或拼音，如 600519 / 茅台 / gzmt / 002241"
+                disabled={!workspaceReady}
+              />
+              {query ? (
+                <button
+                  type="button"
+                  className="search-clear"
+                  aria-label="清空搜索"
+                  onClick={() => {
+                    setQuery("");
+                    setSearchResults([]);
+                    setSearchOpen(false);
+                    searchInputRef.current?.focus();
+                  }}
+                >
+                  ×
+                </button>
+              ) : null}
+              <span className="search-kbd" aria-hidden="true">
+                /
+              </span>
+            </div>
+            <button
+              type="submit"
+              className="search-submit"
+              disabled={!workspaceReady || !query.trim()}
+            >
+              查询
+            </button>
+          </form>
+
+          {searchOpen && query.trim() ? (
+            <div
+              className="search-dropdown"
+              role="listbox"
+              aria-label="沪深 A 股搜索结果"
+            >
+              {searchResults.length > 0 ? (
+                searchResults.map((item, idx) => {
+                  const itemCode = instrumentDisplayCode(item);
+                  const isFollowed = followedKeySet.has(instrumentKey(item));
+                  return (
+                    <button
+                      key={instrumentKey(item)}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === searchHighlight}
+                      className={`search-option ${idx === searchHighlight ? "highlighted" : ""}`}
+                      onMouseEnter={() => setSearchHighlight(idx)}
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        setQuery("");
+                        setSearchResults([]);
+                        setSearchOpen(false);
+                        selectInstrument(item);
+                      }}
+                    >
+                      <div className="search-opt-left">
+                        <span
+                          className={`watch-mkt ${item.market.toLowerCase()}`}
+                        >
+                          {marketShort(item.market)}
+                        </span>
+                        <span className="search-opt-name">{item.name}</span>
+                        <span className="search-opt-code mono">{itemCode}</span>
+                      </div>
+                      <div className="search-opt-right">
+                        {item.industry ? (
+                          <span className="search-opt-industry">
+                            {item.industry}
+                          </span>
+                        ) : null}
+                        {item.cnspell ? (
+                          <span className="search-opt-pinyin mono">
+                            {item.cnspell}
+                          </span>
+                        ) : null}
+                        {isFollowed ? (
+                          <span className="search-opt-followed">已自选</span>
+                        ) : null}
+                      </div>
+                    </button>
+                  );
+                })
+              ) : (
+                <div className="search-empty">
+                  未找到匹配的沪深 A 股（Phase 2 暂不含北交所/港股/美股）
+                </div>
+              )}
+            </div>
+          ) : null}
+        </div>
 
         <div className="header-meta">
+          <button
+            type="button"
+            className={`header-alert-pill ${
+              unackEventsByCode.size > 0
+                ? "triggered"
+                : enabledAlertCount > 0
+                  ? "active"
+                  : ""
+            }`}
+            disabled={!activeInstrument}
+            onClick={() => {
+              setAlertError("");
+              setAlertNotice("");
+              setAlertModalOpen(true);
+            }}
+            title="打开价位预警管理面板"
+          >
+            {unackEventsByCode.size > 0
+              ? `⚡ 预警：${unackEventsByCode.size} 条已触发`
+              : `🔔 预警：${enabledAlertCount} 条运行中`}
+          </button>
+          <button
+            type="button"
+            className="header-tray-btn"
+            onClick={() => void handleHideToTray()}
+            title="隐藏主窗口至系统托盘，后台继续监控价位预警"
+          >
+            ▾ 隐藏至托盘
+          </button>
           <span className="header-tag mono">{headerStatusText}</span>
         </div>
       </header>
@@ -620,15 +1253,25 @@ function App() {
               <h2 id="watchlist-title" className="watchlist-title">
                 自选股
               </h2>
-              {workspace ? (
+              {workspaceReady ? (
                 <span className="watchlist-count num">
-                  {workspace.watchlist.length} 只
+                  {watchlist.length} 只
                 </span>
               ) : null}
             </div>
+            {watchlist.length > 0 ? (
+              <button
+                type="button"
+                className="watchlist-refresh-btn"
+                onClick={() => void refreshWatchlistQuotesNow(watchlist)}
+                title="立即批量刷新全部自选股实时报价"
+              >
+                刷新
+              </button>
+            ) : null}
           </div>
 
-          {workspace?.watchlist.length ? (
+          {watchlist.length > 0 ? (
             <>
               <div className="watchlist-head-cols">
                 <span>名称 / 代码</span>
@@ -636,27 +1279,43 @@ function App() {
                 <span>涨跌幅</span>
               </div>
               <div className="watchlist-body" role="list" aria-label="自选股票">
-                {workspace.watchlist.map((item) => {
-                  const itemCode = displayCode(item);
+                {watchlist.map((item) => {
+                  const key = instrumentKey(item);
+                  const itemCode = instrumentDisplayCode(item);
                   const isActive = itemCode === code;
-                  const itemQuote = isActive ? quote : null;
+                  const itemQuote = quotesStore.byKey[key]?.quote ?? null;
                   const rowDir = directionClass(
                     itemQuote?.changePercent ?? itemQuote?.change,
                   );
+                  const itemEnabledAlerts = alerts.filter(
+                    (a) => a.enabled && a.tsCode === itemCode,
+                  ).length;
+                  const itemTriggered = unackEventsByCode.has(itemCode);
+
                   return (
                     <div
-                      key={`${item.market}:${item.kind}:${item.symbol}`}
+                      key={key}
                       className={`watch-row ${isActive ? "active" : ""}`}
                       role="listitem"
                     >
                       <button
                         type="button"
                         className="watch-row-trigger"
-                        disabled={quoteBusy}
-                        onClick={() => handleSelectWatchItem(itemCode)}
+                        onClick={() => selectInstrument(item)}
                       >
                         <div className="watch-id">
-                          <div className="watch-name">{item.name}</div>
+                          <div className="watch-name-row">
+                            <span className="watch-name">{item.name}</span>
+                            {itemTriggered ? (
+                              <span className="watch-bell triggered">
+                                已触发
+                              </span>
+                            ) : itemEnabledAlerts > 0 ? (
+                              <span className="watch-bell">
+                                🔔 {itemEnabledAlerts}
+                              </span>
+                            ) : null}
+                          </div>
                           <div className="watch-code">
                             <span
                               className={`watch-mkt ${item.market.toLowerCase()}`}
@@ -690,23 +1349,22 @@ function App() {
                 })}
               </div>
             </>
-          ) : workspace ? (
+          ) : workspaceReady ? (
             <div className="watchlist-body">
               <div className="watchlist-empty">
                 <h3>自选列表为空</h3>
                 <p>
-                  首次启动自选为空。可点击右侧「加入自选」将{" "}
-                  <strong className="mono">{code}</strong>{" "}
-                  保存到本地 SQLite，重启后自动恢复。
+                  可在顶部搜索任意沪深 A 股（如 600519 / 贵州茅台 / 300750），或点击下方将{" "}
+                  <strong className="mono">{code}</strong> 加入自选。
                 </p>
-                {instrument ? (
+                {activeInstrument ? (
                   <button
                     type="button"
                     className="quick-chip"
                     disabled={watchBusy !== null}
                     onClick={() => void handleToggleFollow()}
                   >
-                    + 加入 {instrument.name}（{code}）
+                    + 加入 {activeInstrument.name}（{code}）
                   </button>
                 ) : null}
               </div>
@@ -720,7 +1378,22 @@ function App() {
           )}
 
           <div className="watchlist-footer">
-            <span>本地自选 · SQLite 持久化</span>
+            {quotesStore.lastRefreshError ? (
+              <button
+                type="button"
+                className="watchlist-stale-retry"
+                onClick={() => void refreshWatchlistQuotesNow(watchlist)}
+                title={quotesStore.lastRefreshError}
+              >
+                上次更新 {quotesStore.lastRefreshAt ?? "—"} · 刷新失败（点击重试）
+              </button>
+            ) : quotesStore.lastRefreshAt ? (
+              <span className="mono">
+                5 秒批量刷新 · {quotesStore.lastRefreshAt}
+              </span>
+            ) : (
+              <span>本地自选 · SQLite 持久化</span>
+            )}
           </div>
         </aside>
 
@@ -736,7 +1409,7 @@ function App() {
 
         {/* Right Detail Area: Quote on Top + Max-Space K-Line Chart */}
         <section className="detail-area" aria-label="行情与 K 线主区">
-          {instrument ? (
+          {activeInstrument ? (
             <div className="detail-content">
               {/* Top Quote Region */}
               <div
@@ -748,12 +1421,17 @@ function App() {
                   <div className="quote-identity-price">
                     <div className="stock-id-block">
                       <h1 id="stock-title" className="stock-name">
-                        {quote?.name ?? instrument.name}
+                        {quote?.name ?? activeInstrument.name}
                       </h1>
                       <span className="stock-code">{code}</span>
                       <span className="stock-market-pill">
-                        {marketLabel(instrument.market)}
+                        {marketLabel(activeInstrument.market)}
                       </span>
+                      {activeInstrument.industry ? (
+                        <span className="stock-market-pill">
+                          {activeInstrument.industry}
+                        </span>
+                      ) : null}
                     </div>
 
                     <div className="price-hero" aria-live="polite">
@@ -777,7 +1455,7 @@ function App() {
 
                   <div className="quote-right-controls">
                     <div
-                      className="quote-provenance"
+                      className={`quote-provenance ${staleErrorText && quote ? "stale" : ""}`}
                       aria-label="报价来源与时间"
                     >
                       <span className="prov-source-tag">
@@ -785,22 +1463,49 @@ function App() {
                         <span>{quote?.source ?? "腾讯行情"}</span>
                       </span>
                       <span className="prov-divider" aria-hidden="true" />
-                      <span className="mono">
-                        {quote ? (
-                          <time
-                            dateTime={`${quote.tradingDate}T${quote.time}+08:00`}
-                          >
-                            {quote.tradingDate} {quote.time} (北京)
-                          </time>
-                        ) : quoteBusy ? (
-                          "正在连接腾讯行情…"
-                        ) : (
-                          "尚未刷新"
-                        )}
-                      </span>
+                      {staleErrorText && quote ? (
+                        <button
+                          type="button"
+                          className="stale-retry-btn mono"
+                          title={staleErrorText}
+                          onClick={() =>
+                            void loadQuote(code, selectionSeqRef.current)
+                          }
+                        >
+                          上次更新 {quote.time} · 刷新失败（点击重试）
+                        </button>
+                      ) : (
+                        <span className="mono">
+                          {quote ? (
+                            <time
+                              dateTime={`${quote.tradingDate}T${quote.time}+08:00`}
+                            >
+                              {quote.tradingDate} {quote.time} (北京)
+                            </time>
+                          ) : quoteBusy ? (
+                            "正在连接腾讯行情…"
+                          ) : (
+                            "尚未刷新"
+                          )}
+                        </span>
+                      )}
                     </div>
 
                     <div className="quote-actions">
+                      <button
+                        type="button"
+                        className="btn-warn"
+                        onClick={() => {
+                          setAlertError("");
+                          setAlertNotice("");
+                          setAlertModalOpen(true);
+                        }}
+                      >
+                        🔔 价位预警
+                        {activeEnabledAlertsCount > 0
+                          ? ` (${activeEnabledAlertsCount})`
+                          : ""}
+                      </button>
                       <button
                         type="button"
                         className="btn-secondary"
@@ -840,7 +1545,7 @@ function App() {
                   </div>
                 </div>
 
-                {quoteError ? (
+                {quoteError && !quote ? (
                   <div className="quote-error-bar" role="alert">
                     <span>{quoteError}</span>
                     <button
@@ -850,6 +1555,38 @@ function App() {
                       onClick={() => setQuoteError("")}
                     >
                       ×
+                    </button>
+                  </div>
+                ) : null}
+
+                {activeFocusEvent ? (
+                  <div className="alert-focus-banner" role="status">
+                    <span>
+                      ⚡ {activeFocusEvent.alertId === 0 ? "测试通知" : "预警触发"}：
+                      {activeFocusEvent.name}（{activeFocusEvent.tsCode}）在{" "}
+                      <strong className="mono">
+                        {activeFocusEvent.triggeredAtText}
+                      </strong>{" "}
+                      现价{" "}
+                      <strong className="mono">
+                        {formatPrice(activeFocusEvent.triggerPrice)}
+                      </strong>{" "}
+                      元
+                      {activeFocusEvent.alertId === 0
+                        ? "（通知与托盘定位验证）"
+                        : ` 触及 ${formatAlertRuleThreshold(
+                            activeFocusEvent.ruleType,
+                            activeFocusEvent.threshold,
+                          )}（来源：${activeFocusEvent.source}）`}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-secondary alert-ack-btn"
+                      onClick={() =>
+                        void handleAcknowledgeEvent(activeFocusEvent.id)
+                      }
+                    >
+                      知道了
                     </button>
                   </div>
                 ) : null}
@@ -920,7 +1657,11 @@ function App() {
                 initialError={kline.initialError}
                 pageError={kline.pageError}
                 pageErrorRequiresReload={kline.pageErrorRequiresReload}
+                pageErrorReloadSource={kline.pageErrorReloadSource}
+                pageErrorReloadSourceLabel={kline.pageErrorReloadSourceLabel}
                 pageFeedback={kline.pageFeedback}
+                alerts={activeAlertsForCode}
+                recentEvents={recentEvents}
                 onAdjustChange={handleAdjustChange}
                 onReload={() =>
                   void loadInitialKline(
@@ -929,7 +1670,20 @@ function App() {
                     selectionSeqRef.current,
                   )
                 }
+                onReloadWithSource={(source) =>
+                  void loadInitialKline(
+                    code,
+                    kline.requestedAdjust,
+                    selectionSeqRef.current,
+                    source,
+                  )
+                }
                 onLoadEarlier={(origin) => void loadEarlierKline(origin)}
+                onOpenAlerts={() => {
+                  setAlertError("");
+                  setAlertNotice("");
+                  setAlertModalOpen(true);
+                }}
               />
             </div>
           ) : (
@@ -960,6 +1714,35 @@ function App() {
           )}
         </section>
       </main>
+
+      {activeInstrument ? (
+        <AlertModal
+          open={alertModalOpen}
+          instrument={activeInstrument}
+          quote={quote}
+          alerts={alerts}
+          allowAfterHoursAlerts={allowAfterHoursAlerts}
+          busy={alertBusy}
+          error={alertError}
+          notice={alertNotice}
+          onClose={() => setAlertModalOpen(false)}
+          onCreate={handleCreateAlert}
+          onToggle={handleToggleAlert}
+          onDelete={handleDeleteAlert}
+          onSetAfterHours={handleSetAfterHours}
+          onSendTestNotification={handleSendTestNotification}
+          onSelectInstrument={handleSelectInstrumentByCode}
+        />
+      ) : null}
+
+      <CloseConfirmModal
+        open={closeModalOpen}
+        enabledAlertCount={enabledAlertCount}
+        busy={closeBusy}
+        onCancel={() => setCloseModalOpen(false)}
+        onHideToTray={handleHideToTray}
+        onConfirmQuit={handleConfirmQuit}
+      />
     </div>
   );
 }

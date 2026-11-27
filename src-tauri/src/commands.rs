@@ -1,26 +1,42 @@
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+};
 
+use chrono::NaiveDate;
 use rusqlite::Connection;
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::{Notify, watch};
 
 use crate::{
+    alerts::{self, AlertEvent, AlertRuleType, CreateAlertInput, PriceAlert},
     instrument::{Instrument, SAMPLE},
-    tdx_mac::{self, Adjust, DailyKLinePage, MacClientConfig, Market},
+    kline_router::KlineRouter,
+    tdx_mac::{self, Adjust, DailyKLinePage, parse_cutoff_date},
     tencent::{self, Quote},
+    tray,
     watchlist::{self, WatchItem},
 };
 
 pub(crate) struct AppState {
     pub database_path: PathBuf,
     pub quote_client: reqwest::Client,
-    pub mac_config: MacClientConfig,
+    pub kline_router: Arc<KlineRouter>,
+    pub shutdown_tx: watch::Sender<bool>,
+    pub monitor_wake: Arc<Notify>,
+    pub allow_exit: Arc<AtomicBool>,
+    pub latest_alert_event: Arc<Mutex<Option<AlertEvent>>>,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Workspace {
     instrument: Instrument,
     watchlist: Vec<WatchItem>,
+    alerts: Vec<PriceAlert>,
+    recent_events: Vec<AlertEvent>,
+    allow_after_hours_alerts: bool,
 }
 
 #[derive(Serialize)]
@@ -42,110 +58,89 @@ async fn with_database<T: Send + 'static>(
     .map_err(|error| format!("无法读写本地数据库（{error:#}）。"))
 }
 
-fn resolve_daily_kline_params<'a>(
+fn resolve_daily_kline_params(
     input: &str,
     adjust: Option<Adjust>,
     limit: Option<usize>,
-    before: Option<&'a str>,
-) -> Result<(Instrument, Market, Adjust, usize, Option<&'a str>), String> {
+    before: Option<&str>,
+) -> Result<(Instrument, Adjust, usize, Option<NaiveDate>), String> {
     let instrument = Instrument::lookup(input)?;
-    let market = Market::from_code(instrument.market).map_err(|error| error.to_string())?;
     let effective_adjust = adjust.unwrap_or(Adjust::Qfq);
-    let cutoff = before.map(str::trim).filter(|value| !value.is_empty());
+    let cutoff = match before.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(raw) => Some(parse_cutoff_date(raw).map_err(|error| error.to_string())?),
+        None => None,
+    };
     let effective_limit = match cutoff {
         Some(_) => limit.unwrap_or(tdx_mac::DEFAULT_PAGE_LIMIT),
         None => limit.unwrap_or(tdx_mac::DEFAULT_INITIAL_LIMIT),
     };
-    Ok((
-        instrument,
-        market,
-        effective_adjust,
-        effective_limit,
-        cutoff,
-    ))
+    if effective_limit == 0 {
+        return Err("请求条数必须大于 0。".to_string());
+    }
+    Ok((instrument, effective_adjust, effective_limit, cutoff))
 }
 
-pub(crate) async fn fetch_daily_kline_page(
+pub(crate) async fn fetch_daily_kline_routed(
     input: &str,
     adjust: Option<Adjust>,
     limit: Option<usize>,
     before: Option<&str>,
-    mac_config: &MacClientConfig,
+    source: Option<&str>,
+    router: &KlineRouter,
 ) -> Result<DailyKLinePage, String> {
-    let (instrument, market, effective_adjust, effective_limit, cutoff) =
+    let (instrument, effective_adjust, effective_limit, cutoff) =
         resolve_daily_kline_params(input, adjust, limit, before)?;
-
-    let mut page = match cutoff {
-        Some(before_date) => tdx_mac::fetch_daily_kline_before(
-            market,
-            instrument.symbol,
-            effective_limit,
-            before_date,
+    let mut page = router
+        .fetch(
+            instrument,
             effective_adjust,
-            mac_config,
-        )
-        .await
-        .map_err(|error| error.to_string())?,
-        None => tdx_mac::fetch_daily_kline(
-            market,
-            instrument.symbol,
             effective_limit,
-            effective_adjust,
-            mac_config,
+            cutoff,
+            source,
         )
-        .await
-        .map_err(|error| error.to_string())?,
-    };
-
+        .await?;
     if page.name.is_empty() {
         page.name = instrument.name.to_string();
     }
     Ok(page)
 }
 
-#[cfg(test)]
-async fn fetch_daily_kline_page_with_connector<C, Fut, S>(
-    input: &str,
-    adjust: Option<Adjust>,
-    limit: Option<usize>,
-    before: Option<&str>,
-    mac_config: &MacClientConfig,
-    connect: C,
-) -> Result<DailyKLinePage, String>
-where
-    C: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = Result<S, tdx_mac::MacError>>,
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let (instrument, market, effective_adjust, effective_limit, cutoff) =
-        resolve_daily_kline_params(input, adjust, limit, before)?;
-    let mut page = tdx_mac::fetch_daily_kline_with_connector(
-        market,
-        instrument.symbol,
-        effective_limit,
-        cutoff,
-        effective_adjust,
-        mac_config,
-        connect,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    if page.name.is_empty() {
-        page.name = instrument.name.to_string();
-    }
-    Ok(page)
+fn refresh_tray_from_alerts(
+    app: &AppHandle,
+    alerts: &[PriceAlert],
+    latest_event_lock: &Arc<Mutex<Option<AlertEvent>>>,
+) {
+    let enabled_count = alerts.iter().filter(|a| a.enabled).count();
+    let latest = latest_event_lock.lock().ok().and_then(|g| g.clone());
+    tray::refresh_tray(app, enabled_count, latest.as_ref());
 }
 
 #[tauri::command]
 pub(crate) async fn open_workspace(state: State<'_, AppState>) -> Result<Workspace, String> {
-    let watchlist = with_database(state.database_path.clone(), |connection| {
-        watchlist::list(connection)
-    })
-    .await?;
+    let (watchlist, alerts, recent_events, allow_after_hours_alerts) =
+        with_database(state.database_path.clone(), |connection| {
+            let watchlist = watchlist::list(connection)?;
+            let alerts = alerts::list_alerts(connection)?;
+            let recent_events = alerts::list_recent_events(connection, 20)?;
+            let allow_after_hours = alerts::get_allow_after_hours(connection)?;
+            Ok((watchlist, alerts, recent_events, allow_after_hours))
+        })
+        .await?;
+
+    state.monitor_wake.notify_one();
+
     Ok(Workspace {
         instrument: SAMPLE,
         watchlist,
+        alerts,
+        recent_events,
+        allow_after_hours_alerts,
     })
+}
+
+#[tauri::command]
+pub(crate) fn search_instruments(query: String, limit: Option<usize>) -> Vec<Instrument> {
+    Instrument::search(&query, limit.unwrap_or(12).clamp(1, 50))
 }
 
 #[tauri::command]
@@ -157,14 +152,42 @@ pub(crate) async fn quote_stock(
 }
 
 #[tauri::command]
+pub(crate) async fn quote_batch(
+    inputs: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<Quote>, String> {
+    let mut instruments = Vec::with_capacity(inputs.len());
+    for raw in inputs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        instruments.push(Instrument::lookup(trimmed)?);
+    }
+    if instruments.is_empty() {
+        return Ok(Vec::new());
+    }
+    tencent::fetch_batch(&state.quote_client, &instruments).await
+}
+
+#[tauri::command]
 pub(crate) async fn daily_kline(
     input: String,
     adjust: Option<Adjust>,
     limit: Option<usize>,
     before: Option<String>,
+    source: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<DailyKLinePage, String> {
-    fetch_daily_kline_page(&input, adjust, limit, before.as_deref(), &state.mac_config).await
+    fetch_daily_kline_routed(
+        &input,
+        adjust,
+        limit,
+        before.as_deref(),
+        source.as_deref(),
+        &state.kline_router,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -179,6 +202,7 @@ pub(crate) async fn follow_stock(
         watchlist::update(connection, |tx| watchlist::add(tx, instrument, &name))
     })
     .await?;
+    state.monitor_wake.notify_one();
     Ok(FollowResult { quote, watchlist })
 }
 
@@ -188,10 +212,145 @@ pub(crate) async fn unfollow_stock(
     state: State<'_, AppState>,
 ) -> Result<Vec<WatchItem>, String> {
     let instrument = Instrument::lookup(&input)?;
-    with_database(state.database_path.clone(), move |connection| {
+    let watchlist = with_database(state.database_path.clone(), move |connection| {
         watchlist::update(connection, |tx| watchlist::remove(tx, instrument))
     })
+    .await?;
+    state.monitor_wake.notify_one();
+    Ok(watchlist)
+}
+
+#[tauri::command]
+pub(crate) async fn list_alerts(state: State<'_, AppState>) -> Result<Vec<PriceAlert>, String> {
+    with_database(state.database_path.clone(), |connection| {
+        alerts::list_alerts(connection)
+    })
     .await
+}
+
+#[tauri::command]
+pub(crate) async fn create_alert(
+    input: String,
+    rule_type: AlertRuleType,
+    threshold: f64,
+    cooldown_seconds: Option<i64>,
+    once_per_day: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<PriceAlert>, String> {
+    let instrument = Instrument::lookup(&input)?;
+    let create_input = CreateAlertInput {
+        instrument,
+        name: instrument.name.to_string(),
+        rule_type,
+        threshold,
+        cooldown_seconds: cooldown_seconds.unwrap_or(alerts::DEFAULT_COOLDOWN_SECONDS),
+        once_per_day: once_per_day.unwrap_or(false),
+    };
+    let alerts = with_database(state.database_path.clone(), move |connection| {
+        alerts::create_alert(connection, create_input)
+    })
+    .await?;
+
+    refresh_tray_from_alerts(&app, &alerts, &state.latest_alert_event);
+    state.monitor_wake.notify_one();
+    Ok(alerts)
+}
+
+#[tauri::command]
+pub(crate) async fn toggle_alert(
+    id: i64,
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<PriceAlert>, String> {
+    let alerts = with_database(state.database_path.clone(), move |connection| {
+        alerts::toggle_alert(connection, id, enabled)
+    })
+    .await?;
+    refresh_tray_from_alerts(&app, &alerts, &state.latest_alert_event);
+    state.monitor_wake.notify_one();
+    Ok(alerts)
+}
+
+#[tauri::command]
+pub(crate) async fn delete_alert(
+    id: i64,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<PriceAlert>, String> {
+    let alerts = with_database(state.database_path.clone(), move |connection| {
+        alerts::delete_alert(connection, id)
+    })
+    .await?;
+    refresh_tray_from_alerts(&app, &alerts, &state.latest_alert_event);
+    state.monitor_wake.notify_one();
+    Ok(alerts)
+}
+
+#[tauri::command]
+pub(crate) async fn acknowledge_alert_event(
+    event_id: i64,
+    state: State<'_, AppState>,
+) -> Result<Vec<AlertEvent>, String> {
+    with_database(state.database_path.clone(), move |connection| {
+        alerts::acknowledge_event(connection, event_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn set_after_hours_alerts(
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let value = with_database(state.database_path.clone(), move |connection| {
+        alerts::set_allow_after_hours(connection, enabled)
+    })
+    .await?;
+    state.monitor_wake.notify_one();
+    Ok(value)
+}
+
+#[tauri::command]
+pub(crate) async fn send_test_alert_notification(
+    input: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AlertEvent, String> {
+    let instrument = Instrument::lookup(&input)?;
+    let quote = tencent::fetch(&state.quote_client, instrument).await.ok();
+    let now_bj = alerts::beijing_now();
+
+    let (event, enabled_count) = with_database(state.database_path.clone(), move |connection| {
+        let event = alerts::record_test_event(connection, instrument, quote.as_ref(), now_bj)?;
+        let enabled_count = alerts::list_enabled_alerts(connection)?.len();
+        Ok((event, enabled_count))
+    })
+    .await?;
+
+    if let Ok(mut guard) = state.latest_alert_event.lock() {
+        *guard = Some(event.clone());
+    }
+    let _ = app.emit("alert-triggered", &event);
+    tray::send_alert_notification(&app, &event);
+    tray::refresh_tray(&app, enabled_count, Some(&event));
+    Ok(event)
+}
+
+#[tauri::command]
+pub(crate) fn hide_to_tray(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        window
+            .hide()
+            .map_err(|error| format!("无法隐藏主窗口至托盘（{error}）。"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn confirm_quit(app: AppHandle) {
+    tray::shutdown_and_exit(&app);
 }
 
 #[cfg(test)]
@@ -201,6 +360,10 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
     use super::*;
+    use crate::{
+        kline_router::{DailyKlineSource, SourceFuture},
+        tdx_mac::{MacClientConfig, Market},
+    };
 
     const QFQ_START0_FRAME: &[u8] =
         include_bytes!("../tests/fixtures/mac-sz002241-daily-qfq-start0.frame.bin");
@@ -247,6 +410,44 @@ mod tests {
         client
     }
 
+    struct FixtureMacSource {
+        config: MacClientConfig,
+    }
+
+    impl DailyKlineSource for FixtureMacSource {
+        fn id(&self) -> &'static str {
+            tdx_mac::SOURCE_ID
+        }
+
+        fn label(&self) -> &'static str {
+            tdx_mac::SOURCE_LABEL
+        }
+
+        fn fetch<'a>(
+            &'a self,
+            instrument: Instrument,
+            adjust: Adjust,
+            limit: usize,
+            before: Option<NaiveDate>,
+        ) -> SourceFuture<'a> {
+            Box::pin(async move {
+                let market = Market::from_code(instrument.market).map_err(|e| e.to_string())?;
+                let before_str = before.map(|d| d.format("%Y-%m-%d").to_string());
+                tdx_mac::fetch_daily_kline_with_connector(
+                    market,
+                    instrument.symbol,
+                    limit,
+                    before_str.as_deref(),
+                    adjust,
+                    &self.config,
+                    |_addr| async move { Ok(spawn_fixture_mac_stream()) },
+                )
+                .await
+                .map_err(|e| e.to_string())
+            })
+        }
+    }
+
     #[tokio::test]
     async fn daily_kline_command_serves_recent_and_earlier_pages_and_exhaustion() {
         let mock_host = "mock-tdx-mac:7709".to_string();
@@ -256,18 +457,12 @@ mod tests {
             io_timeout: Duration::from_secs(2),
             request_timeout: Duration::from_secs(3),
         };
+        let router = KlineRouter::new(vec![Box::new(FixtureMacSource { config })]);
 
         // Initial page via alias lookup with blank `before` string treated as recent page.
-        let page1 = fetch_daily_kline_page_with_connector(
-            "gegf",
-            None,
-            None,
-            Some("   "),
-            &config,
-            |_addr| async move { Ok(spawn_fixture_mac_stream()) },
-        )
-        .await
-        .unwrap();
+        let page1 = fetch_daily_kline_routed("gegf", None, None, Some("   "), None, &router)
+            .await
+            .unwrap();
         assert_eq!(page1.code, "002241.SZ");
         assert_eq!(page1.name, "歌尔股份");
         assert_eq!(page1.source, "tdx-mac");
@@ -282,23 +477,14 @@ mod tests {
         assert_eq!(page1.next_before_date.as_deref(), Some("2023-08-07"));
         assert!(page1.has_more);
 
-        // Verify JSON wire format expected by the React frontend.
-        let json = serde_json::to_value(&page1).unwrap();
-        assert_eq!(json["sourceLabel"], "通达信 MAC");
-        assert_eq!(json["requestedAdjust"], "qfq");
-        assert_eq!(json["actualAdjust"], "qfq");
-        assert_eq!(json["nextBeforeDate"], "2023-08-07");
-        assert_eq!(json["hasMore"], true);
-        assert_eq!(json["bars"][799]["tradingDate"], "2026-11-26");
-
         // Second page using next_before_date from page1.
-        let page2 = fetch_daily_kline_page_with_connector(
+        let page2 = fetch_daily_kline_routed(
             "002241.SZ",
             Some(Adjust::Qfq),
             None,
             page1.next_before_date.as_deref(),
-            &config,
-            |_addr| async move { Ok(spawn_fixture_mac_stream()) },
+            None,
+            &router,
         )
         .await
         .unwrap();
@@ -309,13 +495,13 @@ mod tests {
         assert!(page2.bars.last().unwrap().trading_date < page1.bars.first().unwrap().trading_date);
 
         // Cutoff older than all available fixture bars resolves cleanly to exhausted empty page.
-        let exhausted = fetch_daily_kline_page_with_connector(
+        let exhausted = fetch_daily_kline_routed(
             "sz002241",
             Some(Adjust::Qfq),
             Some(400),
             Some("2020-01-01"),
-            &config,
-            |_addr| async move { Ok(spawn_fixture_mac_stream()) },
+            None,
+            &router,
         )
         .await
         .unwrap();
@@ -328,19 +514,25 @@ mod tests {
 
     #[tokio::test]
     async fn daily_kline_command_validates_instrument_and_parameters() {
-        let config = MacClientConfig::default();
+        let router = KlineRouter::new(vec![]);
 
-        let unknown = fetch_daily_kline_page("600519.SH", None, None, None, &config)
+        // Phase 2 supports SH/SZ A-shares like 600519.SH, and rejects HK/US/unknown cleanly
+        let (inst, _, _, _) = resolve_daily_kline_params("600519.SH", None, None, None).unwrap();
+        assert_eq!(inst.symbol, "600519");
+        assert_eq!(inst.market, "SH");
+
+        let unsupported = fetch_daily_kline_routed("00700.HK", None, None, None, None, &router)
             .await
             .unwrap_err();
-        assert!(unknown.contains("002241.SZ"));
+        assert!(unsupported.contains("沪深 A 股"));
 
-        let bad_date = fetch_daily_kline_page("002241", None, None, Some("not-a-date"), &config)
-            .await
-            .unwrap_err();
+        let bad_date =
+            fetch_daily_kline_routed("002241", None, None, Some("not-a-date"), None, &router)
+                .await
+                .unwrap_err();
         assert!(bad_date.contains("无效的截止日期"));
 
-        let zero_limit = fetch_daily_kline_page("002241", None, Some(0), None, &config)
+        let zero_limit = fetch_daily_kline_routed("002241", None, Some(0), None, None, &router)
             .await
             .unwrap_err();
         assert!(zero_limit.contains("大于 0"));

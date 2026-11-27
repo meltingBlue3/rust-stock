@@ -1,0 +1,909 @@
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    future::Future,
+    io::Read,
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
+};
+
+use chrono::NaiveDate;
+use flate2::read::ZlibDecoder;
+use thiserror::Error;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
+
+use crate::tdx_mac::{
+    Adjust, DAILY_PERIOD_CODE, DailyBar, DailyKLinePage, Market, fill_volume_ratio, normalize_zero,
+    probe_reachable_hosts, round_ties_even,
+};
+
+pub const SOURCE_ID: &str = "tdx";
+pub const SOURCE_LABEL: &str = "通达信标准";
+
+/// Built-in standard TDX main quotation hosts from locked `gotdx` (`hosts.go`).
+pub const MAIN_HOSTS: &[(&str, &str)] = &[
+    ("通达信深圳双线主站1", "110.41.147.114:7709"),
+    ("通达信深圳双线主站2", "110.41.2.72:7709"),
+    ("通达信上海双线主站4", "123.60.164.122:7709"),
+    ("通达信上海双线主站6", "124.70.199.56:7709"),
+    ("通达信上海双线主站9", "121.36.225.169:7709"),
+    ("通达信上海双线主站10", "123.60.70.228:7709"),
+    ("通达信广州双线主站4", "124.71.9.153:7709"),
+    ("通达信上海腾讯云1", "122.51.120.217:7709"),
+    ("通达信北京腾讯云1", "62.234.50.143:7709"),
+    ("通达信广州腾讯云1", "111.230.186.52:7709"),
+];
+
+const KMSG_CMD1: u16 = 0x000d;
+const KMSG_SECURITYBARS: u16 = 0x0523;
+const KLINE_TYPE_DAILY: u16 = 4;
+// Standard TDX `0x0523` caps wire count at 800; since `encode_security_bars_request`
+// adds 1 reference bar for `pre_close`, the max usable page size is 799 (wire_count = 800).
+const STD_PAGE_SIZE: u16 = 799;
+const MAX_DEEP_BARS: usize = 8000;
+const RESPONSE_HEADER_BYTES: usize = 16;
+const MAX_MESSAGE_BYTES: usize = 1 << 15;
+const MAX_UNZIP_RATIO: usize = 8;
+const MAX_UNZIP_BYTES: usize = MAX_MESSAGE_BYTES * MAX_UNZIP_RATIO;
+const HELLO1_MIN_RESPONSE_BYTES: usize = 189;
+
+static SEQ_COUNTER: AtomicU32 = AtomicU32::new(1);
+
+fn next_seq_id() -> u32 {
+    SEQ_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TdxStdConfig {
+    pub hosts: Vec<String>,
+    pub probe_timeout: Duration,
+    pub io_timeout: Duration,
+    pub request_timeout: Duration,
+}
+
+impl Default for TdxStdConfig {
+    fn default() -> Self {
+        Self {
+            hosts: MAIN_HOSTS
+                .iter()
+                .map(|(_, addr)| (*addr).to_string())
+                .collect(),
+            probe_timeout: Duration::from_secs(3),
+            io_timeout: Duration::from_secs(8),
+            request_timeout: Duration::from_secs(8),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StdRespHeader {
+    pub i1: u32,
+    pub i2: u8,
+    pub seq_id: u32,
+    pub i3: u8,
+    pub method: u16,
+    pub zip_size: u16,
+    pub unzip_size: u16,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawStdBar {
+    pub trading_date: NaiveDate,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+    pub amount: f64,
+    pub pre_close: Option<f64>,
+}
+
+#[derive(Debug, Error, PartialEq)]
+pub enum TdxStdError {
+    #[error("无效的通达信标准协议参数：{0}")]
+    InvalidParameter(String),
+    #[error("通达信标准协议请求超时。")]
+    Timeout,
+    #[error("连接通达信标准行情主站失败（{0}）。")]
+    Connect(String),
+    #[error("通达信标准协议网络读写失败（{0}）。")]
+    Io(String),
+    #[error("通达信标准协议握手失败（{0}）。")]
+    Handshake(String),
+    #[error("通达信标准协议返回了不匹配的命令码（期望 0x{expected:04x}，实际 0x{actual:04x}）。")]
+    WrongMethod { expected: u16, actual: u16 },
+    #[error("通达信标准协议响应帧超出安全大小上限。")]
+    FrameTooLarge,
+    #[error("通达信标准协议响应解压失败（{0}）。")]
+    Decompress(String),
+    #[error("通达信标准协议响应数据不完整（{0}）。")]
+    Truncated(String),
+    #[error("通达信标准协议返回了异常的 K 线记录。")]
+    InvalidRecord,
+    #[error("通达信标准协议在偏移 {start} 返回了全量重复的历史分片。")]
+    DuplicatePage { start: u16 },
+    #[error("通达信标准主站未返回该标的的日 K 数据。")]
+    NoData,
+}
+
+/// Encodes `Hello1` (`0x000d`) main-host handshake frame matching locked `gotdx`.
+pub fn encode_hello1_request(seq_id: u32) -> [u8; 13] {
+    let mut frame = [0u8; 13];
+    frame[0] = 0x0c; // Zip
+    frame[1..5].copy_from_slice(&seq_id.to_le_bytes());
+    frame[5] = 0x01; // PacketType
+    frame[6..8].copy_from_slice(&3u16.to_le_bytes()); // PkgLen1 = 2 + 1
+    frame[8..10].copy_from_slice(&3u16.to_le_bytes()); // PkgLen2 = 2 + 1
+    frame[10..12].copy_from_slice(&KMSG_CMD1.to_le_bytes());
+    frame[12] = 0x01; // fixed handshake payload
+    frame
+}
+
+/// Encodes `KMSG_SECURITYBARS` (`0x0523`) daily K-line request matching locked `gotdx`.
+///
+/// `gotdx` increments `count` by 1 on the wire so the first bar acts as `pre_close` reference.
+pub fn encode_security_bars_request(
+    seq_id: u32,
+    market: Market,
+    symbol: &str,
+    start: u16,
+    count: u16,
+    adjust: Adjust,
+) -> Result<[u8; 38], TdxStdError> {
+    let trimmed = symbol.trim();
+    if trimmed.len() != 6 || !trimmed.is_ascii() {
+        return Err(TdxStdError::InvalidParameter(format!(
+            "标的代码「{symbol}」须为 6 位 ASCII 字符。"
+        )));
+    }
+    let wire_count = count
+        .checked_add(1)
+        .ok_or_else(|| TdxStdError::InvalidParameter("单页请求条数溢出。".into()))?;
+
+    let mut frame = [0u8; 38];
+    // ReqHeader (12 bytes)
+    frame[0] = 0x0c;
+    frame[1..5].copy_from_slice(&seq_id.to_le_bytes());
+    frame[5] = 0x00;
+    frame[6..8].copy_from_slice(&0x001cu16.to_le_bytes()); // PkgLen1 = 28
+    frame[8..10].copy_from_slice(&0x001cu16.to_le_bytes()); // PkgLen2 = 28
+    frame[10..12].copy_from_slice(&KMSG_SECURITYBARS.to_le_bytes());
+    // GetSecurityBarsRequest (26 bytes)
+    frame[12..14].copy_from_slice(&market.code_u16().to_le_bytes());
+    frame[14..20].copy_from_slice(trimmed.as_bytes());
+    frame[20..22].copy_from_slice(&KLINE_TYPE_DAILY.to_le_bytes());
+    frame[22..24].copy_from_slice(&1u16.to_le_bytes()); // times = 1
+    frame[24..26].copy_from_slice(&start.to_le_bytes());
+    frame[26..28].copy_from_slice(&wire_count.to_le_bytes());
+    frame[28..30].copy_from_slice(&adjust.code_u16().to_le_bytes());
+    // frame[30..38] reserved zeroes
+    Ok(frame)
+}
+
+pub fn decode_response_header(
+    bytes: &[u8],
+    expected_method: u16,
+) -> Result<StdRespHeader, TdxStdError> {
+    if bytes.len() < RESPONSE_HEADER_BYTES {
+        return Err(TdxStdError::Truncated(format!(
+            "header len {} < {RESPONSE_HEADER_BYTES}",
+            bytes.len()
+        )));
+    }
+    let header = StdRespHeader {
+        i1: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        i2: bytes[4],
+        seq_id: u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]),
+        i3: bytes[9],
+        method: u16::from_le_bytes([bytes[10], bytes[11]]),
+        zip_size: u16::from_le_bytes([bytes[12], bytes[13]]),
+        unzip_size: u16::from_le_bytes([bytes[14], bytes[15]]),
+    };
+    if header.method != expected_method {
+        return Err(TdxStdError::WrongMethod {
+            expected: expected_method,
+            actual: header.method,
+        });
+    }
+    if usize::from(header.zip_size) > MAX_MESSAGE_BYTES {
+        return Err(TdxStdError::FrameTooLarge);
+    }
+    if header.zip_size != header.unzip_size && usize::from(header.unzip_size) > MAX_UNZIP_BYTES {
+        return Err(TdxStdError::FrameTooLarge);
+    }
+    Ok(header)
+}
+
+pub fn decompress_body(header: StdRespHeader, body: &[u8]) -> Result<Vec<u8>, TdxStdError> {
+    if body.len() != usize::from(header.zip_size) {
+        return Err(TdxStdError::Truncated(format!(
+            "body len {} != zip_size {}",
+            body.len(),
+            header.zip_size
+        )));
+    }
+    if header.zip_size == header.unzip_size {
+        return Ok(body.to_vec());
+    }
+    let mut decoder = ZlibDecoder::new(body).take((MAX_UNZIP_BYTES + 1) as u64);
+    let mut out = Vec::with_capacity(usize::from(header.unzip_size));
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| TdxStdError::Decompress(e.to_string()))?;
+    if out.len() > MAX_UNZIP_BYTES {
+        return Err(TdxStdError::FrameTooLarge);
+    }
+    Ok(out)
+}
+
+/// Decodes TDX signed variable-length integer (`getprice` in `gotdx/proto/proto.go`).
+pub fn decode_var_price(data: &[u8], pos: &mut usize) -> Result<i64, TdxStdError> {
+    let first = *data.get(*pos).ok_or_else(|| {
+        TdxStdError::Truncated(format!("varint start pos={} len={}", *pos, data.len()))
+    })?;
+    let mut value = i64::from(first & 0x3f);
+    let negative = (first & 0x40) != 0;
+    let mut shift: u32 = 6;
+
+    if (first & 0x80) != 0 {
+        loop {
+            *pos += 1;
+            let byte = *data.get(*pos).ok_or_else(|| {
+                TdxStdError::Truncated(format!("varint cont pos={} len={}", *pos, data.len()))
+            })?;
+            if shift >= 56 {
+                return Err(TdxStdError::InvalidRecord);
+            }
+            value += i64::from(byte & 0x7f) << shift;
+            shift += 7;
+            if (byte & 0x80) == 0 {
+                break;
+            }
+        }
+    }
+    *pos += 1;
+    Ok(if negative { -value } else { value })
+}
+
+fn decode_daily_date(num: u32) -> Option<NaiveDate> {
+    let year = i32::try_from(num / 10_000).ok()?;
+    let month = (num % 10_000) / 100;
+    let day = num % 100;
+    if !(1990..=2100).contains(&year) {
+        return None;
+    }
+    NaiveDate::from_ymd_opt(year, month, day)
+}
+
+fn read_u32_le(data: &[u8], pos: &mut usize) -> Result<u32, TdxStdError> {
+    let slice = data
+        .get(*pos..*pos + 4)
+        .ok_or_else(|| TdxStdError::Truncated(format!("u32 pos={} len={}", *pos, data.len())))?;
+    *pos += 4;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_f32_le(data: &[u8], pos: &mut usize) -> Result<f64, TdxStdError> {
+    let bits = read_u32_le(data, pos)?;
+    let value = f64::from(f32::from_bits(bits));
+    if !value.is_finite() {
+        return Err(TdxStdError::InvalidRecord);
+    }
+    Ok(value)
+}
+
+pub fn parse_security_bars_payload(data: &[u8]) -> Result<Vec<RawStdBar>, TdxStdError> {
+    if data.len() < 2 {
+        return Err(TdxStdError::Truncated(format!(
+            "payload len {} < 2",
+            data.len()
+        )));
+    }
+    let raw_count = u16::from_le_bytes([data[0], data[1]]);
+    let mut pos = 2usize;
+    let mut bars = Vec::with_capacity(usize::from(raw_count).saturating_sub(1));
+    let mut pre_close_raw: i64 = 0;
+
+    for idx in 0..raw_count {
+        let date_num = read_u32_le(data, &mut pos)?;
+        let trading_date = decode_daily_date(date_num).ok_or(TdxStdError::InvalidRecord)?;
+        let open_raw = decode_var_price(data, &mut pos)?;
+        let close_raw = decode_var_price(data, &mut pos)?;
+        let high_raw = decode_var_price(data, &mut pos)?;
+        let low_raw = decode_var_price(data, &mut pos)?;
+        let volume = read_f32_le(data, &mut pos)?;
+        let amount = read_f32_le(data, &mut pos)?;
+
+        // Probe optional 4-byte index up/down count suffix matching `gotdx`.
+        if pos + 4 <= data.len() {
+            let probe_num =
+                u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+            if decode_daily_date(probe_num).is_none() {
+                pos += 4;
+            }
+        }
+
+        let bar_pre_close = if idx > 0 && pre_close_raw > 0 {
+            Some(pre_close_raw as f64 / 1000.0)
+        } else {
+            None
+        };
+        pre_close_raw = close_raw;
+
+        // First bar is the extra reference bar requested by `count + 1`.
+        if idx == 0 {
+            continue;
+        }
+
+        bars.push(RawStdBar {
+            trading_date,
+            open: open_raw as f64 / 1000.0,
+            high: high_raw as f64 / 1000.0,
+            low: low_raw as f64 / 1000.0,
+            close: close_raw as f64 / 1000.0,
+            volume: volume.max(0.0),
+            amount: amount.max(0.0),
+            pre_close: bar_pre_close,
+        });
+    }
+
+    Ok(bars)
+}
+
+async fn exchange_frame<S>(
+    stream: &mut S,
+    request_bytes: &[u8],
+    expected_method: u16,
+) -> Result<Vec<u8>, TdxStdError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    stream
+        .write_all(request_bytes)
+        .await
+        .map_err(|e| TdxStdError::Io(e.to_string()))?;
+    let mut header_bytes = [0u8; RESPONSE_HEADER_BYTES];
+    stream
+        .read_exact(&mut header_bytes)
+        .await
+        .map_err(|e| TdxStdError::Io(e.to_string()))?;
+    let header = decode_response_header(&header_bytes, expected_method)?;
+    let mut body = vec![0u8; usize::from(header.zip_size)];
+    stream
+        .read_exact(&mut body)
+        .await
+        .map_err(|e| TdxStdError::Io(e.to_string()))?;
+    decompress_body(header, &body)
+}
+
+async fn handshake_hello1<S>(stream: &mut S) -> Result<(), TdxStdError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let req = encode_hello1_request(next_seq_id());
+    let payload = exchange_frame(stream, &req, KMSG_CMD1).await?;
+    if payload.len() < HELLO1_MIN_RESPONSE_BYTES {
+        return Err(TdxStdError::Handshake(format!(
+            "Hello1 响应长度不足（{} 字节）",
+            payload.len()
+        )));
+    }
+    Ok(())
+}
+
+pub async fn fetch_daily_kline(
+    market: Market,
+    symbol: &str,
+    name: &str,
+    limit: usize,
+    before: Option<NaiveDate>,
+    adjust: Adjust,
+    config: &TdxStdConfig,
+) -> Result<DailyKLinePage, TdxStdError> {
+    if limit == 0 {
+        return Err(TdxStdError::InvalidParameter("请求条数必须大于 0。".into()));
+    }
+    if config.hosts.is_empty() {
+        return Err(TdxStdError::Connect("未配置通达信标准主站地址。".into()));
+    }
+
+    let deadline = Instant::now() + config.request_timeout;
+    let candidates = if config.hosts.len() == 1 {
+        config.hosts.clone()
+    } else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(TdxStdError::Timeout);
+        }
+        let probe_budget = config
+            .probe_timeout
+            .min(remaining / 3)
+            .max(Duration::from_millis(1));
+        let probed = probe_reachable_hosts(&config.hosts, probe_budget).await;
+        if probed.is_empty() {
+            config.hosts.iter().take(3).cloned().collect()
+        } else {
+            probed.into_iter().take(3).collect()
+        }
+    };
+
+    fetch_daily_from_candidates_with(
+        &candidates,
+        market,
+        symbol,
+        name,
+        limit,
+        before,
+        adjust,
+        deadline,
+        config.io_timeout,
+        |addr| async move {
+            let stream = TcpStream::connect(&addr)
+                .await
+                .map_err(|e| TdxStdError::Connect(format!("{addr}: {e}")))?;
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_daily_from_candidates_with<C, Fut, S>(
+    candidates: &[String],
+    market: Market,
+    symbol: &str,
+    name: &str,
+    limit: usize,
+    before: Option<NaiveDate>,
+    adjust: Adjust,
+    deadline: Instant,
+    io_timeout: Duration,
+    mut connect: C,
+) -> Result<DailyKLinePage, TdxStdError>
+where
+    C: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<S, TdxStdError>>,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut last_error: Option<TdxStdError> = None;
+    let total = candidates.len();
+
+    for (idx, addr) in candidates.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_error.unwrap_or(TdxStdError::Timeout));
+        }
+        let remaining_hosts = (total - idx) as u32;
+        let host_budget = (remaining / remaining_hosts)
+            .min(io_timeout)
+            .max(Duration::from_millis(1));
+
+        let connect_fut = connect(addr.clone());
+        let attempt = async move {
+            let mut stream = connect_fut.await?;
+            fetch_daily_from_stream(
+                &mut stream,
+                addr,
+                market,
+                symbol,
+                name,
+                limit,
+                before,
+                adjust,
+                host_budget,
+            )
+            .await
+        };
+
+        match timeout(host_budget, attempt).await {
+            Ok(Ok(page)) => return Ok(page),
+            Ok(Err(err)) => last_error = Some(err),
+            Err(_) => last_error = Some(TdxStdError::Timeout),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| TdxStdError::Connect("无可用的通达信标准主站。".into())))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_daily_from_stream<S>(
+    stream: &mut S,
+    addr: &str,
+    market: Market,
+    symbol: &str,
+    name: &str,
+    limit: usize,
+    before: Option<NaiveDate>,
+    adjust: Adjust,
+    io_timeout: Duration,
+) -> Result<DailyKLinePage, TdxStdError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    timeout(io_timeout, handshake_hello1(stream))
+        .await
+        .map_err(|_| TdxStdError::Timeout)??;
+
+    let effective_limit = limit.min(MAX_DEEP_BARS);
+    let mut by_date: BTreeMap<NaiveDate, RawStdBar> = BTreeMap::new();
+    let mut start: u16 = 0;
+    let mut saw_any = false;
+    let mut server_exhausted = false;
+
+    loop {
+        let req = encode_security_bars_request(
+            next_seq_id(),
+            market,
+            symbol,
+            start,
+            STD_PAGE_SIZE,
+            adjust,
+        )?;
+        let payload = timeout(io_timeout, exchange_frame(stream, &req, KMSG_SECURITYBARS))
+            .await
+            .map_err(|_| TdxStdError::Timeout)??;
+        let chunk = parse_security_bars_payload(&payload)?;
+        let chunk_len = chunk.len();
+        if chunk_len == 0 {
+            server_exhausted = true;
+            break;
+        }
+        saw_any = true;
+
+        let mut added = 0usize;
+        for bar in chunk {
+            if let Entry::Vacant(slot) = by_date.entry(bar.trading_date) {
+                slot.insert(bar);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            return Err(TdxStdError::DuplicatePage { start });
+        }
+        if chunk_len < usize::from(STD_PAGE_SIZE) {
+            server_exhausted = true;
+            break;
+        }
+
+        let Some(next_start) = start.checked_add(chunk_len as u16) else {
+            break;
+        };
+        start = next_start;
+
+        let matching = match before {
+            Some(cutoff) => by_date.range(..=cutoff).count(),
+            None => by_date.len(),
+        };
+        if matching > effective_limit || by_date.len() >= MAX_DEEP_BARS {
+            break;
+        }
+    }
+
+    if !saw_any {
+        return Err(TdxStdError::NoData);
+    }
+
+    let all_sorted: Vec<RawStdBar> = by_date.into_values().collect();
+    let matching_indices: Vec<usize> = all_sorted
+        .iter()
+        .enumerate()
+        .filter(|(_, bar)| before.is_none_or(|cutoff| bar.trading_date <= cutoff))
+        .map(|(i, _)| i)
+        .collect();
+
+    let total_matching = matching_indices.len();
+    let has_more = if total_matching > effective_limit {
+        true
+    } else {
+        !server_exhausted && total_matching > 0
+    };
+
+    let selected = if total_matching > effective_limit {
+        &matching_indices[total_matching - effective_limit..]
+    } else {
+        &matching_indices[..]
+    };
+
+    let mut bars = Vec::with_capacity(selected.len());
+    for &idx in selected {
+        let raw = &all_sorted[idx];
+        let prev_close = if idx > 0 {
+            Some(all_sorted[idx - 1].close)
+        } else {
+            raw.pre_close
+        };
+        let (change_value, change_percent, amplitude) =
+            match prev_close.filter(|price| *price > 0.0) {
+                Some(prev) => (
+                    Some(round_ties_even(raw.close - prev, 2)),
+                    Some(round_ties_even((raw.close - prev) / prev * 100.0, 2)),
+                    Some(round_ties_even((raw.high - raw.low) / prev * 100.0, 2)),
+                ),
+                None => (None, None, None),
+            };
+        bars.push(DailyBar {
+            trading_date: raw.trading_date.format("%Y-%m-%d").to_string(),
+            open: round_ties_even(raw.open, 2),
+            high: round_ties_even(raw.high, 2),
+            low: round_ties_even(raw.low, 2),
+            close: round_ties_even(raw.close, 2),
+            volume: normalize_zero(raw.volume.round_ties_even()),
+            amount: round_ties_even(raw.amount, 2),
+            turnover_rate: None,
+            change_value,
+            change_percent,
+            amplitude,
+            volume_ratio: None,
+        });
+    }
+    fill_volume_ratio(&mut bars);
+
+    let oldest_date = selected.first().map(|&idx| all_sorted[idx].trading_date);
+    let latest_date = selected.last().map(|&idx| all_sorted[idx].trading_date);
+    let next_before_date = if has_more {
+        oldest_date
+            .and_then(|d| d.pred_opt())
+            .map(|d| d.format("%Y-%m-%d").to_string())
+    } else {
+        None
+    };
+
+    Ok(DailyKLinePage {
+        code: format!("{}.{}", symbol.trim(), market.suffix()),
+        name: name.to_string(),
+        source: SOURCE_ID.to_string(),
+        source_label: SOURCE_LABEL.to_string(),
+        host: Some(addr.to_string()),
+        period: DAILY_PERIOD_CODE.to_string(),
+        requested_adjust: adjust,
+        actual_adjust: adjust,
+        latest_trading_date: latest_date.map(|d| d.format("%Y-%m-%d").to_string()),
+        oldest_trading_date: oldest_date.map(|d| d.format("%Y-%m-%d").to_string()),
+        next_before_date,
+        has_more,
+        bars,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use flate2::{Compression, write::ZlibEncoder};
+
+    use super::*;
+
+    fn encode_var_price(mut value: i64) -> Vec<u8> {
+        let negative = value < 0;
+        if negative {
+            value = -value;
+        }
+        let mut out = Vec::new();
+        let mut first = (value & 0x3f) as u8;
+        if negative {
+            first |= 0x40;
+        }
+        value >>= 6;
+        if value > 0 {
+            first |= 0x80;
+        }
+        out.push(first);
+        while value > 0 {
+            let mut next = (value & 0x7f) as u8;
+            value >>= 7;
+            if value > 0 {
+                next |= 0x80;
+            }
+            out.push(next);
+        }
+        out
+    }
+
+    fn build_frame(method: u16, payload: &[u8], compress: bool) -> Vec<u8> {
+        let (body, unzip_size) = if compress {
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(payload).unwrap();
+            (encoder.finish().unwrap(), payload.len() as u16)
+        } else {
+            (payload.to_vec(), payload.len() as u16)
+        };
+        let mut frame = vec![0u8; 16 + body.len()];
+        frame[10..12].copy_from_slice(&method.to_le_bytes());
+        frame[12..14].copy_from_slice(&(body.len() as u16).to_le_bytes());
+        frame[14..16].copy_from_slice(&unzip_size.to_le_bytes());
+        frame[16..].copy_from_slice(&body);
+        frame
+    }
+
+    fn build_bars_payload(rows: &[(u32, i64, i64, i64, i64, f32, f32)]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(rows.len() as u16).to_le_bytes());
+        for &(ymd, open, close, high, low, vol, amount) in rows {
+            payload.extend_from_slice(&ymd.to_le_bytes());
+            payload.extend_from_slice(&encode_var_price(open));
+            payload.extend_from_slice(&encode_var_price(close));
+            payload.extend_from_slice(&encode_var_price(high));
+            payload.extend_from_slice(&encode_var_price(low));
+            payload.extend_from_slice(&vol.to_le_bytes());
+            payload.extend_from_slice(&amount.to_le_bytes());
+        }
+        payload
+    }
+
+    #[test]
+    fn encodes_requests_and_decodes_varint_prices_and_bars() {
+        let hello = encode_hello1_request(1);
+        assert_eq!(hello[0], 0x0c);
+        assert_eq!(u16::from_le_bytes([hello[6], hello[7]]), 3);
+        assert_eq!(u16::from_le_bytes([hello[10], hello[11]]), KMSG_CMD1);
+        assert_eq!(hello[12], 0x01);
+
+        let req =
+            encode_security_bars_request(2, Market::Sz, "002241", 0, 799, Adjust::Qfq).unwrap();
+        assert_eq!(u16::from_le_bytes([req[6], req[7]]), 0x1c);
+        assert_eq!(u16::from_le_bytes([req[10], req[11]]), KMSG_SECURITYBARS);
+        assert_eq!(u16::from_le_bytes([req[12], req[13]]), 0); // SZ
+        assert_eq!(&req[14..20], b"002241");
+        assert_eq!(u16::from_le_bytes([req[20], req[21]]), 4); // Daily
+        assert_eq!(u16::from_le_bytes([req[26], req[27]]), 800); // count + 1
+        assert_eq!(u16::from_le_bytes([req[28], req[29]]), 1); // QFQ
+
+        for sample in [0, 1, -1, 63, -63, 64, -64, 21_610, -21_610, 1_548_600] {
+            let encoded = encode_var_price(sample);
+            let mut pos = 0;
+            assert_eq!(decode_var_price(&encoded, &mut pos).unwrap(), sample);
+            assert_eq!(pos, encoded.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn performs_hello1_handshake_and_paginates_over_duplex_stream() {
+        let (client_stream, mut server) = tokio::io::duplex(16_384);
+        tokio::spawn(async move {
+            let mut hello_req = [0u8; 13];
+            server.read_exact(&mut hello_req).await.unwrap();
+            let hello_payload = vec![0x20u8; 200];
+            server
+                .write_all(&build_frame(KMSG_CMD1, &hello_payload, false))
+                .await
+                .unwrap();
+
+            let mut bar_req = [0u8; 38];
+            while server.read_exact(&mut bar_req).await.is_ok() {
+                // Return reference bar (2026-11-24) + 2 usable bars (2026-11-25, 2026-11-26) compressed via zlib.
+                let payload = build_bars_payload(&[
+                    (
+                        20261124,
+                        22130,
+                        22820,
+                        23420,
+                        21980,
+                        119557900.0,
+                        2728910000.0,
+                    ),
+                    (
+                        20261125,
+                        22600,
+                        21820,
+                        23140,
+                        21810,
+                        74959600.0,
+                        1678912000.0,
+                    ),
+                    (
+                        20261126,
+                        22020,
+                        21610,
+                        22150,
+                        21380,
+                        55013560.0,
+                        1194571392.0,
+                    ),
+                ]);
+                let frame = build_frame(KMSG_SECURITYBARS, &payload, true);
+                if server.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut opt_stream = Some(client_stream);
+        let page = fetch_daily_from_candidates_with(
+            &["mock-tdx-std:7709".to_string()],
+            Market::Sz,
+            "002241",
+            "歌尔股份",
+            10,
+            None,
+            Adjust::Qfq,
+            Instant::now() + Duration::from_secs(3),
+            Duration::from_secs(2),
+            move |_| {
+                let s = opt_stream.take().unwrap();
+                async move { Ok(s) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(page.source, "tdx");
+        assert_eq!(page.source_label, "通达信标准");
+        assert_eq!(page.bars.len(), 2);
+        assert!(!page.has_more);
+        assert_eq!(page.bars[0].trading_date, "2026-11-25");
+        assert_eq!(page.bars[0].change_value, Some(-1.00)); // uses discarded 2026-11-24 close 22.82
+        assert_eq!(page.bars[1].trading_date, "2026-11-26");
+        assert_eq!(page.bars[1].close, 21.61);
+        assert_eq!(page.bars[1].change_value, Some(-0.21));
+        assert_eq!(page.bars[1].change_percent, Some(-0.96));
+    }
+
+    #[tokio::test]
+    #[ignore = "makes a read-only TCP request to standard TDX main hosts"]
+    async fn live_tdx_std_daily_kline() {
+        let cfg = TdxStdConfig::default();
+        let recent = fetch_daily_kline(
+            Market::Sz,
+            "002241",
+            "歌尔股份",
+            800,
+            None,
+            Adjust::Qfq,
+            &cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recent.source, SOURCE_ID);
+        assert_eq!(recent.actual_adjust, Adjust::Qfq);
+        assert_eq!(recent.bars.len(), 800);
+        assert!(recent.has_more);
+        let cutoff =
+            NaiveDate::parse_from_str(recent.next_before_date.as_deref().unwrap(), "%Y-%m-%d")
+                .unwrap();
+        let earlier = fetch_daily_kline(
+            Market::Sz,
+            "002241",
+            "歌尔股份",
+            400,
+            Some(cutoff),
+            Adjust::Qfq,
+            &cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(earlier.bars.len(), 400);
+        assert!(
+            earlier.bars.last().unwrap().trading_date < recent.bars.first().unwrap().trading_date
+        );
+        let hfq = fetch_daily_kline(
+            Market::Sz,
+            "002241",
+            "歌尔股份",
+            10,
+            None,
+            Adjust::Hfq,
+            &cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hfq.bars.len(), 10);
+        assert!(hfq.bars.last().unwrap().close > recent.bars.last().unwrap().close);
+        println!(
+            "tdx_std host={:?} recent={}..{} ({}) earlier={}..{} ({}) latest_qfq={:.2} latest_hfq={:.2} vol={:.0}",
+            recent.host,
+            recent.oldest_trading_date.as_deref().unwrap_or(""),
+            recent.latest_trading_date.as_deref().unwrap_or(""),
+            recent.bars.len(),
+            earlier.oldest_trading_date.as_deref().unwrap_or(""),
+            earlier.latest_trading_date.as_deref().unwrap_or(""),
+            earlier.bars.len(),
+            recent.bars.last().unwrap().close,
+            hfq.bars.last().unwrap().close,
+            recent.bars.last().unwrap().volume,
+        );
+    }
+}

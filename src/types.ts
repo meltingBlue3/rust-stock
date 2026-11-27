@@ -3,11 +3,58 @@ export type Instrument = {
   kind: string;
   symbol: string;
   name: string;
+  cnspell?: string;
+  industry?: string;
+};
+
+export type AlertRuleType =
+  | "price_above"
+  | "price_below"
+  | "change_pct_up"
+  | "change_pct_down";
+
+export type PriceAlert = {
+  id: number;
+  market: string;
+  kind: string;
+  symbol: string;
+  tsCode: string;
+  name: string;
+  ruleType: AlertRuleType;
+  threshold: number;
+  cooldownSeconds: number;
+  oncePerDay: boolean;
+  enabled: boolean;
+  lastTriggeredAt: number | null;
+  lastTriggeredDate: string | null;
+  createdAt: string;
+};
+
+export type AlertEvent = {
+  id: number;
+  alertId: number;
+  market: string;
+  kind: string;
+  symbol: string;
+  tsCode: string;
+  name: string;
+  ruleType: AlertRuleType;
+  threshold: number;
+  triggerPrice: number;
+  changePercent: number | null;
+  quoteTime: string;
+  source: string;
+  triggeredAt: number;
+  triggeredAtText: string;
+  acknowledgedAt: string | null;
 };
 
 export type Workspace = {
   instrument: Instrument;
   watchlist: Instrument[];
+  alerts: PriceAlert[];
+  recentEvents: AlertEvent[];
+  allowAfterHoursAlerts: boolean;
 };
 
 export type BookLevel = {
@@ -17,6 +64,10 @@ export type BookLevel = {
 
 export type Quote = {
   code: string;
+  tsCode: string;
+  market: string;
+  kind: string;
+  symbol: string;
   name: string;
   source: string;
   tradingDate: string;
@@ -31,6 +82,22 @@ export type Quote = {
   volumeRatio: number | null;
   bids: BookLevel[];
   asks: BookLevel[];
+};
+
+export type QuotesUpdatedPayload = {
+  quotes: Quote[];
+  fetchedAt: string;
+  tradingSession: boolean;
+};
+
+export type QuotesRefreshErrorPayload = {
+  error: string;
+  attemptedAt: string;
+};
+
+export type FocusAlertPayload = {
+  tsCode: string;
+  eventId: number | null;
 };
 
 export type Adjust = "qfq" | "hfq" | "none";

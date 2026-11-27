@@ -1,11 +1,20 @@
 # Rust Stock
 
-go-stock 重写 Spec 的开工步骤 1 至 3（Phase 0、Phase 1A 与 Phase 1B）。Windows 桌面应用由官方 Tauri 2 React TypeScript 模板启动，已按看盘工作台布局接入 `002241.SZ`（歌尔股份）的腾讯实时报价、五档盘口弹窗、SQLite 自选持久化，以及基于通达信 MAC 与 Lightweight Charts v5 的日 K 线图表（支持前复权 / 后复权 / 不复权切换、向左拖拽或按钮翻历史分页、悬停 OHLCV 读数及数据来源与复权标识）。当前搜索覆盖 `002241.SZ`、`sz002241`、`002241`、`歌尔股份` 与 `gegf`。
+go-stock 重写 Spec 的 Phase 0、Phase 1（1A/1B）与 Phase 2（沪深 A 股可用版）实现。Windows 桌面应用基于 Tauri 2 + React + TypeScript + Lightweight Charts v5 构建，现已支持：
+
+- **全量沪深 A 股基础资料与联想搜索**：内嵌旧版 `build/stock_basic.json` 清洗出的 5,151 只沪深 A 股（保留前导零），支持代码（`002241.SZ` / `600519.SH` / `sz002241` / `600519`）、中文名称与拼音首字母（`gegf` / `gzmt` / `ndsd`）实时联想检索（`search_instruments`）。北交所、港美股、指数与 ETF/基金归属 Phase 3。
+- **多只自选与 5 秒定时批量报价**：腾讯实时行情单股（`quote_stock`）与每批最多 100 只的批量接口（`quote_batch`），Rust 后台任务按 5 秒周期批量拉取「自选 ∪ 启用预警标的」并通过 `quotes-updated` / `quotes-refresh-error` 事件推送至前端；前端 `QuotesStore` 强制 `(tradingDate, time)` 不回退、网络异常时保留上次有效现价并展示「上次更新 HH:MM:SS · 刷新失败（点击重试）」，切股通过统一 `selectionSeq` 杜绝慢响应串股。
+- **日 K 主链与 5 级/3 级降级路由**：
+  - 首屏降级链：`tdx-mac`（5s 超时）→ `eastmoney`（`fqt`: `qfq=1/hfq=2/none=0`）→ `sina`（固定前复权）→ `tencent`（固定前复权）→ `tdx`（通达信标准协议）。
+  - 向左翻历史分页链：`tdx-mac` → `eastmoney` → `tdx`（显式跳过不支持 `before` 的新浪/腾讯）。
+  - 前端严格要求 `(code, period, source, actualAdjust)` 四项全一致才合并历史页；分页期间切源时拦截混源拼接并提供「重新加载同口径序列（切至 `<来源>`）」定源重载入口。
+- **价位预警与系统托盘后台运行**：SQLite 自动迁移至 v2（`002_alerts.sql`：`price_alerts`、`alert_events`、`app_settings`，软删除保留历史），支持 `price_above` / `price_below` / `change_pct_up` / `change_pct_down` 四类规则、有效价口径（`price → ask1 → bid1`，不回落昨收）、A 股交易时段判定（`09:15–11:30`、`13:00–15:00` 北京时间，内置节假日缓存）、300 秒冷却或当日仅提醒一次（跨交易日恢复）去重、K 线图水平虚线预警线、盘外验证模式与测试通知、系统托盘图标与右键菜单（含最近触发标的快捷定位）、窗口关闭确认框（隐藏至托盘 vs 确认退出停止监控），以及 Windows 原生 Toast 通知（`tauri-plugin-notification`）点击唤醒并定位至目标标的。
 
 ## 项目文档
 
 - [重写 Spec](docs/GO-STOCK-REWRITE-SPEC.md) 包含产品范围、数据源路由、技术栈和验收口径
 - [分阶段路线图](docs/PHASES.md) 包含已完成进度及下一项工作
+- [Phase 2 状态与切源设计](docs/design/PHASE2-DESIGN.md) 包含多股状态分层、降级切源规则与托盘预警设计
 
 ## 开发和打包
 
@@ -17,37 +26,30 @@ npm run tauri dev
 npm run tauri build
 ```
 
-x64 NSIS 安装包输出到 `src-tauri/target/release/bundle/nsis`。应用首次启动会在 `%LOCALAPPDATA%\com.ruststock.desktop\stock.sqlite3` 初始化空自选，同一用户重启后恢复自选。移除自选记录保留软删除时间。
+x64 NSIS 安装包输出到 `src-tauri/target/release/bundle/nsis`。应用首次启动会在 `%LOCALAPPDATA%\com.ruststock.desktop\stock.sqlite3` 初始化数据库（旧 Phase 0/1 的 v1 库自动无损升级至 v2），同一用户重启后恢复自选、预警规则与设置；移除自选和删除预警均保留软删除时间 `removed_at`。
 
 ## 旧版回放和上游检查
 
 以 go-stock 提交 `b8535cbb0f876c51f8e2f0b5e24736357de4faef` 为基准。
 
-### 1. 腾讯实时报价（Phase 0）
+### 1. 沪深 A 股索引与腾讯单股/批量报价（Phase 0 / Phase 2）
 
-标的资料取自 `build/stock_basic.json`。请求路径、参数和请求头对应 `backend/data/stock_data_api.go` 的 `GetStockCodeRealTimeData`。适配器默认直连，单次请求最多等待 15 秒。
+- 标的资料提取自旧仓库 `build/stock_basic.json`（5,418 条原始记录中筛出 5,151 只沪深 A 股，剔除 267 只北交所标的），以制表符文件 `src-tauri/data/cn_a_shares.tsv` 内嵌编译，保留前导零（如 `000001.SZ`、`002241.SZ`）。
+- 请求路径、参数与请求头对应 `backend/data/stock_data_api.go` 的 `GetStockCodeRealTimeData`。适配器默认直连，单次超时 15 秒；批量接口按每批 100 只分段拼接 `q=sz002241,sh600519,...`。
+- 离线样本：
+  - `src-tauri/tests/fixtures/tencent-sz002241.gb18030`：旧版 `TestParseTxStockData` 样本（`2025-05-09 09:42:09`、现价 `21.92`、昨收 `22.27`、量比 `2.57` 与五档盘口完全一致）。
+  - `src-tauri/tests/fixtures/tencent-batch-sz002241-sh600519.gb18030`：真实多股 GB18030 批量响应回放（顺序保持、跳过空槽位 `v_sz000001=""`）。
 
-`src-tauri/tests/fixtures/tencent-sz002241.gb18030` 是由旧 `backend/data/stock_data_api_test.go` 中 `TestParseTxStockData` 实际使用的样本重编码得到的 GB18030 字节。两版回放得到 `sz002241`、歌尔股份、北京时间 `2025-05-09 09:42:09`、现价 21.92、昨收 22.27、今开 22.14、最高 22.16、最低 21.84、量比 2.57，以及相同的五档买卖盘。新解析器保留 `~` 之间的空字段，避免字段位置漂移。
+### 2. 通达信 MAC 与 5 级日 K 降级源（Phase 1A / Phase 2）
 
-### 2. 通达信 MAC 前复权日 K 与分页（Phase 1A）
+- **通达信 MAC（`src-tauri/src/tdx_mac.rs`）**：对应旧 `GetMACKLineData` / `GetMACKLineDataBefore` / `macSymbolBarsPaged` 及锁定 `gotdx v0.0.0-20261104115407-efb26be10d62`（`0x122e`，699 根分片边界衔接，5 秒总超时）。离线对照 `mac-sz002241-daily-qfq-expected.json`（第一页 800 根 `2023-08-08 ~ 2026-11-26` + 第二页 400 根 `2021-12-14 ~ 2023-08-07`，1,200 根逐条一致；前复权 `2023-08-08` 收 `16.99` vs 不复权 `17.89`）。
+- **东方财富（`src-tauri/src/eastmoney.rs`）**：对齐旧 `backend/data/eastmoney_kline_api.go`（`fqt`: `qfq=1/hfq=2/none=0`、`end` 截止分页、`lmt = limit + 1`、`f56` 手数 × 100 换算为股、错代码/HTML/非零 `rc` 拦截、短超时快速降级）。离线样本 `eastmoney-sz002241-sample.json`。
+- **新浪财经（`src-tauri/src/sina_kline.rs`）**：对齐旧 `backend/data/sina_kline_api.go` JSONP 响应（`actualAdjust = qfq`、成交量单位为股、`hasMore = false`、显式拒绝 `before` 分页）。离线样本 `sina-sz002241-daily-recent.jsonp`（真实捕获 `002241.SZ` 30 根，2026-11-26 成交量 `55,013,560` 股与通达信 MAC 一致）。
+- **腾讯财经日 K（`src-tauri/src/tencent_kline.rs`）**：对齐旧 `web.ifzq.gtimg.cn/appstock/app/fqkline/get`（`actualAdjust = qfq`、成交量手数 × 100 换算为股、兼容除权日第 7 项分红 JSON 对象、`hasMore = false`、显式拒绝 `before` 分页）。离线样本 `tencent-kline-sz002241-qfq-recent.txt`（真实捕获 31 根，含 `2026-11-04` 分红对象行）。
+- **通达信标准协议（`src-tauri/src/tdx_std.rs`）**：实现 `Hello1 (0x000d)` 握手 + `KMSG_SECURITYBARS (0x0523)` 变长整数解码与 zlib 解压，支持 `qfq`/`hfq`/`none` 与 `before` 深翻页。实测并修复了旧版 `count = 800` 线上 `+1 = 801` 触发主站 2 字节截断的问题（单页调整为 `799`，线上正好 `800` 根，成交量单位确认为股）。
+- **统一路由器（`src-tauri/src/kline_router.rs`）**：严格按首屏 5 级与分页 3 级顺序降级，区分干净耗尽（`bars=[], hasMore=false` 不穿透后续源）与上游失败，支持前端触发定源同口径重载（`source` 参数）。
 
-旧适配器对应 `backend/data/tdx_kline_api.go`（`GetMACKLineData`、`GetMACKLineDataBefore`、`macSymbolBarsPaged`）、分页诊断 `backend/data/kline_paging_diag_test.go`，以及 `go.mod` 锁定的 `github.com/bensema/gotdx v0.0.0-20261104115407-efb26be10d62`（`KMSG_MACSYMBOLBARS = 0x122e`，内置 MAC 主站 `121.36.248.138:7709`、`123.60.47.136:7709`、`121.37.207.165:7709`）。新实现位于 `src-tauri/src/tdx_mac.rs`，单次请求每页请求 700 根（线上 `Count = 701` 含 1 根昨收基准，服务端实回 699 根有效 K 线），按实际返回条数推进 `start` 偏移并在 `699` 边界无缝衔接，请求总超时 5 秒。
-
-离线对照样本保存在 `src-tauri/tests/fixtures/`：
-
-- `mac-sz002241-daily-qfq-start0.frame.bin` / `mac-sz002241-daily-qfq-start699.frame.bin` / `mac-sz002241-daily-none-start699.frame.bin`：从通达信 MAC 主站 `121.36.248.138:7709` 捕获的 `002241.SZ` 原始 TCP 响应帧（16 字节帧头 + 25,353 字节负载，各 699 根日 K）。
-- `mac-sz002241-daily-qfq-expected.json`：未修改旧版 `go-stock` 对同标的、同区间的全量预期输出及 `gotdx` 原始请求字节十六进制（实际来源 `tdx-mac`）：
-  - 固定输入：`002241.SZ`、日 K `101`、前复权 `qfq`；最近一页 `limit = 800`（`2023-08-08 ~ 2026-11-26`），更早一页 `before = 20230807`、`limit = 400`（`2021-12-14 ~ 2023-08-07`）。
-  - 逐条对照：全部 1,200 根（第一页 800 根 + 第二页 400 根）的交易日、OHLCV、成交额、换手率、排序与无重复边界均与旧版一致；第二页最新日期 `2023-08-07` 严格早于第一页最早日期 `2023-08-08`，699 根分片边界（`2024-01-04` 收 `18.77` → `2024-01-05` 收 `18.88`）连续无缺漏。
-  - 有意口径修正：旧版 `GetMACKLineData` 截取 800 根后再算涨跌导致第一页首根（`2023-08-08`）涨跌字段为空；新版保留已取到的前一日收盘基准（`2023-08-07` 收 `17.06`），首根输出 `-0.07 / -0.41% / 振幅 1.47%`，其余 1,199 根涨跌与振幅与旧版逐条一致（见 `replays_legacy_qfq_recent_and_earlier_pages_offline`）。
-  - 前复权核验：固定历史日 `2023-08-08` 前复权收盘 `16.99`，同日不复权收盘 `17.89`；最新日 `2026-11-26` 两者同为 `21.61`。同时离线验证了 zlib 压缩帧（`zip_size != unzip_size`）、命令码错误、超限帧、坏压缩流、错市场/错代码/错周期/错偏移、整页重复异常、多字节非法日期、单主站超时预算切换与历史已取尽/空响应区分。
-
-### 3. 日 K 图表与分页接入（Phase 1B）
-
-- **Tauri 命令**：`src-tauri/src/commands.rs` 暴露 `daily_kline(input, adjust?, limit?, before?)`，复用 `tdx_mac::fetch_daily_kline` / `fetch_daily_kline_before`（默认 `qfq`，首屏默认 800 根，向前翻页默认 400 根），离线命令测试通过内存双工流回放 Phase 1A 捕获帧，校验别名查找、默认参数、`before` 翻页、上市前历史耗尽（`hasMore = false`、`bars = []`）及 camelCase JSON 契约。
-- **前端图表与交互**：`src/components/DailyKlineChart.tsx`、`src/kline.ts` 与 `src/App.tsx` 使用 `lightweight-charts` v5.3.0 构建日 K 与成交量（股）双窗格，固定展示周期（`日 K`）、实际来源（`来源：通达信 MAC` 及主站地址）、复权选择与实际复权标识（`前复权` / `后复权` / `不复权`）、截至日期与历史区间。支持十字光标 OHLCV / 成交量 / 成交额 / 换手率读数、左拖接近边界自动翻页（保持可视蜡烛锚点不跳动）与「← 加载更早」按钮翻页（展示新增边界与左边缘反馈条），严格按交易日升序去重并区分「暂无更早数据」与上游失败重试。
-
-### 4. 测试命令与验收结果
+### 3. 测试命令与验收结果（Phase 2）
 
 ```powershell
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
@@ -56,19 +58,24 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 npm test
 npm run build
 npm run tauri build
-cargo test --locked --manifest-path src-tauri/Cargo.toml live_tencent_quote -- --ignored --nocapture
-cargo test --locked --manifest-path src-tauri/Cargo.toml live_tdx_mac_daily_kline_pages -- --ignored --nocapture
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --no-fail-fast -- --ignored --nocapture --test-threads=1
 ```
 
-- **离线测试与打包（2026-11-27，Phase 1B）**：
-  - Rust：`cargo fmt --check` 与 `cargo clippy --locked --all-targets -- -D warnings` 全部零警告通过；`cargo test --locked` 共 13 项离线测试全部通过（Phase 0 共 4 项 + Phase 1A 共 7 项 + Phase 1B 命令与参数校验 2 项），不触网、可重复执行。
-  - 前端：`npm test`（`node --test tests/kline.test.ts`）5 项离线测试全部通过（覆盖 Phase 1A 800 + 400 根样本去重升序合并、请求态与已加载口径分离、分页合并 4 项口径一致校验、拖拽与按钮翻页视口锚点计算、零值/缺失值/股/元格式化）；`npm run build`（`tsc && vite build`）通过。
-  - 界面交互核验（`1280×820`，基于 Phase 1A 固定捕获样本离线回放 `dist/`）：验证首屏渲染 800 根日 K 与成交量双窗格（`来源：通达信 MAC`、`实际：前复权`、`截至 2026-11-26`、`历史区间：2023-08-08 ~ 2026-11-26（共 800 根）`）、十字光标悬停更新 OHLCV 读数、五档盘口弹窗展开与关闭、点击「← 加载更早」追加 400 根至 `2021-12-14 ~ 2026-11-26（共 1200 根）`、再次点击进入「暂无更早数据」禁用态、切换「不复权」更新实际复权标识与区间、以及「+ 加入自选」更新左侧自选栏，全程零控制台报错。
-  - Windows 打包：`npm run tauri build` 生成 release 可执行文件与 x64 NSIS 安装包 `src-tauri/target/release/bundle/nsis/Rust Stock_0.1.0_x64-setup.exe`（2.56 MiB）。
-- **真实上游只读抽查（2026-11-27，Phase 1B 复验）**：`live_tdx_mac_daily_kline_pages` 直连通达信 MAC 主站（实际命中 `121.37.207.165:7709`，来源 `tdx-mac`，无上游异常），拉取 `002241.SZ`（歌尔股份）前复权日 K：第一页 800 根 `2023-08-09 ~ 2026-11-27`（末根开 `21.80`、收 `21.70`、高 `21.87`、低 `21.20`、量 `36355800`、换手 `1.15%`、涨跌 `+0.42%`），第二页 `before = 2023-08-08` 返回 400 根 `2021-12-15 ~ 2023-08-08`（首根 `2021-12-15` 收 `55.50`，末根 `2023-08-08` 收 `16.99`），1,200 根日期唯一且严格升序；同窗口不复权首日 `2023-08-09` 收 `17.59`（前复权 `16.69`）；上市前截止日 `2008-05-01` 返回 `bars = 0, has_more = false`。
+- **离线测试与打包（2026-11-27，Phase 2）**：
+  - Rust：`cargo fmt --check` 与 `cargo clippy --locked --all-targets -- -D warnings` 全部零警告通过；`cargo test --locked` 共 **31 项离线测试全部通过**（覆盖 5,151 只沪深 A 股索引与拼音/代码/名称排序搜索、腾讯单股/批量 GB18030 回放、通达信 MAC/东方财富/新浪/腾讯日 K/通达信标准协议编解码与样本回放、首屏 5 级与分页 3 级路由链及定源重载、SQLite v1→v2 无损升级与软删除、价位预警交易时段/午休拦截/300s 冷却/当日仅一次跨日恢复/零价有效价回退），不触网、可重复执行。
+  - 前端：`npm test`（`node --test tests/kline.test.ts tests/quotes.test.ts`）共 **8 项离线测试全部通过**（覆盖 Phase 1A 800 + 400 根合并、请求态与已加载口径分离、混源/混复权拦截与定源重载元数据、拖拽与按钮锚点、`QuotesStore` 时间戳不回退、网络失败保留上次有效报价与告警格式）；`npm run build`（`tsc && vite build`）通过。
+  - 界面交互核验（`1280×820`，基于 built `dist/` 与 Phase 1A/2 真实样本离线回放）：验证多只自选实时价格渲染（`歌尔股份 22.46 +3.93%`、`贵州茅台 1,471.27 +0.15%`）、顶部输入 `300750` 弹出联想列表（`深 · 宁德时代 · 300750.SZ · 电气设备 · ndsd`）并切股加入自选（增至 3 只）、切回歌尔股份通过「🔔 价位预警」创建 `≥ 23.00 元` 规则并同步点亮自选角标（`🔔 1`）/顶栏状态（`🔔 预警：1 条运行中`）/图表标签（`🔔 预警监控中 (1)`）与虚线预警线、发送测试通知弹出触发定位条并用「知道了」确认、点击「← 加载更早」将历史从 800 根扩至 1,200 根并置为禁用「暂无更早数据」，全程零控制台报错与零失败请求。
+  - Windows 打包：`npm run tauri build` 生成 release 可执行文件与 x64 NSIS 安装包 `src-tauri/target/release/bundle/nsis/Rust Stock_0.1.0_x64-setup.exe`（**2.94 MiB**）。
+- **真实上游只读抽查（2026-11-27 13:11 北京时间，Phase 2）**：
+  - `live_tencent_quote`（`002241.SZ`）：**通过** — 歌尔股份 `22.46` 元（`+0.85` / `+3.933%`，量比 `1.19`，`2026-11-27 13:11:57`）。
+  - `live_tencent_batch_quote`（`002241.SZ, 600519.SH, 300750.SZ`）：**通过** — 单次批量请求按序返回 3 只（歌尔股份 `22.46 +3.933%`、贵州茅台 `1471.27 +0.155%`、宁德时代 `211.50 +3.565%`）。
+  - `live_tdx_mac_daily_kline_pages`（`002241.SZ`）：**通过** — 命中 `121.37.207.165:7709`，第一页 800 根 `2023-08-09 ~ 2026-11-27`（末根收 `22.42`、量 `51,754,588` 股），第二页 `before = 2023-08-08` 400 根 `2021-12-15 ~ 2023-08-08`，不复权 `2023-08-09` 收 `17.59` vs 前复权 `16.69`，上市前 `2008-05-01` 返回 `bars = 0, has_more = false`。
+  - `live_tdx_std_daily_kline`（`002241.SZ`）：**通过** — 命中 `123.60.70.228:7709`，前复权近期 800 根 `2023-08-09 ~ 2026-11-27`（末根 `22.46`、量 `51,866,372` 股）、更早 400 根 `2021-12-15 ~ 2023-08-08`、后复权末根 `528.84`。
+  - `live_sina_daily_kline`（`002241.SZ`）：**通过** — 返回 15 根固定前复权日 K（最新 `2026-11-26`）。
+  - `live_tencent_daily_kline`（`002241.SZ`）：**通过** — 返回 15 根固定前复权日 K（最新 `2026-11-27`）。
+  - `live_eastmoney_daily_kline`（`002241.SZ`）：**上游 WAF 连接中断** — `push2his.eastmoney.com` 在 TLS/HTTP 请求阶段主动断开连接（与旧版 `eastmoney_kline_api.go` 已知反爬封锁一致）；适配器已设短超时并由路由器自动降级至新浪/腾讯/通达信标准源，全部解析与分页逻辑通过离线样本 `eastmoney-sz002241-sample.json` 覆盖验证。
 
-## Windows 验收记录
+## Windows 安装版验收记录
 
-2026-11-27 在本机 Windows x64 运行 NSIS 安装包。安装后的官方模板通过 `greet` 命令在 React 显示了 Rust 返回的文本。安装后的 Rust Stock 首次打开时自选为空，查询返回歌尔股份现价 21.61 元、涨跌幅 -0.962%，上游行情时间为北京时间 2026-11-26 16:14:18。
-
-加入自选并重启后仍有 1 只。移除并再次重启后自选为空，SQLite 中保留该记录的软删除时间。
+- **Phase 0（2026-11-27）**：在本机 Windows x64 运行 NSIS 安装包，验证首次启动自选为空、查询歌尔股份报价与 SQLite 自选重启恢复及软删除。
+- **Phase 2（待用户本机安装后手工确认桌面托盘与系统通知闭环）**：已打包最新安装包 `src-tauri/target/release/bundle/nsis/Rust Stock_0.1.0_x64-setup.exe`（2.94 MiB），请运行安装后按以下路径实测：搜索沪深 A 股（如 `600519` / `gzmt` / `300750`）→ 加入多只自选（观察 5 秒批量刷新）→ 查看日 K 与向左翻历史 → 点击「🔔 价位预警」创建目标价规则（非盘中可勾选「盘外验证模式」或点击「发送测试通知」）→ 点击窗口 `×`（选择「隐藏至托盘」）或顶栏「▾ 隐藏至托盘」→ 收到 Windows 系统通知 → 点击通知或右键托盘「⚡ ... · 定位」回到目标标的 → 右键托盘「确认退出（停止监控）」验证进程彻底退出。

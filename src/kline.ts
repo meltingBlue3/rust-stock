@@ -84,6 +84,8 @@ export type KlineViewState = {
   initialError: string;
   pageError: string;
   pageErrorRequiresReload: boolean;
+  pageErrorReloadSource: string | null;
+  pageErrorReloadSourceLabel: string | null;
   pageFeedback: PageFeedback;
 };
 
@@ -93,6 +95,8 @@ export type PageAppendCompatibility =
       compatible: false;
       reason: "code" | "period" | "source" | "actualAdjust";
       message: string;
+      reloadSource?: string;
+      reloadSourceLabel?: string;
     };
 
 const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -128,6 +132,33 @@ export function createEmptyKlineState(adjust: Adjust = "qfq"): KlineViewState {
     initialError: "",
     pageError: "",
     pageErrorRequiresReload: false,
+    pageErrorReloadSource: null,
+    pageErrorReloadSourceLabel: null,
+    pageFeedback: { type: "idle", text: "" },
+  };
+}
+
+export function beginStockSwitchKlineRequest(
+  prev: KlineViewState,
+  adjust: Adjust,
+): KlineViewState {
+  return {
+    requestedAdjust: adjust,
+    bars: [],
+    loaded: null,
+    updateMeta: {
+      seq: prev.updateMeta.seq + 1,
+      kind: "initial",
+      prependedCount: 0,
+      origin: "button",
+    },
+    loadingInitial: true,
+    loadingMore: false,
+    initialError: "",
+    pageError: "",
+    pageErrorRequiresReload: false,
+    pageErrorReloadSource: null,
+    pageErrorReloadSourceLabel: null,
     pageFeedback: { type: "idle", text: "" },
   };
 }
@@ -150,6 +181,8 @@ export function beginInitialKlineRequest(
     initialError: "",
     pageError: "",
     pageErrorRequiresReload: false,
+    pageErrorReloadSource: null,
+    pageErrorReloadSourceLabel: null,
     pageFeedback:
       prev.bars.length > 0
         ? {
@@ -193,6 +226,8 @@ export function applyInitialKlineSuccess(
     initialError: "",
     pageError: "",
     pageErrorRequiresReload: false,
+    pageErrorReloadSource: null,
+    pageErrorReloadSourceLabel: null,
     pageFeedback:
       !hasMore && merged.bars.length > 0
         ? {
@@ -237,6 +272,8 @@ export function applyInitialKlineFailure(
     initialError: errorMessage,
     pageError: "",
     pageErrorRequiresReload: false,
+    pageErrorReloadSource: null,
+    pageErrorReloadSourceLabel: null,
     pageFeedback: { type: "idle", text: "" },
   };
 }
@@ -274,6 +311,8 @@ export function checkPageAppendCompatibility(
       compatible: false,
       reason: "source",
       message: `分页返回来源由「${loaded.sourceLabel}」切至「${incoming.sourceLabel}」，为避免混源拼接，请重新加载同口径序列。`,
+      reloadSource: incoming.source,
+      reloadSourceLabel: incoming.sourceLabel,
     };
   }
   if (loaded.actualAdjust !== incoming.actualAdjust) {
@@ -281,6 +320,8 @@ export function checkPageAppendCompatibility(
       compatible: false,
       reason: "actualAdjust",
       message: `分页返回的实际复权由「${formatAdjustLabel(loaded.actualAdjust)}」变为「${formatAdjustLabel(incoming.actualAdjust)}」，为避免混口径拼接，请重新加载同口径序列。`,
+      reloadSource: incoming.source,
+      reloadSourceLabel: incoming.sourceLabel,
     };
   }
   return { compatible: true };
@@ -305,6 +346,8 @@ export function applyEarlierKlineSuccess(
       loadingMore: false,
       pageError: compat.message,
       pageErrorRequiresReload: true,
+      pageErrorReloadSource: compat.reloadSource ?? null,
+      pageErrorReloadSourceLabel: compat.reloadSourceLabel ?? null,
       pageFeedback: {
         type: "error",
         text: "分页口径变化，请重新加载同口径序列",
@@ -325,6 +368,8 @@ export function applyEarlierKlineSuccess(
       loadingMore: false,
       pageError: "",
       pageErrorRequiresReload: false,
+      pageErrorReloadSource: null,
+      pageErrorReloadSourceLabel: null,
       pageFeedback: {
         type: "exhausted",
         text: `暂无更早数据（最早 ${prev.loaded.oldestTradingDate ?? "—"} · 共 ${prev.bars.length} 根）`,
@@ -360,6 +405,8 @@ export function applyEarlierKlineSuccess(
     loadingMore: false,
     pageError: "",
     pageErrorRequiresReload: false,
+    pageErrorReloadSource: null,
+    pageErrorReloadSourceLabel: null,
     pageFeedback: stillHasMore
       ? {
           type: "success",

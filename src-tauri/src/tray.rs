@@ -1,0 +1,220 @@
+use std::sync::atomic::Ordering;
+
+use serde::Serialize;
+use tauri::{
+    AppHandle, Emitter, Manager,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+use tauri_plugin_notification::NotificationExt;
+
+use crate::{alerts::AlertEvent, commands::AppState};
+
+pub const TRAY_ID: &str = "main-tray";
+const MENU_STATUS: &str = "tray-status";
+const MENU_SHOW: &str = "tray-show";
+const MENU_JUMP_ALERT: &str = "tray-jump-alert";
+const MENU_QUIT: &str = "tray-quit";
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusAlertEvent {
+    pub ts_code: String,
+    pub event_id: Option<i64>,
+}
+
+pub fn show_and_focus_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+pub fn focus_alert_target(app: &AppHandle, ts_code: String, event_id: Option<i64>) {
+    show_and_focus_main_window(app);
+    let _ = app.emit(
+        "focus-alert-instrument",
+        FocusAlertEvent { ts_code, event_id },
+    );
+}
+
+pub fn shutdown_and_exit(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.allow_exit.store(true, Ordering::SeqCst);
+        let _ = state.shutdown_tx.send(true);
+    }
+    let _ = app.remove_tray_by_id(TRAY_ID);
+    app.exit(0);
+}
+
+fn tooltip_text(enabled_alert_count: usize) -> String {
+    if enabled_alert_count > 0 {
+        format!("Rust Stock · 监控 {enabled_alert_count} 条预警")
+    } else {
+        "Rust Stock · A 股看盘（后台运行中）".to_string()
+    }
+}
+
+fn build_tray_menu(
+    app: &AppHandle,
+    enabled_alert_count: usize,
+    latest_event: Option<&AlertEvent>,
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let status_label = tooltip_text(enabled_alert_count);
+    let status_item = MenuItem::with_id(app, MENU_STATUS, status_label, false, None::<&str>)?;
+    let show_item = MenuItem::with_id(app, MENU_SHOW, "打开主窗口", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, MENU_QUIT, "确认退出（停止监控）", true, None::<&str>)?;
+    let sep_top = PredefinedMenuItem::separator(app)?;
+    let sep_bottom = PredefinedMenuItem::separator(app)?;
+
+    if let Some(event) = latest_event {
+        let jump_label = format!(
+            "⚡ {} ({}) {} · 定位",
+            event.name,
+            event.ts_code,
+            event.rule_type.format_threshold(event.threshold)
+        );
+        let jump_item = MenuItem::with_id(app, MENU_JUMP_ALERT, jump_label, true, None::<&str>)?;
+        Menu::with_items(
+            app,
+            &[
+                &status_item,
+                &sep_top,
+                &show_item,
+                &jump_item,
+                &sep_bottom,
+                &quit_item,
+            ],
+        )
+    } else {
+        Menu::with_items(
+            app,
+            &[&status_item, &sep_top, &show_item, &sep_bottom, &quit_item],
+        )
+    }
+}
+
+pub fn setup_tray(
+    app: &AppHandle,
+    enabled_alert_count: usize,
+    latest_event: Option<&AlertEvent>,
+) -> tauri::Result<()> {
+    // Register native notification click handler so tapping a Windows Toast
+    // wakes the window and jumps directly to the triggered stock.
+    let action_handle = app.clone();
+    let _ = app.notification().on_action(move |performed| {
+        let extra_ts_code = performed
+            .notification()
+            .and_then(|n| n.extra().get("tsCode"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let extra_event_id = performed
+            .notification()
+            .and_then(|n| n.extra().get("eventId"))
+            .and_then(|v| v.as_i64());
+
+        if let Some(ts_code) = extra_ts_code {
+            focus_alert_target(&action_handle, ts_code, extra_event_id);
+        } else if let Some(state) = action_handle.try_state::<AppState>()
+            && let Ok(guard) = state.latest_alert_event.lock()
+            && let Some(event) = guard.as_ref()
+        {
+            focus_alert_target(&action_handle, event.ts_code.clone(), Some(event.id));
+        } else {
+            show_and_focus_main_window(&action_handle);
+        }
+    });
+
+    let menu = build_tray_menu(app, enabled_alert_count, latest_event)?;
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip(tooltip_text(enabled_alert_count))
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } = event
+            {
+                show_and_focus_main_window(tray.app_handle());
+            }
+        })
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            MENU_SHOW => show_and_focus_main_window(app),
+            MENU_JUMP_ALERT => {
+                let target = app
+                    .try_state::<AppState>()
+                    .and_then(|state| state.latest_alert_event.lock().ok().and_then(|g| g.clone()));
+                if let Some(alert_event) = target {
+                    focus_alert_target(app, alert_event.ts_code, Some(alert_event.id));
+                } else {
+                    show_and_focus_main_window(app);
+                }
+            }
+            MENU_QUIT => shutdown_and_exit(app),
+            _ => {}
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
+pub fn refresh_tray(
+    app: &AppHandle,
+    enabled_alert_count: usize,
+    latest_event: Option<&AlertEvent>,
+) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    let _ = tray.set_tooltip(Some(tooltip_text(enabled_alert_count)));
+    if let Ok(menu) = build_tray_menu(app, enabled_alert_count, latest_event) {
+        let _ = tray.set_menu(Some(menu));
+    }
+}
+
+pub fn send_alert_notification(app: &AppHandle, event: &AlertEvent) {
+    let title = if event.alert_id == 0 {
+        format!("测试预警通知：{} ({})", event.name, event.ts_code)
+    } else {
+        format!("价位预警触发：{} ({})", event.name, event.ts_code)
+    };
+    let change_str = match event.change_percent {
+        Some(pct) if pct > 0.0 => format!("（+{pct:.2}%）"),
+        Some(pct) => format!("（{pct:.2}%）"),
+        None => String::new(),
+    };
+    let body = if event.alert_id == 0 {
+        format!(
+            "现价 {:.2} 元{change_str} · 行情时间 {}（点击通知或托盘菜单可定位至 {}）。",
+            event.trigger_price, event.quote_time, event.ts_code
+        )
+    } else {
+        format!(
+            "现价 {:.2} 元{change_str} 已触及 {} · 来源：{}（{}）。",
+            event.trigger_price,
+            event.rule_type.format_threshold(event.threshold),
+            event.source,
+            event.quote_time
+        )
+    };
+
+    let _ = app
+        .notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .extra("tsCode", &event.ts_code)
+        .extra("eventId", event.id)
+        .show();
+}

@@ -1060,7 +1060,7 @@ fn convert_bar(raw: &RawMacBar, prev_close: Option<f64>, decimal: u8) -> DailyBa
 
 /// Fills 5-day volume ratio starting at index 5 (`cur_vol / avg(prev 5 positive vols)`),
 /// matching legacy `FetchKLineWithFallback`'s `fillVolumeRatio`.
-fn fill_volume_ratio(bars: &mut [DailyBar]) {
+pub(crate) fn fill_volume_ratio(bars: &mut [DailyBar]) {
     if bars.len() < 6 {
         return;
     }
@@ -1119,7 +1119,7 @@ fn read_f32_as_f64_le(data: &[u8], offset: usize) -> Result<f64, MacError> {
     Ok(value)
 }
 
-fn round_ties_even(value: f64, decimals: u8) -> f64 {
+pub(crate) fn round_ties_even(value: f64, decimals: u8) -> f64 {
     let scale = 10_f64.powi(i32::from(decimals));
     normalize_zero((value * scale).round_ties_even() / scale)
 }
@@ -1128,7 +1128,7 @@ fn round_half_away_2(value: f64) -> f64 {
     normalize_zero((value * 100.0).round() / 100.0)
 }
 
-fn normalize_zero(value: f64) -> f64 {
+pub(crate) fn normalize_zero(value: f64) -> f64 {
     if value == 0.0 { 0.0 } else { value }
 }
 

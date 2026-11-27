@@ -214,6 +214,8 @@ test("rejects pagination merge whenever code, period, source, or actualAdjust di
   assert.equal(switchedSource.loaded?.source, "tdx-mac");
   assert.equal(switchedSource.loaded?.actualAdjust, "qfq");
   assert.equal(switchedSource.pageErrorRequiresReload, true);
+  assert.equal(switchedSource.pageErrorReloadSource, "eastmoney");
+  assert.equal(switchedSource.pageErrorReloadSourceLabel, "东方财富");
   assert.match(switchedSource.pageError, /东方财富/);
 
   // Mismatched actualAdjust is rejected

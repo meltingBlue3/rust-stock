@@ -8,6 +8,7 @@ import {
   createChart,
   type BusinessDay,
   type IChartApi,
+  type IPriceLine,
   type ISeriesApi,
   type Time,
 } from "lightweight-charts";
@@ -36,7 +37,7 @@ import {
   type LoadedSeriesMeta,
   type PageFeedback,
 } from "../kline.ts";
-import type { Adjust, DailyBar } from "../types.ts";
+import type { Adjust, AlertEvent, DailyBar, PriceAlert } from "../types.ts";
 
 export type DailyKlineChartProps = {
   code: string;
@@ -49,10 +50,16 @@ export type DailyKlineChartProps = {
   initialError: string;
   pageError: string;
   pageErrorRequiresReload: boolean;
+  pageErrorReloadSource: string | null;
+  pageErrorReloadSourceLabel: string | null;
   pageFeedback: PageFeedback;
+  alerts: PriceAlert[];
+  recentEvents: AlertEvent[];
   onAdjustChange: (adjust: Adjust) => void;
   onReload: () => void;
+  onReloadWithSource: (source: string) => void;
   onLoadEarlier: (origin: "drag" | "button") => void;
+  onOpenAlerts: () => void;
 };
 
 type RibbonState = {
@@ -84,15 +91,22 @@ export function DailyKlineChart({
   initialError,
   pageError,
   pageErrorRequiresReload,
+  pageErrorReloadSource,
+  pageErrorReloadSourceLabel,
   pageFeedback,
+  alerts,
+  recentEvents,
   onAdjustChange,
   onReload,
+  onReloadWithSource,
   onLoadEarlier,
+  onOpenAlerts,
 }: DailyKlineChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const priceLinesRef = useRef<IPriceLine[]>([]);
 
   const barByDateRef = useRef<Map<string, DailyBar>>(new Map());
   const programmaticDepthRef = useRef(0);
@@ -435,6 +449,50 @@ export function DailyKlineChart({
     updateMeta.origin,
   ]);
 
+  // Render active price-alert horizontal dashed lines on the candlestick pane.
+  useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    if (!candleSeries) return;
+
+    for (const line of priceLinesRef.current) {
+      try {
+        candleSeries.removePriceLine(line);
+      } catch {
+        // Series already disposed
+      }
+    }
+    priceLinesRef.current = [];
+
+    if (bars.length === 0) return;
+
+    const triggeredAlertIds = new Set(
+      recentEvents
+        .filter((ev) => ev.acknowledgedAt === null && ev.tsCode === code)
+        .map((ev) => ev.alertId),
+    );
+
+    for (const alert of alerts) {
+      if (
+        !alert.enabled ||
+        alert.tsCode !== code ||
+        (alert.ruleType !== "price_above" && alert.ruleType !== "price_below")
+      ) {
+        continue;
+      }
+      const triggered = triggeredAlertIds.has(alert.id);
+      const op = alert.ruleType === "price_above" ? "≥" : "≤";
+      const line = candleSeries.createPriceLine({
+        price: alert.threshold,
+        color: triggered ? "#c82534" : "#d97706",
+        lineWidth: 2,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: `${triggered ? "⚡ 已触发" : "🔔 预警"} ${op} ${alert.threshold.toFixed(2)}`,
+      });
+      priceLinesRef.current.push(line);
+    }
+  }, [alerts, recentEvents, bars.length, code]);
+
   // Mirror pagination status into the floating left-edge ribbon for clear visual feedback.
   useEffect(() => {
     if (pageFeedback.type === "loading") {
@@ -495,6 +553,13 @@ export function DailyKlineChart({
   const hasBars = bars.length > 0;
   const periodLabel = formatPeriodLabel(loaded?.period ?? "101");
 
+  const activeAlertCount = alerts.filter(
+    (a) => a.enabled && a.tsCode === code,
+  ).length;
+  const hasTriggeredAlert = recentEvents.some(
+    (ev) => ev.tsCode === code && ev.acknowledgedAt === null,
+  );
+
   return (
     <div className="chart-panel" aria-label="日 K 线与成交量">
       {/* Chart Toolbar: Primary provenance reflects strictly loaded series metadata */}
@@ -549,6 +614,19 @@ export function DailyKlineChart({
             <span className="chart-asof-text mono">
               截至 {latestTradingDate}
             </span>
+          ) : null}
+
+          {activeAlertCount > 0 || hasTriggeredAlert ? (
+            <button
+              type="button"
+              className={`chart-alert-pill ${hasTriggeredAlert ? "triggered" : ""}`}
+              onClick={onOpenAlerts}
+              title="查看或管理当前标的价位预警"
+            >
+              {hasTriggeredAlert
+                ? "⚡ 预警已触发"
+                : `🔔 预警监控中 (${activeAlertCount})`}
+            </button>
           ) : null}
         </div>
 
@@ -672,9 +750,15 @@ export function DailyKlineChart({
                 type="button"
                 className="notice-link-btn"
                 disabled={loadingInitial || loadingMore}
-                onClick={onReload}
+                onClick={() =>
+                  pageErrorReloadSource
+                    ? onReloadWithSource(pageErrorReloadSource)
+                    : onReload()
+                }
               >
-                重新加载同口径
+                {pageErrorReloadSourceLabel
+                  ? `重新加载同口径序列（切至${pageErrorReloadSourceLabel}）`
+                  : "重新加载同口径序列"}
               </button>
             ) : (
               <button
