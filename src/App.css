@@ -1049,6 +1049,17 @@ input:focus-visible {
   background: var(--warn-dot);
 }
 
+.chart-src-pill.pending {
+  background: var(--panel-subtle);
+  border-color: var(--border);
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.chart-src-pill.pending .dot {
+  background: var(--text-muted);
+}
+
 .adjust-seg {
   display: inline-flex;
   align-items: center;

@@ -8,7 +8,7 @@
 
 - **Phase 0**：已有 Windows x64 安装包、`002241.SZ` 的腾讯实时报价、同一份 GB18030 样本的新旧回放，以及 SQLite 自选添加、移除和重启恢复。现有搜索仅覆盖歌尔股份和它的别名。
 - **Phase 1A**：已在 Rust 实现通达信 MAC（`KMSG_MACSYMBOLBARS = 0x122e`）日 K 协议编码、响应头与 zlib 解压解析、按实际返回条数（699 根）推进 `start` 偏移分页及前复权 / 不复权支持。基于基准提交 `b8535cbb0f876c51f8e2f0b5e24736357de4faef` 与锁定 `gotdx v0.0.0-20261104115407-efb26be10d62`，已完成 `002241.SZ` 最近一页（800 根）与更早一页（400 根）共 1,200 根前复权日 K 的离线逐条对照与真实上游只读抽查。 [验收记录](../README.md#旧版回放和上游检查) · [MAC 日 K 实现](../src-tauri/src/tdx_mac.rs) · [样本标的](../src-tauri/src/instrument.rs)
-- **Phase 1B**：已通过 Tauri 命令 `daily_kline` 将通达信 MAC 日 K 与分页能力接入 React + Lightweight Charts v5 看盘工作台（报价置顶、五档盘口弹窗、可调宽自选栏、K 线与成交量双窗格）。支持近期 K 线展示、悬停 OHLCV/量额/换手读数、前复权/后复权/不复权切换、左拖边界自动加载与「← 加载更早」按钮翻页、去重合并与视口锚点保持、以及明确的数据来源、实际复权、截至日期、历史区间与「暂无更早数据」/失败重试状态。13 项 Rust 离线测试、3 项前端离线测试、真实上游只读复验、工作台交互核验及 Windows x64 NSIS 打包全部通过。 [日 K 命令](../src-tauri/src/commands.rs) · [日 K 图表组件](../src/components/DailyKlineChart.tsx) · [分页合并逻辑](../src/kline.ts)
+- **Phase 1B**：已通过 Tauri 命令 `daily_kline` 将通达信 MAC 日 K 与分页能力接入 React + Lightweight Charts v5 看盘工作台（报价置顶、五档盘口弹窗、可调宽自选栏、K 线与成交量双窗格）。支持近期 K 线展示、悬停 OHLCV/量额/换手读数、前复权/后复权/不复权切换、左拖边界自动加载与「← 加载更早」按钮翻页、去重合并与视口锚点保持、以及明确的数据来源、实际复权、截至日期、历史区间与「暂无更早数据」/失败重试状态。13 项 Rust 离线测试、5 项前端离线测试、真实上游只读复验、工作台交互核验及 Windows x64 NSIS 打包全部通过。 [日 K 命令](../src-tauri/src/commands.rs) · [日 K 图表组件](../src/components/DailyKlineChart.tsx) · [分页合并逻辑](../src/kline.ts)
 
 建议将各阶段的代码、依赖锁文件、样本和项目文档持续纳入 Git 基线，便于后续定位数据行为变化。
 

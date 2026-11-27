@@ -1,4 +1,4 @@
-import type { Adjust, DailyBar } from "./types.ts";
+import type { Adjust, DailyBar, DailyKLinePage } from "./types.ts";
 
 export const UP_COLOR = "#dc2e3c";
 export const DOWN_COLOR = "#0c9463";
@@ -44,6 +44,57 @@ export type VolumePoint = {
   color: string;
 };
 
+export type KlineUpdateMeta = {
+  seq: number;
+  kind: "initial" | "prepend";
+  prependedCount: number;
+  origin: "drag" | "button";
+};
+
+export type PageFeedback = {
+  type: "idle" | "loading" | "success" | "exhausted" | "error";
+  text: string;
+};
+
+/**
+ * Metadata strictly representing the currently loaded `bars` series.
+ * Only populated or updated after a successful response.
+ */
+export type LoadedSeriesMeta = {
+  code: string;
+  period: string;
+  source: string;
+  sourceLabel: string;
+  host: string | null;
+  requestedAdjust: Adjust;
+  actualAdjust: Adjust;
+  oldestTradingDate: string | null;
+  latestTradingDate: string | null;
+  nextBeforeDate: string | null;
+  hasMore: boolean;
+};
+
+export type KlineViewState = {
+  requestedAdjust: Adjust;
+  bars: DailyBar[];
+  loaded: LoadedSeriesMeta | null;
+  updateMeta: KlineUpdateMeta;
+  loadingInitial: boolean;
+  loadingMore: boolean;
+  initialError: string;
+  pageError: string;
+  pageErrorRequiresReload: boolean;
+  pageFeedback: PageFeedback;
+};
+
+export type PageAppendCompatibility =
+  | { compatible: true }
+  | {
+      compatible: false;
+      reason: "code" | "period" | "source" | "actualAdjust";
+      message: string;
+    };
+
 const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 const priceFormatter = new Intl.NumberFormat("zh-CN", {
@@ -64,6 +115,261 @@ function isValidDailyBar(bar: DailyBar): boolean {
     Number.isFinite(bar.close) &&
     Number.isFinite(bar.volume)
   );
+}
+
+export function createEmptyKlineState(adjust: Adjust = "qfq"): KlineViewState {
+  return {
+    requestedAdjust: adjust,
+    bars: [],
+    loaded: null,
+    updateMeta: { seq: 0, kind: "initial", prependedCount: 0, origin: "button" },
+    loadingInitial: false,
+    loadingMore: false,
+    initialError: "",
+    pageError: "",
+    pageErrorRequiresReload: false,
+    pageFeedback: { type: "idle", text: "" },
+  };
+}
+
+export function hasLoadedAdjustMismatch(
+  loaded: LoadedSeriesMeta | null,
+): boolean {
+  return loaded !== null && loaded.actualAdjust !== loaded.requestedAdjust;
+}
+
+export function beginInitialKlineRequest(
+  prev: KlineViewState,
+  adjust: Adjust,
+): KlineViewState {
+  return {
+    ...prev,
+    requestedAdjust: adjust,
+    loadingInitial: true,
+    loadingMore: false,
+    initialError: "",
+    pageError: "",
+    pageErrorRequiresReload: false,
+    pageFeedback:
+      prev.bars.length > 0
+        ? {
+            type: "loading",
+            text: `正在加载${formatAdjustLabel(adjust)}日 K…`,
+          }
+        : { type: "idle", text: "" },
+  };
+}
+
+export function applyInitialKlineSuccess(
+  prev: KlineViewState,
+  page: DailyKLinePage,
+): KlineViewState {
+  const merged = mergeDailyBars([], page.bars);
+  const hasMore = page.hasMore && merged.bars.length > 0;
+  return {
+    requestedAdjust: page.requestedAdjust,
+    bars: merged.bars,
+    loaded: {
+      code: page.code,
+      period: page.period,
+      source: page.source,
+      sourceLabel: page.sourceLabel,
+      host: page.host,
+      requestedAdjust: page.requestedAdjust,
+      actualAdjust: page.actualAdjust,
+      oldestTradingDate: merged.oldestTradingDate ?? page.oldestTradingDate,
+      latestTradingDate: merged.latestTradingDate ?? page.latestTradingDate,
+      nextBeforeDate: hasMore ? page.nextBeforeDate : null,
+      hasMore,
+    },
+    updateMeta: {
+      seq: prev.updateMeta.seq + 1,
+      kind: "initial",
+      prependedCount: 0,
+      origin: "button",
+    },
+    loadingInitial: false,
+    loadingMore: false,
+    initialError: "",
+    pageError: "",
+    pageErrorRequiresReload: false,
+    pageFeedback:
+      !hasMore && merged.bars.length > 0
+        ? {
+            type: "exhausted",
+            text: `已加载全部 ${merged.bars.length} 根日 K`,
+          }
+        : { type: "idle", text: "" },
+  };
+}
+
+/**
+ * On initial/switch failure: preserves existing `bars` and `loaded` ONLY when
+ * refreshing the exact same loaded adjust口径; otherwise clears both `bars` and
+ * `loaded` so stale adjust/source/as-of metadata is never shown.
+ */
+export function applyInitialKlineFailure(
+  prev: KlineViewState,
+  adjust: Adjust,
+  errorMessage: string,
+): KlineViewState {
+  const canKeepExisting =
+    prev.bars.length > 0 &&
+    prev.loaded !== null &&
+    prev.loaded.requestedAdjust === adjust &&
+    prev.loaded.actualAdjust === adjust;
+
+  return {
+    ...prev,
+    requestedAdjust: adjust,
+    bars: canKeepExisting ? prev.bars : [],
+    loaded: canKeepExisting ? prev.loaded : null,
+    updateMeta: canKeepExisting
+      ? prev.updateMeta
+      : {
+          seq: prev.updateMeta.seq + 1,
+          kind: "initial",
+          prependedCount: 0,
+          origin: "button",
+        },
+    loadingInitial: false,
+    loadingMore: false,
+    initialError: errorMessage,
+    pageError: "",
+    pageErrorRequiresReload: false,
+    pageFeedback: { type: "idle", text: "" },
+  };
+}
+
+/**
+ * Only allows appending an earlier history page when instrument code, period,
+ * actual data source, and actual adjust all match the currently loaded series.
+ */
+export function checkPageAppendCompatibility(
+  loaded: Pick<
+    LoadedSeriesMeta,
+    "code" | "period" | "source" | "sourceLabel" | "actualAdjust"
+  >,
+  incoming: Pick<
+    DailyKLinePage,
+    "code" | "period" | "source" | "sourceLabel" | "actualAdjust"
+  >,
+): PageAppendCompatibility {
+  if (loaded.code !== incoming.code) {
+    return {
+      compatible: false,
+      reason: "code",
+      message: `分页返回的标的（${incoming.code}）与当前图表（${loaded.code}）不一致，已阻止合并。`,
+    };
+  }
+  if (loaded.period !== incoming.period) {
+    return {
+      compatible: false,
+      reason: "period",
+      message: `分页返回的周期（${formatPeriodLabel(incoming.period)}）与当前图表（${formatPeriodLabel(loaded.period)}）不一致，已阻止合并。`,
+    };
+  }
+  if (loaded.source !== incoming.source) {
+    return {
+      compatible: false,
+      reason: "source",
+      message: `分页返回来源由「${loaded.sourceLabel}」切至「${incoming.sourceLabel}」，为避免混源拼接，请重新加载同口径序列。`,
+    };
+  }
+  if (loaded.actualAdjust !== incoming.actualAdjust) {
+    return {
+      compatible: false,
+      reason: "actualAdjust",
+      message: `分页返回的实际复权由「${formatAdjustLabel(loaded.actualAdjust)}」变为「${formatAdjustLabel(incoming.actualAdjust)}」，为避免混口径拼接，请重新加载同口径序列。`,
+    };
+  }
+  return { compatible: true };
+}
+
+export function applyEarlierKlineSuccess(
+  prev: KlineViewState,
+  page: DailyKLinePage,
+  origin: "drag" | "button",
+): KlineViewState {
+  if (!prev.loaded) {
+    return {
+      ...prev,
+      loadingMore: false,
+    };
+  }
+
+  const compat = checkPageAppendCompatibility(prev.loaded, page);
+  if (!compat.compatible) {
+    return {
+      ...prev,
+      loadingMore: false,
+      pageError: compat.message,
+      pageErrorRequiresReload: true,
+      pageFeedback: {
+        type: "error",
+        text: "分页口径变化，请重新加载同口径序列",
+      },
+    };
+  }
+
+  const merged = mergeDailyBars(prev.bars, page.bars);
+  if (merged.addedCount === 0) {
+    return {
+      ...prev,
+      loaded: {
+        ...prev.loaded,
+        host: page.host ?? prev.loaded.host,
+        nextBeforeDate: null,
+        hasMore: false,
+      },
+      loadingMore: false,
+      pageError: "",
+      pageErrorRequiresReload: false,
+      pageFeedback: {
+        type: "exhausted",
+        text: `暂无更早数据（最早 ${prev.loaded.oldestTradingDate ?? "—"} · 共 ${prev.bars.length} 根）`,
+      },
+    };
+  }
+
+  const nextCursor = page.hasMore
+    ? (page.nextBeforeDate ??
+      (merged.oldestTradingDate
+        ? previousCalendarDate(merged.oldestTradingDate)
+        : null))
+    : null;
+  const stillHasMore = page.hasMore && nextCursor !== null;
+
+  return {
+    ...prev,
+    bars: merged.bars,
+    loaded: {
+      ...prev.loaded,
+      host: page.host ?? prev.loaded.host,
+      oldestTradingDate: merged.oldestTradingDate,
+      latestTradingDate: merged.latestTradingDate,
+      nextBeforeDate: nextCursor,
+      hasMore: stillHasMore,
+    },
+    updateMeta: {
+      seq: prev.updateMeta.seq + 1,
+      kind: "prepend",
+      prependedCount: merged.prependedCount,
+      origin,
+    },
+    loadingMore: false,
+    pageError: "",
+    pageErrorRequiresReload: false,
+    pageFeedback: stillHasMore
+      ? {
+          type: "success",
+          text: `✓ 已追加 ${merged.addedCount} 根（至 ${merged.oldestTradingDate}，共 ${merged.bars.length} 根）`,
+        }
+      : {
+          type: "exhausted",
+          text: `✓ 已追加 ${merged.addedCount} 根至最早记录（${merged.oldestTradingDate}，共 ${merged.bars.length} 根）`,
+        },
+  };
 }
 
 /**

@@ -1,25 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-import {
-  DailyKlineChart,
-  type KlineUpdateMeta,
-  type PageFeedback,
-} from "./components/DailyKlineChart.tsx";
+import { DailyKlineChart } from "./components/DailyKlineChart.tsx";
 import {
   DEFAULT_INITIAL_LIMIT,
   DEFAULT_PAGE_LIMIT,
+  applyEarlierKlineSuccess,
+  applyInitialKlineFailure,
+  applyInitialKlineSuccess,
+  beginInitialKlineRequest,
+  createEmptyKlineState,
   directionClass,
   formatAdjustLabel,
   formatPrice,
   formatSignedPercent,
   formatSignedPrice,
-  mergeDailyBars,
   previousCalendarDate,
+  type KlineViewState,
 } from "./kline.ts";
 import type {
   Adjust,
-  DailyBar,
   DailyKLinePage,
   Instrument,
   Quote,
@@ -29,48 +29,6 @@ import "./App.css";
 
 const quantityFormat = new Intl.NumberFormat("zh-CN");
 const levelNames = ["一", "二", "三", "四", "五"];
-
-type KlineState = {
-  bars: DailyBar[];
-  updateMeta: KlineUpdateMeta;
-  period: string;
-  source: string;
-  sourceLabel: string;
-  host: string | null;
-  requestedAdjust: Adjust;
-  actualAdjust: Adjust;
-  oldestTradingDate: string | null;
-  latestTradingDate: string | null;
-  nextBeforeDate: string | null;
-  hasMore: boolean;
-  loadingInitial: boolean;
-  loadingMore: boolean;
-  initialError: string;
-  pageError: string;
-  pageFeedback: PageFeedback;
-};
-
-function createEmptyKlineState(adjust: Adjust = "qfq"): KlineState {
-  return {
-    bars: [],
-    updateMeta: { seq: 0, kind: "initial", prependedCount: 0, origin: "button" },
-    period: "101",
-    source: "tdx-mac",
-    sourceLabel: "通达信 MAC",
-    host: null,
-    requestedAdjust: adjust,
-    actualAdjust: adjust,
-    oldestTradingDate: null,
-    latestTradingDate: null,
-    nextBeforeDate: null,
-    hasMore: false,
-    loadingInitial: false,
-    loadingMore: false,
-    initialError: "",
-    pageError: "",
-    pageFeedback: { type: "idle", text: "" },
-  };
-}
 
 function displayCode(instrument: Instrument): string {
   return `${instrument.symbol}.${instrument.market}`;
@@ -173,7 +131,8 @@ function OrderBookPopover({
               <strong className={`num ${directionClass(quote.change)}`}>
                 {formatPrice(quote.price)}
               </strong>{" "}
-              · 昨收 <span className="num">{formatPrice(quote.previousClose)}</span>
+              · 昨收{" "}
+              <span className="num">{formatPrice(quote.previousClose)}</span>
             </td>
           </tr>
           {quote.bids.map((level, index) => {
@@ -217,7 +176,7 @@ function App() {
   const [quoteError, setQuoteError] = useState("");
   const [orderbookOpen, setOrderbookOpen] = useState(false);
 
-  const [kline, setKline] = useState<KlineState>(() =>
+  const [kline, setKline] = useState<KlineViewState>(() =>
     createEmptyKlineState("qfq"),
   );
   const [watchlistWidth, setWatchlistWidth] = useState(252);
@@ -225,6 +184,10 @@ function App() {
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const orderbookWrapRef = useRef<HTMLDivElement | null>(null);
+
+  // Unified request ownership: `selectionSeqRef` binds quote and K-line together
+  // per active stock selection so superseded slow responses can never cross-wire.
+  const selectionSeqRef = useRef(0);
   const quoteReqSeqRef = useRef(0);
   const klineReqSeqRef = useRef(0);
   const klineStateRef = useRef(kline);
@@ -235,46 +198,41 @@ function App() {
   const code = instrument ? displayCode(instrument) : "";
   activeCodeRef.current = code;
 
-  const loadQuote = useCallback(async (input: string) => {
+  const loadQuote = useCallback(async (input: string, selectionId: number) => {
     const reqId = ++quoteReqSeqRef.current;
+    const isCurrent = () =>
+      selectionSeqRef.current === selectionId &&
+      quoteReqSeqRef.current === reqId;
+
     setQuoteBusy(true);
     setQuoteError("");
     try {
       const nextQuote = await invoke<Quote>("quote_stock", { input });
-      if (quoteReqSeqRef.current === reqId) {
-        setQuote(nextQuote);
+      if (!isCurrent()) {
+        return false;
       }
+      setQuote(nextQuote);
       return true;
     } catch (error) {
-      if (quoteReqSeqRef.current === reqId) {
+      if (isCurrent()) {
         setQuoteError(String(error));
       }
       return false;
     } finally {
-      if (quoteReqSeqRef.current === reqId) {
+      if (isCurrent()) {
         setQuoteBusy(false);
       }
     }
   }, []);
 
   const loadInitialKline = useCallback(
-    async (input: string, adjust: Adjust) => {
+    async (input: string, adjust: Adjust, selectionId: number) => {
       const reqId = ++klineReqSeqRef.current;
-      setKline((prev) => ({
-        ...prev,
-        requestedAdjust: adjust,
-        loadingInitial: true,
-        loadingMore: false,
-        initialError: "",
-        pageError: "",
-        pageFeedback:
-          prev.bars.length > 0
-            ? {
-                type: "loading",
-                text: `正在加载${formatAdjustLabel(adjust)}日 K…`,
-              }
-            : { type: "idle", text: "" },
-      }));
+      const isCurrent = () =>
+        selectionSeqRef.current === selectionId &&
+        klineReqSeqRef.current === reqId;
+
+      setKline((prev) => beginInitialKlineRequest(prev, adjust));
 
       try {
         const page = await invoke<DailyKLinePage>("daily_kline", {
@@ -282,51 +240,13 @@ function App() {
           adjust,
           limit: DEFAULT_INITIAL_LIMIT,
         });
-        if (klineReqSeqRef.current !== reqId) return;
-
-        const merged = mergeDailyBars([], page.bars);
-        setKline((prev) => ({
-          bars: merged.bars,
-          updateMeta: {
-            seq: prev.updateMeta.seq + 1,
-            kind: "initial",
-            prependedCount: 0,
-            origin: "button",
-          },
-          period: page.period,
-          source: page.source,
-          sourceLabel: page.sourceLabel,
-          host: page.host,
-          requestedAdjust: page.requestedAdjust,
-          actualAdjust: page.actualAdjust,
-          oldestTradingDate:
-            merged.oldestTradingDate ?? page.oldestTradingDate,
-          latestTradingDate:
-            merged.latestTradingDate ?? page.latestTradingDate,
-          nextBeforeDate: page.nextBeforeDate,
-          hasMore: page.hasMore && merged.bars.length > 0,
-          loadingInitial: false,
-          loadingMore: false,
-          initialError: "",
-          pageError: "",
-          pageFeedback:
-            !page.hasMore && merged.bars.length > 0
-              ? {
-                  type: "exhausted",
-                  text: `已加载全部 ${merged.bars.length} 根日 K`,
-                }
-              : { type: "idle", text: "" },
-        }));
+        if (!isCurrent()) return;
+        setKline((prev) => applyInitialKlineSuccess(prev, page));
       } catch (error) {
-        if (klineReqSeqRef.current !== reqId) return;
-        setKline((prev) => ({
-          ...prev,
-          bars: prev.actualAdjust === adjust ? prev.bars : [],
-          loadingInitial: false,
-          loadingMore: false,
-          initialError: String(error),
-          pageFeedback: { type: "idle", text: "" },
-        }));
+        if (!isCurrent()) return;
+        setKline((prev) =>
+          applyInitialKlineFailure(prev, adjust, String(error)),
+        );
       }
     },
     [],
@@ -334,43 +254,55 @@ function App() {
 
   const loadEarlierKline = useCallback(async (origin: "drag" | "button") => {
     const current = klineStateRef.current;
-    const currentCode = activeCodeRef.current;
+    const loaded = current.loaded;
+    const currentCode = loaded?.code ?? activeCodeRef.current;
     if (
       !currentCode ||
+      !loaded ||
       current.loadingInitial ||
       current.loadingMore ||
-      !current.hasMore ||
+      !loaded.hasMore ||
       current.bars.length === 0
     ) {
       return;
     }
 
     const beforeDate =
-      current.nextBeforeDate ??
-      (current.oldestTradingDate
-        ? previousCalendarDate(current.oldestTradingDate)
+      loaded.nextBeforeDate ??
+      (loaded.oldestTradingDate
+        ? previousCalendarDate(loaded.oldestTradingDate)
         : null);
     if (!beforeDate) {
-      setKline((prev) => ({
-        ...prev,
-        hasMore: false,
-        pageFeedback: {
-          type: "exhausted",
-          text: `暂无更早数据（最早 ${prev.oldestTradingDate ?? "—"}）`,
-        },
-      }));
+      setKline((prev) =>
+        prev.loaded
+          ? {
+              ...prev,
+              loaded: { ...prev.loaded, hasMore: false, nextBeforeDate: null },
+              pageFeedback: {
+                type: "exhausted",
+                text: `暂无更早数据（最早 ${prev.loaded.oldestTradingDate ?? "—"}）`,
+              },
+            }
+          : prev,
+      );
       return;
     }
 
+    const selectionId = selectionSeqRef.current;
     const reqId = ++klineReqSeqRef.current;
-    const adjust = current.requestedAdjust;
-    const sourceLabel = current.sourceLabel || "通达信 MAC";
-    const oldestBefore = current.oldestTradingDate ?? beforeDate;
+    const isCurrent = () =>
+      selectionSeqRef.current === selectionId &&
+      klineReqSeqRef.current === reqId;
+
+    const adjust = loaded.actualAdjust;
+    const sourceLabel = loaded.sourceLabel;
+    const oldestBefore = loaded.oldestTradingDate ?? beforeDate;
 
     setKline((prev) => ({
       ...prev,
       loadingMore: true,
       pageError: "",
+      pageErrorRequiresReload: false,
       pageFeedback: {
         type: "loading",
         text: `正在向 ${sourceLabel} 请求 ${oldestBefore} 之前日 K…`,
@@ -384,70 +316,17 @@ function App() {
         limit: DEFAULT_PAGE_LIMIT,
         before: beforeDate,
       });
-      if (klineReqSeqRef.current !== reqId) return;
+      if (!isCurrent()) return;
 
-      setKline((prev) => {
-        const merged = mergeDailyBars(prev.bars, page.bars);
-        if (merged.addedCount === 0) {
-          return {
-            ...prev,
-            host: page.host ?? prev.host,
-            nextBeforeDate: null,
-            hasMore: false,
-            loadingMore: false,
-            pageError: "",
-            pageFeedback: {
-              type: "exhausted",
-              text: `暂无更早数据（最早 ${prev.oldestTradingDate ?? "—"} · 共 ${prev.bars.length} 根）`,
-            },
-          };
-        }
-
-        const nextCursor = page.hasMore
-          ? (page.nextBeforeDate ??
-            (merged.oldestTradingDate
-              ? previousCalendarDate(merged.oldestTradingDate)
-              : null))
-          : null;
-        const stillHasMore = page.hasMore && nextCursor !== null;
-
-        return {
-          ...prev,
-          bars: merged.bars,
-          updateMeta: {
-            seq: prev.updateMeta.seq + 1,
-            kind: "prepend",
-            prependedCount: merged.prependedCount,
-            origin,
-          },
-          source: page.source,
-          sourceLabel: page.sourceLabel,
-          host: page.host ?? prev.host,
-          actualAdjust: page.actualAdjust,
-          oldestTradingDate: merged.oldestTradingDate,
-          latestTradingDate: merged.latestTradingDate,
-          nextBeforeDate: nextCursor,
-          hasMore: stillHasMore,
-          loadingMore: false,
-          pageError: "",
-          pageFeedback: stillHasMore
-            ? {
-                type: "success",
-                text: `✓ 已追加 ${merged.addedCount} 根（至 ${merged.oldestTradingDate}，共 ${merged.bars.length} 根）`,
-              }
-            : {
-                type: "exhausted",
-                text: `✓ 已追加 ${merged.addedCount} 根至最早记录（${merged.oldestTradingDate}，共 ${merged.bars.length} 根）`,
-              },
-        };
-      });
+      setKline((prev) => applyEarlierKlineSuccess(prev, page, origin));
     } catch (error) {
-      if (klineReqSeqRef.current !== reqId) return;
+      if (!isCurrent()) return;
       const message = String(error);
       setKline((prev) => ({
         ...prev,
         loadingMore: false,
         pageError: message,
+        pageErrorRequiresReload: false,
         pageFeedback: {
           type: "error",
           text: "加载更早历史失败，可重试",
@@ -464,8 +343,9 @@ function App() {
         if (!active) return;
         setWorkspace(result);
         const initialCode = displayCode(result.instrument);
-        void loadQuote(initialCode);
-        void loadInitialKline(initialCode, "qfq");
+        const selectionId = ++selectionSeqRef.current;
+        void loadQuote(initialCode, selectionId);
+        void loadInitialKline(initialCode, "qfq", selectionId);
       },
       (error: unknown) => {
         if (active) setStartupError(String(error));
@@ -549,14 +429,24 @@ function App() {
   async function handleSearchSubmit(input: string) {
     const trimmed = input.trim();
     if (!workspace || !trimmed) return;
-    const ok = await loadQuote(trimmed);
-    if (ok) {
-      void loadInitialKline(trimmed, klineStateRef.current.requestedAdjust);
+    const selectionId = ++selectionSeqRef.current;
+    const adjust = klineStateRef.current.requestedAdjust;
+    const ok = await loadQuote(trimmed, selectionId);
+    if (ok && selectionSeqRef.current === selectionId) {
+      void loadInitialKline(trimmed, adjust, selectionId);
     }
+  }
+
+  function handleSelectWatchItem(itemCode: string) {
+    const selectionId = ++selectionSeqRef.current;
+    const adjust = klineStateRef.current.requestedAdjust;
+    void loadQuote(itemCode, selectionId);
+    void loadInitialKline(itemCode, adjust, selectionId);
   }
 
   async function handleToggleFollow() {
     if (!workspace || !code || watchBusy) return;
+    const selectionId = selectionSeqRef.current;
     setQuoteError("");
     if (followed) {
       setWatchBusy("remove");
@@ -564,7 +454,7 @@ function App() {
         const watchlist = await invoke<Instrument[]>("unfollow_stock", {
           input: code,
         });
-        setWorkspace({ ...workspace, watchlist });
+        setWorkspace((prev) => (prev ? { ...prev, watchlist } : prev));
       } catch (error) {
         setQuoteError(String(error));
       } finally {
@@ -577,8 +467,12 @@ function App() {
           "follow_stock",
           { input: code },
         );
-        setQuote(result.quote);
-        setWorkspace({ ...workspace, watchlist: result.watchlist });
+        if (selectionSeqRef.current === selectionId) {
+          setQuote(result.quote);
+        }
+        setWorkspace((prev) =>
+          prev ? { ...prev, watchlist: result.watchlist } : prev,
+        );
       } catch (error) {
         setQuoteError(String(error));
       } finally {
@@ -595,7 +489,7 @@ function App() {
       const watchlist = await invoke<Instrument[]>("unfollow_stock", {
         input: displayCode(item),
       });
-      setWorkspace({ ...workspace, watchlist });
+      setWorkspace((prev) => (prev ? { ...prev, watchlist } : prev));
     } catch (error) {
       setQuoteError(String(error));
     } finally {
@@ -605,7 +499,7 @@ function App() {
 
   function handleAdjustChange(nextAdjust: Adjust) {
     if (!code || nextAdjust === kline.requestedAdjust) return;
-    void loadInitialKline(code, nextAdjust);
+    void loadInitialKline(code, nextAdjust, selectionSeqRef.current);
   }
 
   const quoteDirection = directionClass(quote?.changePercent ?? quote?.change);
@@ -627,6 +521,12 @@ function App() {
     quote.previousClose !== null
       ? directionClass(quote.low - quote.previousClose)
       : "flat";
+
+  const headerStatusText = kline.loaded
+    ? `${kline.loaded.sourceLabel} · ${formatAdjustLabel(kline.loaded.actualAdjust)}`
+    : kline.loadingInitial
+      ? `${formatAdjustLabel(kline.requestedAdjust)} · 加载中…`
+      : `${formatAdjustLabel(kline.requestedAdjust)} · 未加载`;
 
   return (
     <div className="app-shell">
@@ -700,9 +600,7 @@ function App() {
         </form>
 
         <div className="header-meta">
-          <span className="header-tag mono">
-            {kline.sourceLabel} · {formatAdjustLabel(kline.actualAdjust)}
-          </span>
+          <span className="header-tag mono">{headerStatusText}</span>
         </div>
       </header>
 
@@ -711,7 +609,10 @@ function App() {
         {/* Left Watchlist Pane */}
         <aside
           className="watchlist-pane"
-          style={{ width: `${watchlistWidth}px`, flexBasis: `${watchlistWidth}px` }}
+          style={{
+            width: `${watchlistWidth}px`,
+            flexBasis: `${watchlistWidth}px`,
+          }}
           aria-labelledby="watchlist-title"
         >
           <div className="watchlist-header">
@@ -752,13 +653,7 @@ function App() {
                         type="button"
                         className="watch-row-trigger"
                         disabled={quoteBusy}
-                        onClick={() => {
-                          void loadQuote(itemCode);
-                          void loadInitialKline(
-                            itemCode,
-                            klineStateRef.current.requestedAdjust,
-                          );
-                        }}
+                        onClick={() => handleSelectWatchItem(itemCode)}
                       >
                         <div className="watch-id">
                           <div className="watch-name">{item.name}</div>
@@ -801,7 +696,8 @@ function App() {
                 <h3>自选列表为空</h3>
                 <p>
                   首次启动自选为空。可点击右侧「加入自选」将{" "}
-                  <strong className="mono">{code}</strong> 保存到本地 SQLite，重启后自动恢复。
+                  <strong className="mono">{code}</strong>{" "}
+                  保存到本地 SQLite，重启后自动恢复。
                 </p>
                 {instrument ? (
                   <button
@@ -880,7 +776,10 @@ function App() {
                   </div>
 
                   <div className="quote-right-controls">
-                    <div className="quote-provenance" aria-label="报价来源与时间">
+                    <div
+                      className="quote-provenance"
+                      aria-label="报价来源与时间"
+                    >
                       <span className="prov-source-tag">
                         <span className="prov-dot" aria-hidden="true" />
                         <span>{quote?.source ?? "腾讯行情"}</span>
@@ -906,7 +805,9 @@ function App() {
                         type="button"
                         className="btn-secondary"
                         disabled={quoteBusy}
-                        onClick={() => void loadQuote(code)}
+                        onClick={() =>
+                          void loadQuote(code, selectionSeqRef.current)
+                        }
                       >
                         {quoteBusy ? (
                           <>
@@ -1011,24 +912,22 @@ function App() {
               <DailyKlineChart
                 code={code}
                 bars={kline.bars}
+                loaded={kline.loaded}
                 updateMeta={kline.updateMeta}
-                period={kline.period}
-                source={kline.source}
-                sourceLabel={kline.sourceLabel}
-                host={kline.host}
                 requestedAdjust={kline.requestedAdjust}
-                actualAdjust={kline.actualAdjust}
-                oldestTradingDate={kline.oldestTradingDate}
-                latestTradingDate={kline.latestTradingDate}
-                hasMore={kline.hasMore}
                 loadingInitial={kline.loadingInitial}
                 loadingMore={kline.loadingMore}
                 initialError={kline.initialError}
                 pageError={kline.pageError}
+                pageErrorRequiresReload={kline.pageErrorRequiresReload}
                 pageFeedback={kline.pageFeedback}
                 onAdjustChange={handleAdjustChange}
                 onReload={() =>
-                  void loadInitialKline(code, kline.requestedAdjust)
+                  void loadInitialKline(
+                    code,
+                    kline.requestedAdjust,
+                    selectionSeqRef.current,
+                  )
                 }
                 onLoadEarlier={(origin) => void loadEarlierKline(origin)}
               />

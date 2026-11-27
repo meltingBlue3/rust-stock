@@ -5,8 +5,14 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  applyEarlierKlineSuccess,
+  applyInitialKlineFailure,
+  applyInitialKlineSuccess,
+  beginInitialKlineRequest,
+  checkPageAppendCompatibility,
   computeInitialLogicalRange,
   computeNextLogicalRangeAfterPrepend,
+  createEmptyKlineState,
   directionClass,
   formatAdjustLabel,
   formatAmountYuan,
@@ -16,11 +22,12 @@ import {
   formatSignedPrice,
   formatVolumeAxis,
   formatVolumeShares,
+  hasLoadedAdjustMismatch,
   mergeDailyBars,
   previousCalendarDate,
   toChartSeriesData,
 } from "../src/kline.ts";
-import type { DailyBar } from "../src/types.ts";
+import type { DailyBar, DailyKLinePage } from "../src/types.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixturePath = path.resolve(
@@ -61,6 +68,28 @@ function toDailyBar(row: FixtureRow): DailyBar {
   };
 }
 
+function makePage(
+  bars: DailyBar[],
+  overrides: Partial<DailyKLinePage> = {},
+): DailyKLinePage {
+  return {
+    code: "002241.SZ",
+    name: "歌尔股份",
+    source: "tdx-mac",
+    sourceLabel: "通达信 MAC",
+    host: "121.36.248.138:7709",
+    period: "101",
+    requestedAdjust: "qfq",
+    actualAdjust: "qfq",
+    oldestTradingDate: bars[0]?.tradingDate ?? null,
+    latestTradingDate: bars[bars.length - 1]?.tradingDate ?? null,
+    nextBeforeDate: bars[0] ? previousCalendarDate(bars[0].tradingDate) : null,
+    hasMore: true,
+    bars,
+    ...overrides,
+  };
+}
+
 test("merges captured Phase 1A page1 (800) and page2 (400) strictly ascending without duplicates", () => {
   const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8")) as {
     page1: FixtureRow[];
@@ -96,6 +125,133 @@ test("merges captured Phase 1A page1 (800) and page2 (400) strictly ascending wi
   assert.equal(series.barByDate.get("2023-08-08")?.close, 16.99);
 });
 
+test("separates pending/failed adjust requests from loaded series metadata without false mismatch", () => {
+  const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8")) as {
+    page1: FixtureRow[];
+  };
+  const qfqBars = fixture.page1.slice(-10).map(toDailyBar);
+
+  // 1. Initial QFQ success
+  let state = createEmptyKlineState("qfq");
+  state = beginInitialKlineRequest(state, "qfq");
+  assert.equal(state.loaded, null);
+  assert.equal(hasLoadedAdjustMismatch(state.loaded), false);
+
+  state = applyInitialKlineSuccess(state, makePage(qfqBars));
+  assert.equal(state.bars.length, 10);
+  assert.equal(state.loaded?.actualAdjust, "qfq");
+  assert.equal(state.loaded?.latestTradingDate, "2026-11-26");
+  assert.equal(hasLoadedAdjustMismatch(state.loaded), false);
+
+  // 2. Switching to HFQ while in-flight must NOT falsely claim a server adjust mismatch
+  const pendingHfq = beginInitialKlineRequest(state, "hfq");
+  assert.equal(pendingHfq.requestedAdjust, "hfq");
+  assert.equal(pendingHfq.loadingInitial, true);
+  assert.equal(pendingHfq.loaded?.requestedAdjust, "qfq");
+  assert.equal(pendingHfq.loaded?.actualAdjust, "qfq");
+  assert.equal(hasLoadedAdjustMismatch(pendingHfq.loaded), false);
+
+  // 3. Failed HFQ switch clears BOTH bars and loaded metadata (no stale QFQ/as-of date)
+  const failedHfq = applyInitialKlineFailure(
+    pendingHfq,
+    "hfq",
+    "通达信 MAC 请求超时。",
+  );
+  assert.equal(failedHfq.requestedAdjust, "hfq");
+  assert.equal(failedHfq.bars.length, 0);
+  assert.equal(failedHfq.loaded, null);
+  assert.equal(failedHfq.initialError, "通达信 MAC 请求超时。");
+  assert.equal(hasLoadedAdjustMismatch(failedHfq.loaded), false);
+
+  // 4. Failed same-adjust refresh preserves matching loaded bars & metadata non-destructively
+  const pendingRefresh = beginInitialKlineRequest(state, "qfq");
+  const failedRefresh = applyInitialKlineFailure(
+    pendingRefresh,
+    "qfq",
+    "连接失败",
+  );
+  assert.equal(failedRefresh.bars.length, 10);
+  assert.equal(failedRefresh.loaded?.actualAdjust, "qfq");
+  assert.equal(failedRefresh.initialError, "连接失败");
+  assert.equal(hasLoadedAdjustMismatch(failedRefresh.loaded), false);
+
+  // 5. True server mismatch (requested hfq, server actually returned qfq) IS reported
+  const trueMismatch = applyInitialKlineSuccess(
+    pendingHfq,
+    makePage(qfqBars, { requestedAdjust: "hfq", actualAdjust: "qfq" }),
+  );
+  assert.equal(hasLoadedAdjustMismatch(trueMismatch.loaded), true);
+});
+
+test("rejects pagination merge whenever code, period, source, or actualAdjust differ", () => {
+  const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8")) as {
+    page1: FixtureRow[];
+    page2: FixtureRow[];
+  };
+  const page1Bars = fixture.page1.slice(-10).map(toDailyBar);
+  const page2Bars = fixture.page2.slice(-10).map(toDailyBar);
+
+  let state = applyInitialKlineSuccess(
+    createEmptyKlineState("qfq"),
+    makePage(page1Bars),
+  );
+  assert.ok(state.loaded !== null);
+
+  // Matching identity appends cleanly
+  const compatible = checkPageAppendCompatibility(
+    state.loaded,
+    makePage(page2Bars),
+  );
+  assert.equal(compatible.compatible, true);
+
+  // Mismatched source (e.g. fallback to eastmoney during paging) is rejected without mutating loaded state
+  const switchedSource = applyEarlierKlineSuccess(
+    state,
+    makePage(page2Bars, { source: "eastmoney", sourceLabel: "东方财富" }),
+    "button",
+  );
+  assert.equal(switchedSource.bars.length, 10);
+  assert.equal(switchedSource.loaded?.source, "tdx-mac");
+  assert.equal(switchedSource.loaded?.actualAdjust, "qfq");
+  assert.equal(switchedSource.pageErrorRequiresReload, true);
+  assert.match(switchedSource.pageError, /东方财富/);
+
+  // Mismatched actualAdjust is rejected
+  const switchedAdjust = checkPageAppendCompatibility(
+    state.loaded,
+    makePage(page2Bars, { actualAdjust: "none" }),
+  );
+  assert.equal(switchedAdjust.compatible, false);
+  assert.equal(switchedAdjust.reason, "actualAdjust");
+
+  // Mismatched code and period are rejected
+  const wrongCode = checkPageAppendCompatibility(
+    state.loaded,
+    makePage(page2Bars, { code: "600519.SH" }),
+  );
+  assert.equal(wrongCode.compatible, false);
+  assert.equal(wrongCode.reason, "code");
+
+  const wrongPeriod = checkPageAppendCompatibility(
+    state.loaded,
+    makePage(page2Bars, { period: "102" }),
+  );
+  assert.equal(wrongPeriod.compatible, false);
+  assert.equal(wrongPeriod.reason, "period");
+
+  // Valid compatible page merges cleanly
+  const appended = applyEarlierKlineSuccess(
+    state,
+    makePage(page2Bars),
+    "button",
+  );
+  assert.equal(appended.bars.length, 20);
+  assert.equal(appended.loaded?.source, "tdx-mac");
+  assert.equal(appended.loaded?.oldestTradingDate, page2Bars[0].tradingDate);
+  assert.equal(appended.pageError, "");
+  assert.equal(appended.pageErrorRequiresReload, false);
+});
+
 test("preserves visible logical anchor on drag prepend and reveals boundary on button prepend", () => {
   const initial = computeInitialLogicalRange(800, 90);
   assert.deepEqual(initial, { from: 710, to: 802 });
@@ -115,8 +271,14 @@ test("preserves visible logical anchor on drag prepend and reveals boundary on b
     "button",
   );
   assert.ok(afterButton !== null);
-  assert.ok(afterButton.from < 400, "button load should reveal newly prepended bars");
-  assert.ok(afterButton.to > 400, "button load should keep the old boundary visible");
+  assert.ok(
+    afterButton.from < 400,
+    "button load should reveal newly prepended bars",
+  );
+  assert.ok(
+    afterButton.to > 400,
+    "button load should keep the old boundary visible",
+  );
 });
 
 test("formats labels, zero values, nulls, shares, amounts, and calendar dates distinctly", () => {

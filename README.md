@@ -62,7 +62,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml live_tdx_mac_daily_klin
 
 - **离线测试与打包（2026-11-27，Phase 1B）**：
   - Rust：`cargo fmt --check` 与 `cargo clippy --locked --all-targets -- -D warnings` 全部零警告通过；`cargo test --locked` 共 13 项离线测试全部通过（Phase 0 共 4 项 + Phase 1A 共 7 项 + Phase 1B 命令与参数校验 2 项），不触网、可重复执行。
-  - 前端：`npm test`（`node --test tests/kline.test.ts`）3 项离线测试全部通过（覆盖 Phase 1A 800 + 400 根样本去重升序合并、拖拽与按钮翻页视口锚点计算、零值/缺失值/股/元格式化）；`npm run build`（`tsc && vite build`）通过。
+  - 前端：`npm test`（`node --test tests/kline.test.ts`）5 项离线测试全部通过（覆盖 Phase 1A 800 + 400 根样本去重升序合并、请求态与已加载口径分离、分页合并 4 项口径一致校验、拖拽与按钮翻页视口锚点计算、零值/缺失值/股/元格式化）；`npm run build`（`tsc && vite build`）通过。
   - 界面交互核验（`1280×820`，基于 Phase 1A 固定捕获样本离线回放 `dist/`）：验证首屏渲染 800 根日 K 与成交量双窗格（`来源：通达信 MAC`、`实际：前复权`、`截至 2026-11-26`、`历史区间：2023-08-08 ~ 2026-11-26（共 800 根）`）、十字光标悬停更新 OHLCV 读数、五档盘口弹窗展开与关闭、点击「← 加载更早」追加 400 根至 `2021-12-14 ~ 2026-11-26（共 1200 根）`、再次点击进入「暂无更早数据」禁用态、切换「不复权」更新实际复权标识与区间、以及「+ 加入自选」更新左侧自选栏，全程零控制台报错。
   - Windows 打包：`npm run tauri build` 生成 release 可执行文件与 x64 NSIS 安装包 `src-tauri/target/release/bundle/nsis/Rust Stock_0.1.0_x64-setup.exe`（2.56 MiB）。
 - **真实上游只读抽查（2026-11-27，Phase 1B 复验）**：`live_tdx_mac_daily_kline_pages` 直连通达信 MAC 主站（实际命中 `121.37.207.165:7709`，来源 `tdx-mac`，无上游异常），拉取 `002241.SZ`（歌尔股份）前复权日 K：第一页 800 根 `2023-08-09 ~ 2026-11-27`（末根开 `21.80`、收 `21.70`、高 `21.87`、低 `21.20`、量 `36355800`、换手 `1.15%`、涨跌 `+0.42%`），第二页 `before = 2023-08-08` 返回 400 根 `2021-12-15 ~ 2023-08-08`（首根 `2021-12-15` 收 `55.50`，末根 `2023-08-08` 收 `16.99`），1,200 根日期唯一且严格升序；同窗口不复权首日 `2023-08-09` 收 `17.59`（前复权 `16.69`）；上市前截止日 `2008-05-01` 返回 `bars = 0, has_more = false`。

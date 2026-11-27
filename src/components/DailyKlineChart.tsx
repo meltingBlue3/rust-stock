@@ -30,39 +30,25 @@ import {
   formatSignedPrice,
   formatVolumeAxis,
   formatVolumeShares,
+  hasLoadedAdjustMismatch,
   toChartSeriesData,
+  type KlineUpdateMeta,
+  type LoadedSeriesMeta,
+  type PageFeedback,
 } from "../kline.ts";
 import type { Adjust, DailyBar } from "../types.ts";
-
-export type KlineUpdateMeta = {
-  seq: number;
-  kind: "initial" | "prepend";
-  prependedCount: number;
-  origin: "drag" | "button";
-};
-
-export type PageFeedback = {
-  type: "idle" | "loading" | "success" | "exhausted" | "error";
-  text: string;
-};
 
 export type DailyKlineChartProps = {
   code: string;
   bars: DailyBar[];
+  loaded: LoadedSeriesMeta | null;
   updateMeta: KlineUpdateMeta;
-  period: string;
-  source: string;
-  sourceLabel: string;
-  host: string | null;
   requestedAdjust: Adjust;
-  actualAdjust: Adjust;
-  oldestTradingDate: string | null;
-  latestTradingDate: string | null;
-  hasMore: boolean;
   loadingInitial: boolean;
   loadingMore: boolean;
   initialError: string;
   pageError: string;
+  pageErrorRequiresReload: boolean;
   pageFeedback: PageFeedback;
   onAdjustChange: (adjust: Adjust) => void;
   onReload: () => void;
@@ -90,20 +76,14 @@ function chartTimeToIsoDate(time: Time | undefined): string | null {
 export function DailyKlineChart({
   code,
   bars,
+  loaded,
   updateMeta,
-  period,
-  source,
-  sourceLabel,
-  host,
   requestedAdjust,
-  actualAdjust,
-  oldestTradingDate,
-  latestTradingDate,
-  hasMore,
   loadingInitial,
   loadingMore,
   initialError,
   pageError,
+  pageErrorRequiresReload,
   pageFeedback,
   onAdjustChange,
   onReload,
@@ -122,6 +102,10 @@ export function DailyKlineChart({
   const [hoveredBar, setHoveredBar] = useState<DailyBar | null>(null);
   const [ribbon, setRibbon] = useState<RibbonState>(null);
   const [volumeTagTop, setVolumeTagTop] = useState<number | null>(null);
+
+  const hasMore = loaded?.hasMore ?? false;
+  const oldestTradingDate = loaded?.oldestTradingDate ?? null;
+  const latestTradingDate = loaded?.latestTradingDate ?? null;
 
   const paginationStateRef = useRef({
     hasMore,
@@ -443,7 +427,13 @@ export function DailyKlineChart({
         }
       }
     });
-  }, [seriesData, updateMeta.seq, updateMeta.kind, updateMeta.prependedCount, updateMeta.origin]);
+  }, [
+    seriesData,
+    updateMeta.seq,
+    updateMeta.kind,
+    updateMeta.prependedCount,
+    updateMeta.origin,
+  ]);
 
   // Mirror pagination status into the floating left-edge ribbon for clear visual feedback.
   useEffect(() => {
@@ -492,43 +482,46 @@ export function DailyKlineChart({
     });
   }
 
-  const activeBar = hoveredBar ?? (bars.length > 0 ? bars[bars.length - 1] : null);
+  const activeBar =
+    hoveredBar ?? (bars.length > 0 ? bars[bars.length - 1] : null);
   const isHovering = hoveredBar !== null;
   const activePrevClose =
     activeBar && activeBar.changeValue !== null
       ? activeBar.close - activeBar.changeValue
       : activeBar?.open ?? null;
 
-  const adjustMismatch = actualAdjust !== requestedAdjust;
+  // Only true when a loaded response actually returned a different adjust than it requested.
+  const adjustMismatch = hasLoadedAdjustMismatch(loaded);
   const hasBars = bars.length > 0;
-  const displaySourceLabel = sourceLabel || "通达信 MAC";
-  const displaySourceId = source || "tdx-mac";
-  const periodLabel = formatPeriodLabel(period || "101");
+  const periodLabel = formatPeriodLabel(loaded?.period ?? "101");
 
   return (
     <div className="chart-panel" aria-label="日 K 线与成交量">
-      {/* Chart Toolbar: Primary provenance right beside K-line title */}
+      {/* Chart Toolbar: Primary provenance reflects strictly loaded series metadata */}
       <div className="chart-toolbar">
         <div className="chart-tb-left">
           <span className="chart-period-pill">{periodLabel}</span>
 
-          <span
-            className={`chart-src-pill ${adjustMismatch ? "fallback" : ""}`}
-            title={
-              host
-                ? `实际数据源：${displaySourceLabel}（${displaySourceId}）· 主站 ${host}`
-                : `实际数据源：${displaySourceLabel}（${displaySourceId}）`
-            }
-          >
-            <span className="dot" aria-hidden="true" />
-            <span>来源：{displaySourceLabel}</span>
-          </span>
+          {loaded ? (
+            <span
+              className={`chart-src-pill ${adjustMismatch ? "fallback" : ""}`}
+              title={
+                loaded.host
+                  ? `实际数据源：${loaded.sourceLabel}（${loaded.source}）· 主站 ${loaded.host}`
+                  : `实际数据源：${loaded.sourceLabel}（${loaded.source}）`
+              }
+            >
+              <span className="dot" aria-hidden="true" />
+              <span>来源：{loaded.sourceLabel}</span>
+            </span>
+          ) : (
+            <span className="chart-src-pill pending">
+              <span className="dot" aria-hidden="true" />
+              <span>{loadingInitial ? "连接数据源中…" : "来源：未加载"}</span>
+            </span>
+          )}
 
-          <div
-            className="adjust-seg"
-            role="group"
-            aria-label="复权方式"
-          >
+          <div className="adjust-seg" role="group" aria-label="复权方式">
             {ADJUST_OPTIONS.map((option) => (
               <button
                 key={option.value}
@@ -543,14 +536,16 @@ export function DailyKlineChart({
             ))}
           </div>
 
-          <span
-            className={`chart-adj-pill ${adjustMismatch ? "warn" : ""}`}
-            title={`请求复权：${formatAdjustLabel(requestedAdjust)} · 实际复权：${formatAdjustLabel(actualAdjust)}`}
-          >
-            实际：{formatAdjustLabel(actualAdjust)}
-          </span>
+          {loaded ? (
+            <span
+              className={`chart-adj-pill ${adjustMismatch ? "warn" : ""}`}
+              title={`请求复权：${formatAdjustLabel(loaded.requestedAdjust)} · 实际复权：${formatAdjustLabel(loaded.actualAdjust)}`}
+            >
+              实际：{formatAdjustLabel(loaded.actualAdjust)}
+            </span>
+          ) : null}
 
-          {latestTradingDate ? (
+          {loaded && latestTradingDate ? (
             <span className="chart-asof-text mono">
               截至 {latestTradingDate}
             </span>
@@ -566,8 +561,8 @@ export function DailyKlineChart({
             title={
               !hasMore && hasBars
                 ? "已加载至当前数据源最早历史记录"
-                : oldestTradingDate
-                  ? `向 ${displaySourceLabel} 加载 ${oldestTradingDate} 之前的更早日 K`
+                : oldestTradingDate && loaded
+                  ? `向 ${loaded.sourceLabel} 加载 ${oldestTradingDate} 之前的更早日 K`
                   : "加载更早历史日 K"
             }
           >
@@ -631,14 +626,14 @@ export function DailyKlineChart({
         </div>
       </div>
 
-      {/* Explicit mismatch or non-destructive pagination error banner */}
-      {adjustMismatch ? (
+      {/* Explicit mismatch banner only when a loaded response returned a different adjust */}
+      {adjustMismatch && loaded ? (
         <div className="chart-notice visible" role="status">
           <div className="chart-notice-left">
             <span>
-              当前请求「{formatAdjustLabel(requestedAdjust)}」，数据源「
-              {displaySourceLabel}」实际返回「{formatAdjustLabel(actualAdjust)}
-              」。
+              当前请求「{formatAdjustLabel(loaded.requestedAdjust)}」，数据源「
+              {loaded.sourceLabel}」实际返回「
+              {formatAdjustLabel(loaded.actualAdjust)}」。
             </span>
           </div>
         </div>
@@ -665,17 +660,32 @@ export function DailyKlineChart({
       {pageError && hasBars ? (
         <div className="chart-notice visible error" role="alert">
           <div className="chart-notice-left">
-            <span>加载更早历史失败：{pageError}</span>
+            <span>
+              {pageErrorRequiresReload
+                ? pageError
+                : `加载更早历史失败：${pageError}`}
+            </span>
           </div>
           <div className="chart-notice-actions">
-            <button
-              type="button"
-              className="notice-link-btn"
-              disabled={loadingMore}
-              onClick={() => onLoadEarlier("button")}
-            >
-              重试加载更早
-            </button>
+            {pageErrorRequiresReload ? (
+              <button
+                type="button"
+                className="notice-link-btn"
+                disabled={loadingInitial || loadingMore}
+                onClick={onReload}
+              >
+                重新加载同口径
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="notice-link-btn"
+                disabled={loadingMore}
+                onClick={() => onLoadEarlier("button")}
+              >
+                重试加载更早
+              </button>
+            )}
           </div>
         </div>
       ) : null}
@@ -785,7 +795,7 @@ export function DailyKlineChart({
           </div>
         ) : null}
 
-        {/* Floating Left-Edge Paging Ribbon */}
+        {/* Floating Left-Edge Pagination Ribbon */}
         {ribbon ? (
           <div
             className={`left-edge-ribbon visible ${ribbon.type}`}
@@ -804,18 +814,19 @@ export function DailyKlineChart({
           <div className="chart-overlay" role="status" aria-live="polite">
             <span className="spinner large" aria-hidden="true" />
             <p>
-              正在连接 {displaySourceLabel} 加载 {code}（
-              {formatAdjustLabel(requestedAdjust)}）日 K…
+              正在加载 {code}（{formatAdjustLabel(requestedAdjust)}）日 K…
             </p>
           </div>
         ) : null}
 
         {!loadingInitial && initialError && !hasBars ? (
           <div className="chart-overlay error" role="alert">
-            <p className="chart-overlay-title">日 K 数据加载失败</p>
+            <p className="chart-overlay-title">
+              {formatAdjustLabel(requestedAdjust)}日 K 加载失败
+            </p>
             <p className="chart-overlay-detail">{initialError}</p>
             <button type="button" className="btn-primary" onClick={onReload}>
-              重试加载日 K
+              重试加载{formatAdjustLabel(requestedAdjust)}日 K
             </button>
           </div>
         ) : null}
@@ -830,21 +841,25 @@ export function DailyKlineChart({
         ) : null}
       </div>
 
-      {/* Secondary Chart Footer: Protected History Range + Source Metadata + Hint */}
+      {/* Secondary Chart Footer: Protected History Range + Loaded Source Metadata + Hint */}
       <div className="chart-footer" aria-label="历史区间与数据源信息">
         <div className="chart-footer-meta">
           <span className="mono">
-            {hasBars && oldestTradingDate && latestTradingDate
+            {loaded && hasBars && oldestTradingDate && latestTradingDate
               ? `历史区间：${oldestTradingDate} ~ ${latestTradingDate}（共 ${bars.length} 根）`
               : "历史区间：—"}
           </span>
-          <span className="footer-sep" aria-hidden="true">
-            ·
-          </span>
-          <span className="mono footer-host">
-            {displaySourceLabel} ({displaySourceId}
-            {host ? ` · ${host}` : ""})
-          </span>
+          {loaded ? (
+            <>
+              <span className="footer-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="mono footer-host">
+                {loaded.sourceLabel} ({loaded.source}
+                {loaded.host ? ` · ${loaded.host}` : ""})
+              </span>
+            </>
+          ) : null}
         </div>
         <div className="chart-footer-right">
           <span className="chart-footer-hint">
