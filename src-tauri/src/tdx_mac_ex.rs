@@ -18,17 +18,25 @@ use tokio::{
 use crate::{
     instrument::Instrument,
     kline::{
-        KlineCutoff, KlinePeriod, MAX_DEEP_BARS, aggregate_bars_every_n, decode_tdx_date_num,
-        detect_price_decimals, format_bar_time, next_before_cursor,
+        KlineCutoff, KlinePeriod, KlineWindow, MAX_DEEP_BARS, decode_tdx_date_num,
+        detect_price_decimals, format_bar_time, paginate_bars,
     },
     tdx_mac::{
-        Adjust, DailyBar, DailyKLinePage, fill_volume_ratio, normalize_zero, probe_reachable_hosts,
-        round_ties_even,
+        Adjust, DailyBar, DailyKLinePage, normalize_zero, probe_reachable_hosts, round_ties_even,
     },
 };
 
 pub const SOURCE_ID: &str = "tdx-mac-ex";
 pub const SOURCE_LABEL: &str = "通达信扩展行情";
+
+pub(crate) fn bar_timezone(instrument: &Instrument, period: KlinePeriod) -> &'static str {
+    // Ex sends US intraday wall-clock timestamps in Beijing time.
+    if instrument.market == "US" && period.is_minute() {
+        "Asia/Shanghai"
+    } else {
+        instrument.timezone
+    }
+}
 
 /// Built-in TDX Extended Market hosts (`ExHosts`) from locked `gotdx` (`hosts.go`, port 7727).
 pub const EX_HOSTS: &[(&str, &str)] = &[
@@ -311,17 +319,6 @@ pub fn parse_ex_kline2_payload(
     let times = u16::from_le_bytes([data[26], data[27]]);
     let start = u32::from_le_bytes([data[28], data[29], data[30], data[31]]);
     let raw_count = u16::from_le_bytes([data[40], data[41]]);
-
-    if raw_count == 0 {
-        return Ok(ExKLine2Reply {
-            category,
-            name,
-            period,
-            times,
-            start,
-            bars: Vec::new(),
-        });
-    }
 
     if category != expected_category || period != expected_period {
         return Err(MacExError::WrongMetadata {
@@ -688,58 +685,27 @@ where
         ));
     }
 
-    let final_series: Vec<(NaiveDateTime, DailyBar)> = if agg_factor > 1 {
-        let raw_bars: Vec<DailyBar> = converted.iter().map(|(_, b)| b.clone()).collect();
-        let agg_bars = aggregate_bars_every_n(&raw_bars, agg_factor, price_decimals);
-        converted
-            .chunks(agg_factor)
-            .zip(agg_bars)
-            .map(|(chunk, bar)| (chunk[chunk.len() - 1].0, bar))
-            .collect()
-    } else {
-        converted
-    };
-
-    let mut matching: Vec<(NaiveDateTime, DailyBar)> = final_series
-        .into_iter()
-        .filter(|(dt, _)| before.is_none_or(|cut| cut.matches_datetime(*dt)))
-        .collect();
-
-    let total_matching = matching.len();
-    let has_more = if total_matching > effective_limit {
-        true
-    } else {
-        !server_exhausted && total_matching > 0
-    };
-    if total_matching > effective_limit {
-        matching = matching.split_off(total_matching - effective_limit);
-    }
-
-    let oldest_dt = matching.first().map(|(dt, _)| *dt);
-    let latest_dt = matching.last().map(|(dt, _)| *dt);
-    let mut bars: Vec<DailyBar> = matching.into_iter().map(|(_, b)| b).collect();
-    if agg_factor == 1 {
-        fill_volume_ratio(&mut bars);
-    }
-
-    let next_cursor = if has_more {
-        oldest_dt.and_then(|dt| next_before_cursor(dt, period))
-    } else {
-        None
-    };
+    let KlineWindow {
+        bars,
+        oldest: oldest_dt,
+        latest: latest_dt,
+        next_cursor,
+    } = paginate_bars(
+        converted,
+        period,
+        agg_factor,
+        price_decimals,
+        effective_limit,
+        before,
+        server_exhausted,
+    );
+    let has_more = next_cursor.is_some();
 
     let name = if !instrument.name.is_empty() {
         instrument.name.to_string()
     } else {
         reply_name
     };
-    // TDX Ex encodes US minute bar timestamps in Beijing time (`Asia/Shanghai`).
-    let timezone = if instrument.market == "US" && period.is_minute() {
-        "Asia/Shanghai".to_string()
-    } else {
-        instrument.timezone.to_string()
-    };
-
     Ok(DailyKLinePage {
         code: instrument.ts_code(),
         instrument_key: instrument.storage_key(),
@@ -751,7 +717,7 @@ where
         bar_time_format: period.bar_time_format().to_string(),
         volume_unit: volume_unit.to_string(),
         price_decimals,
-        timezone,
+        timezone: bar_timezone(instrument, period).to_string(),
         synthetic: false,
         requested_adjust,
         // ExKLine2 protocol does not support adjustment parameters; always reports actual_adjust = None.
@@ -825,6 +791,32 @@ mod tests {
         frame[14..16].copy_from_slice(&len.to_le_bytes());
         frame[16..].copy_from_slice(&payload);
         frame
+    }
+
+    #[test]
+    fn validates_empty_ex_frame_category_period_and_offset() {
+        let empty = build_empty_ex_kline2_frame(31, 4, 699);
+        assert!(
+            decode_raw_ex_kline2_frame(&empty, 31, 4, 699)
+                .unwrap()
+                .bars
+                .is_empty()
+        );
+        assert!(matches!(
+            decode_raw_ex_kline2_frame(&empty, 74, 4, 699),
+            Err(MacExError::WrongMetadata { .. })
+        ));
+        assert!(matches!(
+            decode_raw_ex_kline2_frame(&empty, 31, 3, 699),
+            Err(MacExError::WrongMetadata { .. })
+        ));
+        assert!(matches!(
+            decode_raw_ex_kline2_frame(&empty, 31, 4, 0),
+            Err(MacExError::WrongOffset {
+                expected: 0,
+                actual: 699
+            })
+        ));
     }
 
     #[test]

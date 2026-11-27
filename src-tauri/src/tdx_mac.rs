@@ -20,9 +20,7 @@ use tokio::{
 
 use crate::{
     instrument::Instrument,
-    kline::{
-        KlineCutoff, KlinePeriod, aggregate_bars_every_n, format_bar_time, next_before_cursor,
-    },
+    kline::{KlineCutoff, KlinePeriod, KlineWindow, format_bar_time, paginate_bars},
 };
 
 pub const SOURCE_ID: &str = "tdx-mac";
@@ -778,49 +776,21 @@ impl MacPaginator {
             ));
         }
 
-        let final_series: Vec<(NaiveDateTime, DailyBar)> = if self.agg_factor > 1 {
-            let raw_bars: Vec<DailyBar> = converted.iter().map(|(_, b)| b.clone()).collect();
-            let agg = aggregate_bars_every_n(&raw_bars, self.agg_factor, self.decimal);
-            converted
-                .chunks(self.agg_factor)
-                .zip(agg)
-                .map(|(chunk, bar)| (chunk[chunk.len() - 1].0, bar))
-                .collect()
-        } else {
-            converted
-        };
-
-        let mut matching: Vec<(NaiveDateTime, DailyBar)> = final_series
-            .into_iter()
-            .filter(|(dt, _)| {
-                self.before
-                    .is_none_or(|cutoff| cutoff.matches_datetime(*dt))
-            })
-            .collect();
-
-        let total_matching = matching.len();
-        let has_more = if total_matching > self.effective_limit {
-            true
-        } else {
-            !self.server_exhausted && total_matching > 0
-        };
-
-        if total_matching > self.effective_limit {
-            matching = matching.split_off(total_matching - self.effective_limit);
-        }
-
-        let oldest_dt = matching.first().map(|(dt, _)| *dt);
-        let latest_dt = matching.last().map(|(dt, _)| *dt);
-        let mut bars: Vec<DailyBar> = matching.into_iter().map(|(_, b)| b).collect();
-        if self.agg_factor == 1 {
-            fill_volume_ratio(&mut bars);
-        }
-
-        let next_cursor = if has_more {
-            oldest_dt.and_then(|dt| next_before_cursor(dt, self.period))
-        } else {
-            None
-        };
+        let KlineWindow {
+            bars,
+            oldest: oldest_dt,
+            latest: latest_dt,
+            next_cursor,
+        } = paginate_bars(
+            converted,
+            self.period,
+            self.agg_factor,
+            self.decimal,
+            self.effective_limit,
+            self.before,
+            self.server_exhausted,
+        );
+        let has_more = next_cursor.is_some();
 
         Ok(DailyKLinePage {
             code: format!("{}.{}", self.symbol, self.market.suffix()),

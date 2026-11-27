@@ -1,4 +1,5 @@
-use chrono::{Duration, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -201,6 +202,7 @@ impl KlinePeriod {
 pub enum KlineCutoff {
     Date(NaiveDate),
     DateTime(NaiveDateTime),
+    Zoned(DateTime<Tz>),
 }
 
 impl KlineCutoff {
@@ -245,20 +247,19 @@ impl KlineCutoff {
         match self {
             Self::Date(cut) => dt.date() <= cut,
             Self::DateTime(cut) => dt <= cut,
+            Self::Zoned(cut) => dt <= cut.naive_local(),
         }
     }
 
     pub fn matches_date(self, date: NaiveDate) -> bool {
-        match self {
-            Self::Date(cut) => date <= cut,
-            Self::DateTime(cut) => date <= cut.date(),
-        }
+        date <= self.as_date()
     }
 
     pub fn as_date(self) -> NaiveDate {
         match self {
             Self::Date(d) => d,
             Self::DateTime(dt) => dt.date(),
+            Self::Zoned(dt) => dt.date_naive(),
         }
     }
 
@@ -266,7 +267,31 @@ impl KlineCutoff {
         match self {
             Self::Date(d) => d.format("%Y%m%d").to_string(),
             Self::DateTime(dt) => dt.format("%Y%m%d%H%M%S").to_string(),
+            Self::Zoned(dt) => dt.format("%Y%m%d%H%M%S").to_string(),
         }
+    }
+
+    pub(crate) fn with_timezone(self, timezone: &str) -> Result<Self, String> {
+        let Self::DateTime(local) = self else {
+            return Ok(self);
+        };
+        let zone: Tz = timezone
+            .parse()
+            .map_err(|_| format!("无效的分页时区「{timezone}」。"))?;
+        zone.from_local_datetime(&local)
+            .single()
+            .map(Self::Zoned)
+            .ok_or_else(|| format!("分页时间「{local}」在时区「{timezone}」中不存在或有歧义。"))
+    }
+
+    pub(crate) fn in_timezone(self, timezone: &str) -> Result<Self, String> {
+        let Self::Zoned(datetime) = self else {
+            return Ok(self);
+        };
+        let zone: Tz = timezone
+            .parse()
+            .map_err(|_| format!("无效的行情源时区「{timezone}」。"))?;
+        Ok(Self::DateTime(datetime.with_timezone(&zone).naive_local()))
     }
 }
 
@@ -374,10 +399,17 @@ pub fn aggregate_bars_every_n(bars: &[DailyBar], n: usize, price_decimals: u8) -
     if n < 2 || bars.is_empty() {
         return bars.to_vec();
     }
-    let mut out = Vec::with_capacity(bars.len() / n + 1);
+    aggregate_groups(bars.chunks(n), price_decimals)
+}
+
+fn aggregate_groups<'a>(
+    chunks: impl Iterator<Item = &'a [DailyBar]>,
+    price_decimals: u8,
+) -> Vec<DailyBar> {
+    let mut out = Vec::with_capacity(chunks.size_hint().0);
     let mut prev_close: Option<f64> = None;
 
-    for chunk in bars.chunks(n) {
+    for chunk in chunks {
         let first = &chunk[0];
         let last = &chunk[chunk.len() - 1];
 
@@ -432,6 +464,68 @@ pub fn aggregate_bars_every_n(bars: &[DailyBar], n: usize, price_decimals: u8) -
 
     fill_volume_ratio(&mut out);
     out
+}
+
+pub(crate) struct KlineWindow {
+    pub bars: Vec<DailyBar>,
+    pub oldest: Option<NaiveDateTime>,
+    pub latest: Option<NaiveDateTime>,
+    pub next_cursor: Option<String>,
+}
+
+/// Selects a page from ascending base bars. Aggregate groups align backwards from the
+/// newest eligible base bar, so fetching more history on the left cannot shift them.
+pub(crate) fn paginate_bars(
+    mut rows: Vec<(NaiveDateTime, DailyBar)>,
+    period: KlinePeriod,
+    factor: usize,
+    decimals: u8,
+    limit: usize,
+    before: Option<KlineCutoff>,
+    source_exhausted: bool,
+) -> KlineWindow {
+    if let Some(cutoff) = before {
+        rows.retain(|(time, _)| cutoff.matches_datetime(*time));
+    }
+
+    let mut groups: Vec<_> = if factor == 1 {
+        rows.into_iter()
+            .map(|(time, bar)| (time, time, bar))
+            .collect()
+    } else {
+        let (times, bars): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        let partial = bars.len() % factor;
+        // An incomplete group from a truncated source window can be completed on the next page.
+        let start = if source_exhausted { 0 } else { partial };
+        let bars = aggregate_groups(bars[start..].rchunks(factor).rev(), decimals);
+        times[start..]
+            .rchunks(factor)
+            .rev()
+            .zip(bars)
+            .map(|(times, bar)| (times[0], times[times.len() - 1], bar))
+            .collect()
+    };
+
+    let has_older_groups = groups.len() > limit || !source_exhausted;
+    let skipped = groups.len().saturating_sub(limit);
+    groups.drain(..skipped);
+    let oldest = groups.first().map(|(_, end, _)| *end);
+    let latest = groups.last().map(|(_, end, _)| *end);
+    let next_cursor = groups
+        .first()
+        .filter(|_| has_older_groups)
+        .and_then(|(start, _, _)| next_before_cursor(*start, period));
+    let mut bars: Vec<_> = groups.into_iter().map(|(_, _, bar)| bar).collect();
+    if factor == 1 {
+        fill_volume_ratio(&mut bars);
+    }
+
+    KlineWindow {
+        bars,
+        oldest,
+        latest,
+        next_cursor,
+    }
 }
 
 /// Detects whether HK stock prices require 3 decimal places (e.g. sub-dollar or 0.001 tick stocks).
@@ -613,6 +707,77 @@ mod tests {
         // Trailing partial chunk preserved
         assert_eq!(agg[2].trading_date, "2026-11-27 09:35");
         assert_eq!(agg[2].volume, 50.0);
+    }
+
+    #[test]
+    fn aggregate_pages_keep_the_same_groups_when_fetch_windows_shift() {
+        let start = NaiveDate::from_ymd_opt(2026, 1, 2)
+            .unwrap()
+            .and_hms_opt(9, 30, 0)
+            .unwrap();
+        for (period, step) in [
+            (KlinePeriod::Min10, Duration::minutes(1)),
+            (KlinePeriod::Min120, Duration::hours(1)),
+            (KlinePeriod::HalfYear, Duration::weeks(1)),
+        ] {
+            let (base, factor) = period.tdx_aggregation().unwrap();
+            let rows: Vec<_> = (0..=(5 * factor + 1))
+                .map(|i| {
+                    let time = start + step * i as i32;
+                    let price = 100.0 + i as f64;
+                    (
+                        time,
+                        bar(
+                            &format_bar_time(time, base),
+                            price,
+                            price,
+                            price,
+                            price,
+                            1.0,
+                            price,
+                        ),
+                    )
+                })
+                .collect();
+            let first = paginate_bars(
+                rows[factor - 1..=5 * factor].to_vec(),
+                period,
+                factor,
+                2,
+                2,
+                None,
+                false,
+            );
+            let next = KlineCutoff::parse(first.next_cursor.as_deref().unwrap(), period).unwrap();
+            assert!(!next.matches_datetime(rows[3 * factor + 1].0));
+            assert!(next.matches_datetime(rows[3 * factor].0));
+
+            // The older fetch starts at a different offset and can see newer rows too.
+            let middle = paginate_bars(rows.clone(), period, factor, 2, 2, Some(next), true);
+            let next = KlineCutoff::parse(middle.next_cursor.as_deref().unwrap(), period).unwrap();
+            let oldest = paginate_bars(rows.clone(), period, factor, 2, 2, Some(next), true);
+            assert_eq!(oldest.next_cursor, None);
+
+            let actual: Vec<_> = oldest
+                .bars
+                .into_iter()
+                .chain(middle.bars)
+                .chain(first.bars)
+                .map(|bar| (bar.open, bar.close, bar.volume, bar.amount))
+                .collect();
+            let expected: Vec<_> = std::iter::once(&rows[..1])
+                .chain(rows[1..=5 * factor].chunks(factor))
+                .map(|group| {
+                    (
+                        group.first().unwrap().1.open,
+                        group.last().unwrap().1.close,
+                        group.len() as f64,
+                        group.iter().map(|(_, bar)| bar.amount).sum::<f64>(),
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected, "{period:?}");
+        }
     }
 
     #[test]

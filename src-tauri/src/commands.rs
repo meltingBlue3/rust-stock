@@ -58,12 +58,17 @@ async fn with_database<T: Send + 'static>(
     .map_err(|error| format!("无法读写本地数据库（{error:#}）。"))
 }
 
+struct KlineBefore<'a> {
+    time: &'a str,
+    timezone: Option<&'a str>,
+}
+
 fn resolve_kline_params(
     input: &str,
     period: Option<&str>,
     adjust: Option<Adjust>,
     limit: Option<usize>,
-    before: Option<&str>,
+    before: Option<KlineBefore<'_>>,
 ) -> Result<(Instrument, KlinePeriod, Adjust, usize, Option<KlineCutoff>), String> {
     let instrument = Instrument::lookup(input)?;
     let resolved_period = match period.map(str::trim).filter(|value| !value.is_empty()) {
@@ -71,10 +76,16 @@ fn resolve_kline_params(
         None => KlinePeriod::Day,
     };
     let effective_adjust = resolve_effective_adjust(&instrument, resolved_period, adjust);
-    let cutoff = match before.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(raw) => Some(KlineCutoff::parse(raw, resolved_period)?),
-        None => None,
-    };
+    let cutoff = before
+        .filter(|before| !before.time.trim().is_empty())
+        .map(|before| {
+            let cutoff = KlineCutoff::parse(before.time, resolved_period)?;
+            match before.timezone {
+                Some(timezone) => cutoff.with_timezone(timezone),
+                None => Ok(cutoff),
+            }
+        })
+        .transpose()?;
     let effective_limit = match cutoff {
         Some(_) => limit.unwrap_or(tdx_mac::DEFAULT_PAGE_LIMIT),
         None => limit.unwrap_or(resolved_period.default_initial_limit()),
@@ -91,12 +102,12 @@ fn resolve_kline_params(
     ))
 }
 
-pub(crate) async fn fetch_kline_routed(
+async fn fetch_kline_routed(
     input: &str,
     period: Option<&str>,
     adjust: Option<Adjust>,
     limit: Option<usize>,
-    before: Option<&str>,
+    before: Option<KlineBefore<'_>>,
     source: Option<&str>,
     router: &KlineRouter,
 ) -> Result<DailyKLinePage, String> {
@@ -121,8 +132,7 @@ pub(crate) async fn fetch_kline_routed(
     Ok(page)
 }
 
-#[cfg(test)]
-pub(crate) async fn fetch_daily_kline_routed(
+async fn fetch_daily_kline_routed(
     input: &str,
     adjust: Option<Adjust>,
     limit: Option<usize>,
@@ -130,6 +140,10 @@ pub(crate) async fn fetch_daily_kline_routed(
     source: Option<&str>,
     router: &KlineRouter,
 ) -> Result<DailyKLinePage, String> {
+    let before = before.map(|time| KlineBefore {
+        time,
+        timezone: None,
+    });
     fetch_kline_routed(input, Some("101"), adjust, limit, before, source, router).await
 }
 
@@ -220,9 +234,8 @@ pub(crate) async fn daily_kline(
     source: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<DailyKLinePage, String> {
-    fetch_kline_routed(
+    fetch_daily_kline_routed(
         &input,
-        Some("101"),
         adjust,
         limit,
         before.as_deref(),
@@ -233,12 +246,14 @@ pub(crate) async fn daily_kline(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn kline_page(
     input: String,
     period: Option<String>,
     adjust: Option<Adjust>,
     limit: Option<usize>,
     before: Option<String>,
+    before_timezone: Option<String>,
     source: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<DailyKLinePage, String> {
@@ -247,7 +262,10 @@ pub(crate) async fn kline_page(
         period.as_deref(),
         adjust,
         limit,
-        before.as_deref(),
+        before.as_deref().map(|time| KlineBefore {
+            time,
+            timezone: before_timezone.as_deref(),
+        }),
         source.as_deref(),
         &state.kline_router,
     )
@@ -597,7 +615,10 @@ mod tests {
             Some("5"),
             Some(Adjust::Qfq),
             None,
-            Some("20261127143000"),
+            Some(KlineBefore {
+                time: "20261127143000",
+                timezone: Some("Asia/Shanghai"),
+            }),
         )
         .unwrap();
         assert_eq!(p5, KlinePeriod::Min5);

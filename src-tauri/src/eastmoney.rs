@@ -11,12 +11,10 @@ use thiserror::Error;
 use crate::{
     instrument::Instrument,
     kline::{
-        KlineCutoff, KlinePeriod, aggregate_bars_every_n, detect_price_decimals, format_bar_time,
-        next_before_cursor, parse_bar_timestamp,
+        KlineCutoff, KlinePeriod, KlineWindow, detect_price_decimals, format_bar_time,
+        paginate_bars, parse_bar_timestamp,
     },
-    tdx_mac::{
-        Adjust, DailyBar, DailyKLinePage, fill_volume_ratio, normalize_zero, round_ties_even,
-    },
+    tdx_mac::{Adjust, DailyBar, DailyKLinePage, normalize_zero, round_ties_even},
 };
 
 pub const SOURCE_ID: &str = "eastmoney";
@@ -93,6 +91,10 @@ fn eastmoney_period_plan(period: KlinePeriod) -> (KlinePeriod, &'static str, usi
     }
 }
 
+fn request_bar_count(limit: usize, factor: usize) -> usize {
+    limit.saturating_add(1).saturating_mul(factor).min(8001)
+}
+
 fn build_request_for_secid(
     client: &Client,
     secid: &str,
@@ -112,11 +114,7 @@ fn build_request_for_secid(
         .map(|cut| cut.eastmoney_end_param())
         .unwrap_or_else(|| "20500101".to_string());
     // Request one extra bar (scaled by aggregation factor) to determine `has_more` accurately.
-    let lmt = limit
-        .saturating_mul(agg_factor)
-        .saturating_add(agg_factor)
-        .min(8001)
-        .to_string();
+    let lmt = request_bar_count(limit, agg_factor).to_string();
     let ts = timestamp_ms.to_string();
 
     client
@@ -345,6 +343,7 @@ pub fn parse_response_for_secid(
         return Err(EastMoneyError::NoData);
     }
 
+    let source_exhausted = raw_rows.len() < request_bar_count(limit, agg_factor);
     let mut by_dt: BTreeMap<NaiveDateTime, DailyBar> = BTreeMap::new();
     for (dt, open, close, high, low, raw_vol, raw_amt, amp, chg_pct, chg_val, turn) in raw_rows {
         let volume = normalize_zero((raw_vol * vol_scale).round_ties_even());
@@ -367,36 +366,21 @@ pub fn parse_response_for_secid(
         by_dt.entry(dt).or_insert(bar);
     }
 
-    let base_entries: Vec<(NaiveDateTime, DailyBar)> = by_dt.into_iter().collect();
-    let mut entries: Vec<(NaiveDateTime, DailyBar)> = if agg_factor > 1 {
-        let raw_bars: Vec<DailyBar> = base_entries.iter().map(|(_, b)| b.clone()).collect();
-        let agg = aggregate_bars_every_n(&raw_bars, agg_factor, price_decimals);
-        base_entries
-            .chunks(agg_factor)
-            .zip(agg)
-            .map(|(chunk, bar)| (chunk[chunk.len() - 1].0, bar))
-            .collect()
-    } else {
-        base_entries
-    };
-
-    let has_more = entries.len() > limit;
-    if entries.len() > limit {
-        entries = entries.split_off(entries.len() - limit);
-    }
-
-    let oldest_dt = entries.first().map(|(dt, _)| *dt);
-    let latest_dt = entries.last().map(|(dt, _)| *dt);
-    let mut bars: Vec<DailyBar> = entries.into_iter().map(|(_, b)| b).collect();
-    if agg_factor == 1 {
-        fill_volume_ratio(&mut bars);
-    }
-
-    let next_cursor = if has_more {
-        oldest_dt.and_then(|dt| next_before_cursor(dt, period))
-    } else {
-        None
-    };
+    let KlineWindow {
+        bars,
+        oldest: oldest_dt,
+        latest: latest_dt,
+        next_cursor,
+    } = paginate_bars(
+        by_dt.into_iter().collect(),
+        period,
+        agg_factor,
+        price_decimals,
+        limit,
+        before,
+        source_exhausted,
+    );
+    let has_more = next_cursor.is_some();
 
     Ok(DailyKLinePage {
         code: instrument.ts_code(),
@@ -659,6 +643,56 @@ mod tests {
             parse_response(b"<html>blocked</html>", &SAMPLE, Adjust::Qfq, 10, None),
             Err(EastMoneyError::Decode(_))
         ));
+    }
+
+    #[test]
+    fn minute_aggregation_pages_do_not_reuse_base_bars() {
+        let response = |from, to| {
+            let klines: Vec<_> = (from..=to)
+                .map(|minute| {
+                    let price = 100 + minute;
+                    format!("2026-11-27 09:{minute:02},{price},{price},{price},{price},1,{price},0,0,0,0")
+                })
+                .collect();
+            serde_json::to_vec(&serde_json::json!({
+                "rc": 0, "data": { "code": "002241", "market": 0, "klines": klines }
+            }))
+            .unwrap()
+        };
+        let period = KlinePeriod::Min10;
+        let first = parse_response_for_secid(
+            &response(20, 49),
+            &SAMPLE,
+            "0.002241",
+            period,
+            Adjust::None,
+            2,
+            None,
+        )
+        .unwrap();
+        assert_eq!(first.bars[0].trading_date, "2026-11-27 09:39");
+        let cursor = first.next_before_cursor.as_deref().unwrap();
+        assert_eq!(cursor, "20261127092900");
+        let earlier = parse_response_for_secid(
+            &response(0, 29),
+            &SAMPLE,
+            "0.002241",
+            period,
+            Adjust::None,
+            2,
+            Some(KlineCutoff::parse(cursor, period).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            earlier.bars.last().unwrap().trading_date,
+            "2026-11-27 09:29"
+        );
+        assert_eq!(earlier.bars.last().unwrap().close, 129.0);
+        assert_eq!(first.bars[0].open, 130.0);
+        assert_eq!(
+            earlier.bars.last().unwrap().volume + first.bars[0].volume,
+            2000.0
+        );
     }
 
     #[tokio::test]

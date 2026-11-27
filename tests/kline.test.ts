@@ -132,6 +132,38 @@ test("an explicit source pin survives pagination and empty fallback pages keep t
   assert.equal(beginStockSwitchKlineRequest(state, "qfq").loaded, null);
 });
 
+test("retains the highest price precision across compatible historical pages", () => {
+  const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8")) as {
+    page1: FixtureRow[];
+    page2: FixtureRow[];
+  };
+  const hk = {
+    code: "02202.HK",
+    instrumentKey: "HK:stock:02202",
+    source: "tdx-mac-ex",
+    requestedAdjust: "none",
+    actualAdjust: "none",
+  } as const;
+  const initial = applyInitialKlineSuccess(
+    createEmptyKlineState(),
+    makePage(fixture.page1.slice(-1).map(toDailyBar), { ...hk, priceDecimals: 2 }),
+  );
+  const earlier = fixture.page2.slice(-2);
+  const merged = applyEarlierKlineSuccess(
+    initial,
+    makePage([{ ...toDailyBar(earlier[1]), close: 1.813 }], { ...hk, priceDecimals: 3 }),
+    "button",
+  );
+  assert.equal(merged.loaded?.priceDecimals, 3);
+  assert.equal(merged.bars[0].close, 1.813);
+  const oldest = applyEarlierKlineSuccess(
+    merged,
+    makePage([toDailyBar(earlier[0])], { ...hk, priceDecimals: 2, hasMore: false }),
+    "button",
+  );
+  assert.equal(oldest.loaded?.priceDecimals, 3);
+});
+
 test("merges captured Phase 1A page1 (800) and page2 (400) strictly ascending without duplicates", () => {
   const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8")) as {
     page1: FixtureRow[];

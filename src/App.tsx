@@ -497,7 +497,6 @@ function App() {
       selectionSeqRef.current === selectionId &&
       klineReqSeqRef.current === reqId;
 
-    const adjust = loaded.actualAdjust;
     const period = loaded.period as PeriodCode;
     const sourceLabel = loaded.sourceLabel;
     const oldestBefore = loaded.oldestTradingDate ?? beforeCursor;
@@ -520,9 +519,10 @@ function App() {
       const page = await invoke<DailyKLinePage>("kline_page", {
         input: requestInput,
         period,
-        adjust,
+        adjust: loaded.requestedAdjust,
         limit: DEFAULT_PAGE_LIMIT,
         before: beforeCursor,
+        beforeTimezone: isMinutePeriod(period) ? loaded.timezone || null : null,
         source: loaded.pinnedSource,
       });
       if (!isCurrent()) return;

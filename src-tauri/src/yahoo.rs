@@ -38,6 +38,10 @@ pub enum YahooError {
     HttpStatus(u16),
     #[error("Yahoo Finance 响应解析失败（{0}）。")]
     Decode(String),
+    #[error("Yahoo Finance 返回了错误标的（请求 {expected}，实际 {actual}）。")]
+    WrongInstrument { expected: String, actual: String },
+    #[error("Yahoo Finance 返回了非日线数据（{0}）。")]
+    WrongGranularity(String),
     #[error("Yahoo Finance 图表错误：{code}: {description}")]
     ProviderError { code: String, description: String },
     #[error("Yahoo Finance 交易所时区无效：{0}")]
@@ -77,6 +81,10 @@ struct YahooChartResult {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct YahooChartMeta {
+    #[serde(default)]
+    symbol: String,
+    #[serde(default)]
+    data_granularity: String,
     #[serde(default)]
     exchange_timezone_name: String,
     #[serde(default)]
@@ -317,6 +325,19 @@ pub fn parse_chart_response(
     let Some(result) = results.first() else {
         return Err(YahooError::NoData);
     };
+    let expected = yahoo_symbol_for_instrument(instrument)?;
+    let actual = result.meta.symbol.trim();
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err(YahooError::WrongInstrument {
+            expected,
+            actual: actual.to_string(),
+        });
+    }
+    if result.meta.data_granularity != "1d" {
+        return Err(YahooError::WrongGranularity(
+            result.meta.data_granularity.clone(),
+        ));
+    }
     let Some(quote) = result.indicators.quote.first() else {
         return Err(YahooError::NoData);
     };
@@ -604,7 +625,7 @@ mod tests {
         assert_eq!(us_page.bars.last().unwrap().close, 355.58);
 
         // Inclusive date cutoff + null bar skip (matching legacy TestYahooDailyKLine)
-        let synthetic = br#"{"chart":{"result":[{"meta":{"exchangeTimezoneName":"America/New_York"},"timestamp":[1767364200,1767623400,1767709800],"indicators":{"quote":[{"open":[10,11,null],"high":[12,13,14],"low":[9,10,11],"close":[11,12,13],"volume":[100,200,300]}]}}],"error":null}}"#;
+        let synthetic = br#"{"chart":{"result":[{"meta":{"symbol":"AAPL","dataGranularity":"1d","exchangeTimezoneName":"America/New_York"},"timestamp":[1767364200,1767623400,1767709800],"indicators":{"quote":[{"open":[10,11,null],"high":[12,13,14],"low":[9,10,11],"close":[11,12,13],"volume":[100,200,300]}]}}],"error":null}}"#;
         let cut = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
         let page = parse_chart_response(synthetic, &us, 1, Some(cut), None).unwrap();
         assert_eq!(page.bars.len(), 1);
@@ -635,7 +656,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_chart_response(
-                br#"{"chart":{"result":[{"meta":{"exchangeTimezoneName":"Mars/Olympus"},"timestamp":[1767364200],"indicators":{"quote":[{"open":[10],"high":[12],"low":[9],"close":[11],"volume":[100]}]}}]}}"#,
+                br#"{"chart":{"result":[{"meta":{"symbol":"AAPL","dataGranularity":"1d","exchangeTimezoneName":"Mars/Olympus"},"timestamp":[1767364200],"indicators":{"quote":[{"open":[10],"high":[12],"low":[9],"close":[11],"volume":[100]}]}}]}}"#,
                 &us,
                 10,
                 None,
@@ -643,6 +664,27 @@ mod tests {
             ),
             Err(YahooError::InvalidTimezone(_))
         ));
+    }
+
+    #[test]
+    fn rejects_different_tickers_and_non_daily_granularity_in_yahoo_replies() {
+        let hk = Instrument::lookup("00700.HK").unwrap();
+        let us = Instrument::lookup("AAPL.US").unwrap();
+        assert_eq!(
+            parse_chart_response(CAPTURED_US_JSON, &hk, 5, None, None).unwrap_err(),
+            YahooError::WrongInstrument {
+                expected: "0700.HK".into(),
+                actual: "AAPL".into(),
+            }
+        );
+
+        let mut response: serde_json::Value = serde_json::from_slice(CAPTURED_US_JSON).unwrap();
+        response["chart"]["result"][0]["meta"]["dataGranularity"] = "5m".into();
+        let bytes = serde_json::to_vec(&response).unwrap();
+        assert_eq!(
+            parse_chart_response(&bytes, &us, 5, None, None).unwrap_err(),
+            YahooError::WrongGranularity("5m".into())
+        );
     }
 
     #[tokio::test]

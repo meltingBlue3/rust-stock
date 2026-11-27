@@ -364,6 +364,15 @@ impl KlineRouter {
 
         let paged = before.is_some();
         let allowed_chain = Self::route_chain_for(instrument, period, adjust, paged)?;
+        let cutoff_for = |source_id: &str| {
+            let timezone = match source_id {
+                tdx_mac_ex::SOURCE_ID => tdx_mac_ex::bar_timezone(instrument, period),
+                _ => instrument.timezone,
+            };
+            before
+                .map(|cutoff| cutoff.in_timezone(timezone))
+                .transpose()
+        };
 
         if let Some(pin) = pinned_source.map(str::trim).filter(|s| !s.is_empty()) {
             let Some(source) = self.find_source(pin) else {
@@ -395,7 +404,7 @@ impl KlineRouter {
                 ));
             }
             return source
-                .fetch(instrument, period, adjust, limit, before)
+                .fetch(instrument, period, adjust, limit, cutoff_for(source.id())?)
                 .await;
         }
 
@@ -405,7 +414,7 @@ impl KlineRouter {
                 continue;
             };
             match source
-                .fetch(instrument, period, adjust, limit, before)
+                .fetch(instrument, period, adjust, limit, cutoff_for(source.id())?)
                 .await
             {
                 Ok(page) => {
@@ -470,6 +479,101 @@ mod tests {
             self.calls.lock().unwrap().push(self.id);
             let res = self.outcome.clone();
             Box::pin(async move { res })
+        }
+    }
+
+    #[tokio::test]
+    async fn translates_us_minute_cutoffs_for_primary_and_fallback_sources() {
+        struct CursorProbe {
+            id: &'static str,
+            received: Arc<Mutex<Vec<(&'static str, String)>>>,
+        }
+
+        impl KlineSource for CursorProbe {
+            fn id(&self) -> &'static str {
+                self.id
+            }
+
+            fn label(&self) -> &'static str {
+                self.id
+            }
+
+            fn fetch<'a>(
+                &'a self,
+                _instrument: &'a Instrument,
+                _period: KlinePeriod,
+                _adjust: Adjust,
+                _limit: usize,
+                before: Option<KlineCutoff>,
+            ) -> SourceFuture<'a> {
+                Box::pin(async move {
+                    self.received
+                        .lock()
+                        .unwrap()
+                        .push((self.id, before.unwrap().eastmoney_end_param()));
+                    Err("test source error".into())
+                })
+            }
+        }
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let router = KlineRouter::new(vec![
+            Box::new(CursorProbe {
+                id: tdx_mac_ex::SOURCE_ID,
+                received: Arc::clone(&received),
+            }),
+            Box::new(CursorProbe {
+                id: eastmoney::SOURCE_ID,
+                received: Arc::clone(&received),
+            }),
+        ]);
+        let us = Instrument::lookup("AAPL.US").unwrap();
+        let period = KlinePeriod::Min5;
+        for (cursor, zone, ex_before, em_before) in [
+            (
+                "20261128002900",
+                "Asia/Shanghai",
+                "20261128002900",
+                "20261127112900",
+            ),
+            (
+                "20260715132900",
+                "America/New_York",
+                "20260716012900",
+                "20260715132900",
+            ),
+        ] {
+            let cutoff = KlineCutoff::parse(cursor, period)
+                .unwrap()
+                .with_timezone(zone)
+                .unwrap();
+            let _ = router
+                .fetch(&us, period, Adjust::None, 5, Some(cutoff), None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                std::mem::take(&mut *received.lock().unwrap()),
+                [
+                    (tdx_mac_ex::SOURCE_ID, ex_before.into()),
+                    (eastmoney::SOURCE_ID, em_before.into())
+                ]
+            );
+            // A source explicitly pinned by the user receives the same translated cutoff.
+            let _ = router
+                .fetch(
+                    &us,
+                    period,
+                    Adjust::None,
+                    5,
+                    Some(cutoff),
+                    Some(eastmoney::SOURCE_ID),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                std::mem::take(&mut *received.lock().unwrap()),
+                [(eastmoney::SOURCE_ID, em_before.into())]
+            );
         }
     }
 
@@ -832,13 +936,16 @@ mod tests {
         );
 
         // 2. US daily QFQ: tdx-mac-ex -> eastmoney ONLY (Yahoo strictly skipped when adjust != None!)
-        calls.lock().unwrap().clear();
-        let us_qfq_err = router
-            .fetch(&us, KlinePeriod::Day, Adjust::Qfq, 100, None, None)
-            .await
-            .unwrap_err();
-        assert!(us_qfq_err.contains("不可用"));
-        assert_eq!(*calls.lock().unwrap(), vec!["tdx-mac-ex", "eastmoney"]);
+        let day_cutoff = KlineCutoff::parse("2026-11-26", KlinePeriod::Day).unwrap();
+        for before in [None, Some(day_cutoff)] {
+            calls.lock().unwrap().clear();
+            let us_qfq_err = router
+                .fetch(&us, KlinePeriod::Day, Adjust::Qfq, 100, before, None)
+                .await
+                .unwrap_err();
+            assert!(us_qfq_err.contains("不可用"));
+            assert_eq!(*calls.lock().unwrap(), vec!["tdx-mac-ex", "eastmoney"]);
+        }
 
         // 3. US 5m unadjusted: tdx-mac-ex -> eastmoney ONLY (Yahoo strictly skipped on non-daily!)
         calls.lock().unwrap().clear();

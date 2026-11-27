@@ -18,12 +18,12 @@ use tokio::{
 use crate::{
     instrument::Instrument,
     kline::{
-        KlineCutoff, KlinePeriod, MAX_DEEP_BARS, aggregate_bars_every_n, decode_tdx_date_num,
-        format_bar_time, next_before_cursor,
+        KlineCutoff, KlinePeriod, KlineWindow, MAX_DEEP_BARS, decode_tdx_date_num, format_bar_time,
+        paginate_bars,
     },
     tdx_mac::{
-        Adjust, DailyBar, DailyKLinePage, Market, fill_volume_ratio, normalize_zero,
-        probe_reachable_hosts, round_ties_even,
+        Adjust, DailyBar, DailyKLinePage, Market, normalize_zero, probe_reachable_hosts,
+        round_ties_even,
     },
 };
 
@@ -759,45 +759,21 @@ where
         ));
     }
 
-    let final_series: Vec<(NaiveDateTime, DailyBar)> = if agg_factor > 1 {
-        let raw_bars: Vec<DailyBar> = converted.iter().map(|(_, b)| b.clone()).collect();
-        let agg = aggregate_bars_every_n(&raw_bars, agg_factor, price_decimals);
-        converted
-            .chunks(agg_factor)
-            .zip(agg)
-            .map(|(chunk, bar)| (chunk[chunk.len() - 1].0, bar))
-            .collect()
-    } else {
-        converted
-    };
-
-    let mut matching: Vec<(NaiveDateTime, DailyBar)> = final_series
-        .into_iter()
-        .filter(|(dt, _)| before.is_none_or(|cutoff| cutoff.matches_datetime(*dt)))
-        .collect();
-
-    let total_matching = matching.len();
-    let has_more = if total_matching > effective_limit {
-        true
-    } else {
-        !server_exhausted && total_matching > 0
-    };
-    if total_matching > effective_limit {
-        matching = matching.split_off(total_matching - effective_limit);
-    }
-
-    let oldest_dt = matching.first().map(|(dt, _)| *dt);
-    let latest_dt = matching.last().map(|(dt, _)| *dt);
-    let mut bars: Vec<DailyBar> = matching.into_iter().map(|(_, b)| b).collect();
-    if agg_factor == 1 {
-        fill_volume_ratio(&mut bars);
-    }
-
-    let next_cursor = if has_more {
-        oldest_dt.and_then(|dt| next_before_cursor(dt, period))
-    } else {
-        None
-    };
+    let KlineWindow {
+        bars,
+        oldest: oldest_dt,
+        latest: latest_dt,
+        next_cursor,
+    } = paginate_bars(
+        converted,
+        period,
+        agg_factor,
+        price_decimals,
+        effective_limit,
+        before,
+        server_exhausted,
+    );
+    let has_more = next_cursor.is_some();
 
     let volume_unit = match period {
         KlinePeriod::Week

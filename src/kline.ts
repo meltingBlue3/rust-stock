@@ -558,6 +558,7 @@ export function applyEarlierKlineSuccess(
     loaded: {
       ...prev.loaded,
       host: page.host ?? prev.loaded.host,
+      priceDecimals: Math.max(prev.loaded.priceDecimals, page.priceDecimals ?? 2),
       oldestTradingDate: merged.oldestTradingDate,
       latestTradingDate: merged.latestTradingDate,
       nextBeforeDate: nextCursor,
