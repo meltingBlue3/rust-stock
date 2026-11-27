@@ -9,6 +9,7 @@ import {
   applyInitialKlineFailure,
   applyInitialKlineSuccess,
   beginInitialKlineRequest,
+  beginStockSwitchKlineRequest,
   checkPageAppendCompatibility,
   computeInitialLogicalRange,
   computeNextLogicalRangeAfterPrepend,
@@ -90,6 +91,34 @@ function makePage(
     ...overrides,
   };
 }
+
+test("an explicit source pin survives pagination and empty fallback pages keep the displayed provenance", () => {
+  const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8")) as {
+    page1: FixtureRow[];
+    page2: FixtureRow[];
+  };
+  const recent = fixture.page1.slice(-2).map(toDailyBar);
+  const earlier = fixture.page2.slice(-2).map(toDailyBar);
+  const eastmoney = { source: "eastmoney", sourceLabel: "东方财富", host: null };
+  let state = applyInitialKlineSuccess(
+    createEmptyKlineState(),
+    makePage(recent, eastmoney),
+    "eastmoney",
+  );
+  state = applyEarlierKlineSuccess(state, makePage(earlier, eastmoney), "button");
+  assert.equal(state.loaded?.pinnedSource, "eastmoney");
+  assert.equal(state.bars.length, 4);
+
+  const emptyOtherSource = makePage([], { hasMore: false });
+  state = applyEarlierKlineSuccess(state, emptyOtherSource, "button");
+  assert.equal(state.pageErrorRequiresReload, false);
+  assert.equal(state.loaded?.source, "eastmoney");
+  assert.equal(state.loaded?.host, null);
+  assert.equal(state.loaded?.hasMore, false);
+  assert.equal(state.loaded?.pinnedSource, "eastmoney");
+  assert.equal(state.bars.length, 4);
+  assert.equal(beginStockSwitchKlineRequest(state, "qfq").loaded, null);
+});
 
 test("merges captured Phase 1A page1 (800) and page2 (400) strictly ascending without duplicates", () => {
   const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8")) as {

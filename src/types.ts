@@ -86,16 +86,18 @@ export type Quote = {
 
 export type QuotesUpdatedPayload = {
   quotes: Quote[];
-  requestedKeys?: string[];
+  requestedKeys: string[];
   missingKeys?: string[];
   partialError?: string | null;
   fetchedAt: string;
+  startedAt: number;
   tradingSession: boolean;
 };
 
 export type QuotesRefreshErrorPayload = {
   error: string;
-  attemptedAt: string;
+  requestedKeys: string[];
+  startedAt: number;
 };
 
 export type FocusAlertPayload = {

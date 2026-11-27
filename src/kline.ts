@@ -78,6 +78,7 @@ export type LoadedSeriesMeta = {
   code: string;
   period: string;
   source: string;
+  pinnedSource: string | null;
   sourceLabel: string;
   host: string | null;
   requestedAdjust: Adjust;
@@ -210,6 +211,7 @@ export function beginInitialKlineRequest(
 export function applyInitialKlineSuccess(
   prev: KlineViewState,
   page: DailyKLinePage,
+  pinnedSource?: string,
 ): KlineViewState {
   const merged = mergeDailyBars([], page.bars);
   const hasMore = page.hasMore && merged.bars.length > 0;
@@ -220,6 +222,7 @@ export function applyInitialKlineSuccess(
       code: page.code,
       period: page.period,
       source: page.source,
+      pinnedSource: pinnedSource ?? null,
       sourceLabel: page.sourceLabel,
       host: page.host,
       requestedAdjust: page.requestedAdjust,
@@ -360,7 +363,12 @@ export function applyEarlierKlineSuccess(
   }
 
   const compat = checkPageAppendCompatibility(prev.loaded, page);
-  if (!compat.compatible) {
+  const exhausted = page.bars.length === 0 && !page.hasMore;
+  // An exhausted page has no bars to mix, but must still identify this instrument and period.
+  if (
+    !compat.compatible &&
+    (!exhausted || compat.reason === "code" || compat.reason === "period")
+  ) {
     return {
       ...prev,
       loadingMore: false,
@@ -381,7 +389,7 @@ export function applyEarlierKlineSuccess(
       ...prev,
       loaded: {
         ...prev.loaded,
-        host: page.host ?? prev.loaded.host,
+        host: compat.compatible ? page.host ?? prev.loaded.host : prev.loaded.host,
         nextBeforeDate: null,
         hasMore: false,
       },

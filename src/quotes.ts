@@ -3,12 +3,14 @@ import type { AlertRuleType, Instrument, Quote } from "./types.ts";
 export type QuoteEntry = {
   quote: Quote;
   updatedAt: string;
+  refreshStartedAt: number;
   staleError: string | null;
 };
 
 export type QuotesStore = {
   byKey: Record<string, QuoteEntry>;
   batchSeq: number;
+  lastBatchStartedAt: number;
   lastRefreshAt: string | null;
   lastRefreshError: string | null;
   tradingSession: boolean;
@@ -30,6 +32,7 @@ export function createEmptyQuotesStore(): QuotesStore {
   return {
     byKey: {},
     batchSeq: 0,
+    lastBatchStartedAt: 0,
     lastRefreshAt: null,
     lastRefreshError: null,
     tradingSession: false,
@@ -56,10 +59,15 @@ export function mergeQuoteSingle(
   store: QuotesStore,
   quote: Quote,
   updatedAt: string,
+  startedAt: number,
 ): QuotesStore {
   const key = instrumentKey(quote);
   const existing = store.byKey[key];
-  if (existing && !isQuoteNotOlder(quote, existing.quote)) {
+  if (
+    existing &&
+    (startedAt < existing.refreshStartedAt ||
+      !isQuoteNotOlder(quote, existing.quote))
+  ) {
     return store;
   }
   return {
@@ -69,6 +77,7 @@ export function mergeQuoteSingle(
       [key]: {
         quote,
         updatedAt,
+        refreshStartedAt: startedAt,
         staleError: null,
       },
     },
@@ -80,46 +89,52 @@ export function mergeQuoteBatch(
   quotes: readonly Quote[],
   fetchedAt: string,
   tradingSession: boolean,
-  requestedKeys?: readonly string[],
+  requestedKeys: readonly string[],
+  startedAt: number,
   partialError?: string | null,
 ): QuotesStore {
   const nextByKey: Record<string, QuoteEntry> = { ...store.byKey };
   const returnedKeys = new Set<string>();
+  let acceptedCount = 0;
+  let staleQuoteError: string | null = null;
 
   for (const quote of quotes) {
     const key = instrumentKey(quote);
     returnedKeys.add(key);
     const existing = nextByKey[key];
-    if (existing && !isQuoteNotOlder(quote, existing.quote)) {
-      nextByKey[key] = {
-        ...existing,
-        staleError: null,
-      };
-      continue;
+    if (existing) {
+      if (startedAt < existing.refreshStartedAt) continue;
+      if (!isQuoteNotOlder(quote, existing.quote)) {
+        staleQuoteError ??= existing.staleError;
+        continue;
+      }
     }
     nextByKey[key] = {
       quote,
       updatedAt: fetchedAt,
+      refreshStartedAt: startedAt,
       staleError: null,
     };
+    acceptedCount += 1;
   }
 
   let missingCount = 0;
-  if (requestedKeys && requestedKeys.length > 0) {
-    const missingReason =
-      partialError?.trim() || "本轮批量刷新未返回最新报价";
-    for (const key of requestedKeys) {
-      if (returnedKeys.has(key)) {
-        continue;
-      }
-      missingCount += 1;
-      const existing = nextByKey[key];
-      if (existing) {
-        nextByKey[key] = {
-          ...existing,
-          staleError: missingReason,
-        };
-      }
+  const missingReason = partialError?.trim() || "本轮批量刷新未返回最新报价";
+  for (const key of requestedKeys) {
+    const existing = nextByKey[key];
+    if (
+      returnedKeys.has(key) ||
+      (existing && startedAt < existing.refreshStartedAt)
+    ) {
+      continue;
+    }
+    missingCount += 1;
+    if (existing) {
+      nextByKey[key] = {
+        ...existing,
+        refreshStartedAt: startedAt,
+        staleError: missingReason,
+      };
     }
   }
 
@@ -127,38 +142,53 @@ export function mergeQuoteBatch(
     missingCount > 0
       ? partialError?.trim() ||
         `本轮批量刷新有 ${missingCount} 只标的未返回报价（点击重试）`
-      : partialError?.trim() || null;
+      : staleQuoteError;
 
+  if (startedAt < store.lastBatchStartedAt) {
+    return { ...store, byKey: nextByKey };
+  }
   return {
     byKey: nextByKey,
     batchSeq: store.batchSeq + 1,
-    lastRefreshAt: fetchedAt,
+    lastBatchStartedAt: startedAt,
+    lastRefreshAt: acceptedCount > 0 ? fetchedAt : store.lastRefreshAt,
     lastRefreshError: nextRefreshError,
     tradingSession,
   };
 }
 
 /**
- * Preserves every existing valid quote on refresh error so prices are never
- * blanked out or fabricated as `0.00`.
+ * A failed batch can stale only the quotes it requested, and cannot supersede
+ * a newer attempt for the same instrument.
  */
 export function markQuotesRefreshError(
   store: QuotesStore,
   error: string,
-  attemptedAt: string,
+  requestedKeys: readonly string[],
+  startedAt: number,
 ): QuotesStore {
-  const nextByKey: Record<string, QuoteEntry> = {};
-  for (const [key, entry] of Object.entries(store.byKey)) {
-    nextByKey[key] = {
-      ...entry,
-      staleError: error,
-    };
+  const nextByKey = { ...store.byKey };
+  let appliesToCurrentQuote = false;
+  for (const key of requestedKeys) {
+    const entry = nextByKey[key];
+    if (entry && startedAt < entry.refreshStartedAt) continue;
+    appliesToCurrentQuote = true;
+    if (entry) {
+      nextByKey[key] = {
+        ...entry,
+        refreshStartedAt: startedAt,
+        staleError: error,
+      };
+    }
+  }
+  if (!appliesToCurrentQuote || startedAt < store.lastBatchStartedAt) {
+    return { ...store, byKey: nextByKey };
   }
   return {
     ...store,
     byKey: nextByKey,
+    lastBatchStartedAt: startedAt,
     lastRefreshError: error,
-    lastRefreshAt: store.lastRefreshAt ?? attemptedAt,
   };
 }
 

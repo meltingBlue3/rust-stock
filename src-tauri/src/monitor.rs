@@ -26,6 +26,7 @@ pub struct QuotesUpdatedEvent {
     pub missing_keys: Vec<String>,
     pub partial_error: Option<String>,
     pub fetched_at: String,
+    pub started_at: i64,
     pub trading_session: bool,
 }
 
@@ -33,7 +34,8 @@ pub struct QuotesUpdatedEvent {
 #[serde(rename_all = "camelCase")]
 pub struct QuotesRefreshErrorEvent {
     pub error: String,
-    pub attempted_at: String,
+    pub requested_keys: Vec<String>,
+    pub started_at: i64,
 }
 
 struct MonitorSnapshot {
@@ -125,7 +127,7 @@ pub fn spawn_monitor(
                 continue;
             }
 
-            let time_text = now_bj.format("%H:%M:%S").to_string();
+            let started_at = alerts::beijing_now();
             match tencent::fetch_batch_detailed(&quote_client, &snapshot.instruments).await {
                 Ok(batch) => {
                     let _ = app.emit(
@@ -135,7 +137,8 @@ pub fn spawn_monitor(
                             requested_keys: batch.requested_keys,
                             missing_keys: batch.missing_keys,
                             partial_error: batch.partial_error,
-                            fetched_at: time_text,
+                            fetched_at: started_at.format("%H:%M:%S").to_string(),
+                            started_at: started_at.timestamp_millis(),
                             trading_session: is_trading,
                         },
                     );
@@ -184,7 +187,12 @@ pub fn spawn_monitor(
                         "quotes-refresh-error",
                         QuotesRefreshErrorEvent {
                             error,
-                            attempted_at: time_text,
+                            requested_keys: snapshot
+                                .instruments
+                                .iter()
+                                .map(|instrument| instrument.storage_key())
+                                .collect(),
+                            started_at: started_at.timestamp_millis(),
                         },
                     );
                 }

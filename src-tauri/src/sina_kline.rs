@@ -152,7 +152,8 @@ async fn append_today_kline_best_effort(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let url = format!("{HQ_BASE_URL}rn={ts_ms}&list={}", instrument.sina_code());
+    let symbol = instrument.sina_code();
+    let url = format!("{HQ_BASE_URL}rn={ts_ms}&list={symbol}");
     let Ok(req) = client
         .get(&url)
         .header(header::HOST, "hq.sinajs.cn")
@@ -173,7 +174,7 @@ async fn append_today_kline_best_effort(
         return;
     };
     let fallback_prev = page.bars.last().map(|bar| bar.close);
-    if let Some(today_bar) = parse_sina_hq_today_bar(&bytes, &today_str, fallback_prev) {
+    if let Some(today_bar) = parse_sina_hq_today_bar(&bytes, &symbol, &today_str, fallback_prev) {
         merge_today_bar_into_page(page, today_bar, limit);
     }
 }
@@ -182,11 +183,16 @@ async fn append_today_kline_best_effort(
 /// Keeps volume in shares (股) to match Sina `CN_MarketDataService.getKLineData` and TDX units.
 pub fn parse_sina_hq_today_bar(
     bytes: &[u8],
+    expected_symbol: &str,
     expected_date: &str,
     fallback_prev_close: Option<f64>,
 ) -> Option<DailyBar> {
-    let text = GB18030.decode_without_bom_handling(bytes).0;
-    let quoted = text.split('"').nth(1)?;
+    let text = GB18030.decode_without_bom_handling_and_without_replacement(bytes)?;
+    let (key, value) = text.trim().split_once('=')?;
+    if key.trim_end().strip_prefix("var hq_str_")? != expected_symbol {
+        return None;
+    }
+    let (quoted, _) = value.trim_start().strip_prefix('"')?.split_once('"')?;
     let fields: Vec<&str> = quoted.split(',').map(str::trim).collect();
     if fields.len() < 32 {
         return None;
@@ -462,11 +468,20 @@ mod tests {
         let hq_text = "var hq_str_sz002241=\"歌尔股份,21.800,21.610,22.460,22.580,21.200,22.460,22.500,51754588,1125250176.000,40900,22.460,7800,22.450,100,22.440,12000,22.430,4300,22.420,30800,22.500,3700,22.510,4000,22.520,8200,22.530,8600,22.540,2026-11-27,13:11:57,00\";";
         let hq_bytes = GB18030.encode(hq_text).0;
 
-        // Stale date is ignored
-        assert!(parse_sina_hq_today_bar(&hq_bytes, "2026-11-28", Some(21.61)).is_none());
+        // Ignore stale dates, mismatched markets and mismatched symbols.
+        assert!(
+            parse_sina_hq_today_bar(&hq_bytes, "sz002241", "2026-11-28", Some(21.61)).is_none()
+        );
+        assert!(
+            parse_sina_hq_today_bar(&hq_bytes, "sh002241", "2026-11-27", Some(21.61)).is_none()
+        );
+        assert!(
+            parse_sina_hq_today_bar(&hq_bytes, "sz300750", "2026-11-27", Some(21.61)).is_none()
+        );
 
         // Matching date parses cleanly with volume preserved in shares (股)
-        let today = parse_sina_hq_today_bar(&hq_bytes, "2026-11-27", Some(21.61)).unwrap();
+        let today =
+            parse_sina_hq_today_bar(&hq_bytes, "sz002241", "2026-11-27", Some(21.61)).unwrap();
         assert_eq!(today.trading_date, "2026-11-27");
         assert_eq!(today.open, 21.80);
         assert_eq!(today.close, 22.46);

@@ -53,7 +53,8 @@ test("enforces (tradingDate, time) non-regression when merging single and batch 
     price: 1548.6,
   });
 
-  store = mergeQuoteBatch(store, [q1, q2], "10:15:06", true);
+  const keys = [instrumentKey(q1), instrumentKey(q2)];
+  store = mergeQuoteBatch(store, [q1, q2], "10:15:06", true, keys, 1);
   assert.equal(store.batchSeq, 1);
   assert.equal(store.tradingSession, true);
   assert.equal(store.byKey["SZ:stock:002241"]?.quote.price, 21.75);
@@ -61,7 +62,7 @@ test("enforces (tradingDate, time) non-regression when merging single and batch 
 
   // Delayed response with older time must NOT overwrite newer quote
   const olderTick = makeQuote({ tradingDate: "2026-11-27", time: "10:14:58", price: 21.5 });
-  const afterOlder = mergeQuoteSingle(store, olderTick, "10:15:07");
+  const afterOlder = mergeQuoteSingle(store, olderTick, "10:15:07", 2);
   assert.equal(afterOlder.byKey["SZ:stock:002241"]?.quote.price, 21.75);
   assert.equal(afterOlder.byKey["SZ:stock:002241"]?.quote.time, "10:15:05");
 
@@ -76,7 +77,7 @@ test("enforces (tradingDate, time) non-regression when merging single and batch 
 
   // Same or newer timestamp updates cleanly
   const newerTick = makeQuote({ tradingDate: "2026-11-27", time: "10:15:10", price: 22.08 });
-  store = mergeQuoteBatch(store, [newerTick], "10:15:11", true);
+  store = mergeQuoteBatch(store, [newerTick], "10:15:11", true, [keys[0]], 3);
   assert.equal(store.byKey["SZ:stock:002241"]?.quote.price, 22.08);
   assert.equal(store.byKey["SH:stock:600519"]?.quote.price, 1548.6);
 });
@@ -84,10 +85,10 @@ test("enforces (tradingDate, time) non-regression when merging single and batch 
 test("preserves last valid quotes on network refresh failure and clears stale mark on recovery", () => {
   let store = createEmptyQuotesStore();
   const valid = makeQuote({ price: 21.92, time: "10:20:00" });
-  store = mergeQuoteBatch(store, [valid], "10:20:01", true);
-
-  const failed = markQuotesRefreshError(store, "腾讯行情请求超时", "10:20:06");
   const key = instrumentKey(valid);
+  store = mergeQuoteBatch(store, [valid], "10:20:01", true, [key], 1);
+
+  const failed = markQuotesRefreshError(store, "腾讯行情请求超时", [key], 2);
   assert.equal(failed.byKey[key]?.quote.price, 21.92);
   assert.equal(failed.byKey[key]?.staleError, "腾讯行情请求超时");
   assert.equal(failed.lastRefreshError, "腾讯行情请求超时");
@@ -98,6 +99,7 @@ test("preserves last valid quotes on network refresh failure and clears stale ma
     "10:20:12",
     true,
     [key],
+    3,
     null,
   );
   assert.equal(recovered.byKey[key]?.quote.price, 22.01);
@@ -120,7 +122,7 @@ test("marks omitted instruments stale on partial batch failure while updating re
   const k1 = instrumentKey(goertek);
   const k2 = instrumentKey(moutai);
 
-  store = mergeQuoteBatch(store, [goertek, moutai], "10:15:01", true, [k1, k2]);
+  store = mergeQuoteBatch(store, [goertek, moutai], "10:15:01", true, [k1, k2], 1);
   assert.equal(store.byKey[k1]?.staleError, null);
   assert.equal(store.byKey[k2]?.staleError, null);
   assert.equal(store.lastRefreshError, null);
@@ -132,6 +134,7 @@ test("marks omitted instruments stale on partial batch failure while updating re
     "10:15:06",
     true,
     [k1, k2],
+    2,
     "本轮批量刷新有 1 只标的未返回报价。",
   );
   assert.equal(partial.byKey[k1]?.quote.price, 22.12);
@@ -145,6 +148,37 @@ test("marks omitted instruments stale on partial batch failure while updating re
     partial.lastRefreshError,
     "本轮批量刷新有 1 只标的未返回报价。",
   );
+});
+
+test("batch failure stays scoped and only a current, non-regressing quote clears staleness", () => {
+  const watched = makeQuote({ time: "10:20:05" });
+  const active = makeQuote({
+    code: "sh600519",
+    tsCode: "600519.SH",
+    market: "SH",
+    symbol: "600519",
+    name: "贵州茅台",
+  });
+  const watchedKey = instrumentKey(watched);
+  const activeKey = instrumentKey(active);
+  let store = mergeQuoteSingle(createEmptyQuotesStore(), active, "10:20:01", 1);
+  store = mergeQuoteBatch(store, [watched], "10:20:06", true, [watchedKey], 2);
+  store = markQuotesRefreshError(store, "腾讯行情请求超时", [watchedKey], 3);
+  assert.equal(store.byKey[activeKey].staleError, null);
+  assert.equal(store.byKey[watchedKey].staleError, "腾讯行情请求超时");
+  assert.equal(store.lastRefreshAt, "10:20:06");
+
+  const delayed = { ...watched, time: "10:20:03" };
+  store = mergeQuoteBatch(store, [delayed], "10:20:15", true, [watchedKey], 4);
+  assert.equal(store.byKey[watchedKey].quote.time, "10:20:05");
+  assert.equal(store.byKey[watchedKey].staleError, "腾讯行情请求超时");
+  assert.equal(store.lastRefreshError, "腾讯行情请求超时");
+
+  store = mergeQuoteBatch(store, [watched], "10:20:20", true, [watchedKey], 5);
+  store = markQuotesRefreshError(store, "较早的请求超时", [watchedKey], 4);
+  assert.equal(store.byKey[watchedKey].staleError, null);
+  assert.equal(store.lastRefreshError, null);
+  assert.equal(store.lastRefreshAt, "10:20:20");
 });
 
 test("clears loaded K-line metadata cleanly on stock switch and formats alert rules", () => {
