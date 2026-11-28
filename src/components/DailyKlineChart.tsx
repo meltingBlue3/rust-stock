@@ -42,6 +42,7 @@ import {
   toChartSeriesData,
   type KlineUpdateMeta,
   type LoadedSeriesMeta,
+  type LogicalRange,
   type PageFeedback,
 } from "../kline.ts";
 import { formatProvenanceTimezoneShort, instrumentKey } from "../quotes.ts";
@@ -133,6 +134,8 @@ export function DailyKlineChart({
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
+  const renderedSequenceRef = useRef<number | null>(null);
+  const savedViewportRef = useRef<{ seq: number; range: LogicalRange } | null>(null);
 
   const barByDateRef = useRef<Map<string, DailyBar>>(new Map());
   const isMinuteRef = useRef(false);
@@ -413,6 +416,9 @@ export function DailyKlineChart({
       .subscribeVisibleLogicalRangeChange(handleVisibleLogicalRangeChange);
 
     return () => {
+      const range = chart.timeScale().getVisibleLogicalRange();
+      const seq = renderedSequenceRef.current;
+      savedViewportRef.current = range && seq !== null ? { seq, range } : null;
       resizeObserver.disconnect();
       container.removeEventListener("pointerup", syncVolumeTagTop);
       if (loadDebounceRef.current !== null) {
@@ -443,6 +449,8 @@ export function DailyKlineChart({
     const candleSeries = candleSeriesRef.current;
     const volumeSeries = volumeSeriesRef.current;
     if (!chart || !candleSeries || !volumeSeries) return;
+    const savedViewport = savedViewportRef.current;
+    savedViewportRef.current = null;
 
     chart.applyOptions({
       timeScale: {
@@ -479,6 +487,7 @@ export function DailyKlineChart({
     });
 
     if (seriesData.candles.length === 0) {
+      renderedSequenceRef.current = null;
       runProgrammaticRange(() => {
         candleSeries.setData([]);
         volumeSeries.setData([]);
@@ -487,12 +496,16 @@ export function DailyKlineChart({
       return;
     }
 
-    const previousRange = chart.timeScale().getVisibleLogicalRange();
+    const previousRange = chart.timeScale().getVisibleLogicalRange() ??
+      (savedViewport && savedViewport.seq + 1 === updateMeta.seq ? savedViewport.range : null);
     runProgrammaticRange(() => {
       candleSeries.setData(seriesData.candles as CandlestickData<Time>[]);
       volumeSeries.setData(seriesData.volumes as HistogramData<Time>[]);
+      renderedSequenceRef.current = updateMeta.seq;
 
-      if (updateMeta.kind === "prepend" && updateMeta.prependedCount > 0) {
+      if (savedViewport?.seq === updateMeta.seq) {
+        chart.timeScale().setVisibleLogicalRange(savedViewport.range);
+      } else if (updateMeta.kind === "prepend" && updateMeta.prependedCount > 0) {
         const nextRange = computeNextLogicalRangeAfterPrepend(
           previousRange,
           updateMeta.prependedCount,

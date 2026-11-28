@@ -83,7 +83,7 @@ impl NavSource {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NavRow {
-    date: NaiveDate,
+    pub(crate) date: NaiveDate,
     unit_nav: f64,
     accumulated_nav: Option<f64>,
     daily_growth: Option<f64>,
@@ -400,6 +400,14 @@ enum ExchangeSource {
 }
 
 impl ExchangeSource {
+    fn requested_adjust(self) -> Adjust {
+        match self {
+            // The legacy fund page requests fqt=1 on the Eastmoney fallback.
+            Self::Eastmoney => Adjust::Qfq,
+            Self::Sina | Self::Tencent => Adjust::None,
+        }
+    }
+
     fn names(self) -> (&'static str, &'static str) {
         match self {
             Self::Sina => ("sina(场内)", "新浪财经 · 场内行情"),
@@ -426,7 +434,7 @@ async fn route_series<E, N>(
     period: FundPeriod,
     limit: usize,
     on_exchange: bool,
-    fetch_exchange: impl Fn(ExchangeSource) -> E,
+    fetch_exchange: impl Fn(ExchangeSource, Adjust) -> E,
     fetch_nav: impl FnOnce() -> N,
 ) -> Result<FundSeries, String>
 where
@@ -441,7 +449,7 @@ where
             ExchangeSource::Tencent,
         ] {
             let (id, label) = source.names();
-            match fetch_exchange(source).await {
+            match fetch_exchange(source, source.requested_adjust()).await {
                 Ok(mut page) => {
                     page.bars.retain(|bar| {
                         [bar.open, bar.high, bar.low, bar.close]
@@ -517,42 +525,27 @@ pub(crate) async fn series(
         period,
         limit,
         exchange.is_some(),
-        |source| {
+        |source, adjust| {
             let exchange = exchange.as_ref();
             async move {
                 let instrument = exchange.ok_or("该基金无场内标的。")?;
                 let period = period.into();
                 match source {
-                    ExchangeSource::Sina => sina_kline::fetch_kline(
-                        client,
-                        instrument,
-                        period,
-                        limit,
-                        None,
-                        Adjust::None,
-                    )
-                    .await
-                    .map_err(|e| e.to_string()),
-                    ExchangeSource::Eastmoney => eastmoney::fetch_kline(
-                        client,
-                        instrument,
-                        period,
-                        limit,
-                        None,
-                        Adjust::None,
-                    )
-                    .await
-                    .map_err(|e| e.to_string()),
-                    ExchangeSource::Tencent => tencent_kline::fetch_kline(
-                        client,
-                        instrument,
-                        period,
-                        limit,
-                        None,
-                        Adjust::None,
-                    )
-                    .await
-                    .map_err(|e| e.to_string()),
+                    ExchangeSource::Sina => {
+                        sina_kline::fetch_kline(client, instrument, period, limit, None, adjust)
+                            .await
+                            .map_err(|e| e.to_string())
+                    }
+                    ExchangeSource::Eastmoney => {
+                        eastmoney::fetch_kline(client, instrument, period, limit, None, adjust)
+                            .await
+                            .map_err(|e| e.to_string())
+                    }
+                    ExchangeSource::Tencent => {
+                        tencent_kline::fetch_kline(client, instrument, period, limit, None, adjust)
+                            .await
+                            .map_err(|e| e.to_string())
+                    }
                 }
             }
         },
@@ -633,7 +626,10 @@ mod tests {
                 FundPeriod::Day,
                 10,
                 true,
-                |source| {
+                |source, adjust| {
+                    if matches!(source, ExchangeSource::Eastmoney) {
+                        assert_eq!(eastmoney::fqt_from_adjust(adjust), "1");
+                    }
                     calls.borrow_mut().push(source.names().0);
                     ready(Err("offline".into()))
                 },
@@ -683,7 +679,7 @@ mod tests {
                 period,
                 10,
                 false,
-                |_| -> std::future::Ready<Result<DailyKLinePage, String>> {
+                |_, _| -> std::future::Ready<Result<DailyKLinePage, String>> {
                     panic!("off-exchange fund reached exchange route")
                 },
                 || {

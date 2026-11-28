@@ -1299,6 +1299,7 @@ function App() {
   // Intraday auto-refresh timer (10s) for today's timeshare & live ticks during active market sessions.
   useEffect(() => {
     if (
+      mode !== "stock" ||
       !workspaceReady ||
       chartView !== "timeshare" ||
       !timeshare.autoRefresh ||
@@ -1325,6 +1326,7 @@ function App() {
     }, 10_000);
     return () => window.clearInterval(timer);
   }, [
+    mode,
     workspaceReady,
     chartView,
     timeshare.autoRefresh,

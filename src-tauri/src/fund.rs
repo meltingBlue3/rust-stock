@@ -1,19 +1,19 @@
 use std::{collections::HashSet, time::Duration};
 
-use chrono::{NaiveDate, NaiveTime, Utc};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use reqwest::{Client, header};
 use rusqlite::{Connection, Transaction, params};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::{
-    fund_kline,
     instrument::{Instrument, on_exchange_fund_market},
     sina_quote,
 };
 
 const FUND_HOME: &str = "https://fund.eastmoney.com/";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+const EXCHANGE_RANKING_LIMIT: usize = 5_000;
 
 pub(crate) fn client() -> reqwest::Result<Client> {
     Client::builder()
@@ -164,6 +164,45 @@ pub(crate) enum RankingMarket {
 }
 
 #[derive(Clone, Copy, Deserialize)]
+pub(crate) enum RankingFundType {
+    #[serde(rename = "gp")]
+    Equity,
+    #[serde(rename = "hh")]
+    Mixed,
+    #[serde(rename = "zq")]
+    Bond,
+    #[serde(rename = "zs")]
+    Index,
+    #[serde(rename = "qdii")]
+    Qdii,
+    #[serde(rename = "fof")]
+    Fof,
+    #[serde(rename = "etf")]
+    Etf,
+    #[serde(rename = "lof")]
+    Lof,
+}
+
+impl RankingMarket {
+    fn filter_code(self, filter: Option<RankingFundType>) -> Result<&'static str, String> {
+        use RankingFundType::{Bond, Equity, Etf, Fof, Index, Lof, Mixed, Qdii};
+        match (self, filter) {
+            (Self::Open, None) => Ok("all"),
+            (Self::Open, Some(Equity)) => Ok("gp"),
+            (Self::Open, Some(Mixed)) => Ok("hh"),
+            (Self::Open, Some(Bond)) => Ok("zq"),
+            (Self::Open, Some(Index)) => Ok("zs"),
+            (Self::Open, Some(Qdii)) => Ok("qdii"),
+            (Self::Open, Some(Fof)) => Ok("fof"),
+            (Self::Exchange, None) => Ok("ct"),
+            (Self::Exchange, Some(Etf)) => Ok("etf"),
+            (Self::Exchange, Some(Lof)) => Ok("lof"),
+            _ => Err("基金类型与排行榜市场不匹配。".into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
 pub(crate) enum RankingSort {
     #[serde(rename = "jnzf")]
     Ytd,
@@ -200,22 +239,16 @@ pub(crate) struct RankingPage {
 pub(crate) async fn ranking(
     client: &Client,
     market: RankingMarket,
+    filter: Option<RankingFundType>,
     sort: RankingSort,
     ascending: bool,
     page: usize,
     size: usize,
 ) -> Result<RankingPage, String> {
-    let (market_code, fund_type, referer) = match market {
-        RankingMarket::Open => (
-            "kf",
-            "all",
-            "https://fund.eastmoney.com/data/fundranking.html",
-        ),
-        RankingMarket::Exchange => (
-            "fb",
-            "ct",
-            "https://fund.eastmoney.com/data/fbsfundranking.html",
-        ),
+    let fund_type = market.filter_code(filter)?;
+    let (market_code, referer) = match market {
+        RankingMarket::Open => ("kf", "https://fund.eastmoney.com/data/fundranking.html"),
+        RankingMarket::Exchange => ("fb", "https://fund.eastmoney.com/data/fbsfundranking.html"),
     };
     let sort = match (market, sort) {
         (_, RankingSort::Ytd) => "jnzf",
@@ -225,6 +258,14 @@ pub(crate) async fn ranking(
     };
     let page = page.clamp(1, 10_000);
     let size = size.clamp(1, 50);
+    // The exchange feed may ignore ft. Filter before slicing the requested page.
+    let exchange_filter =
+        filter.filter(|filter| matches!(filter, RankingFundType::Etf | RankingFundType::Lof));
+    let (request_page, request_size) = if exchange_filter.is_some() {
+        (1, EXCHANGE_RANKING_LIMIT)
+    } else {
+        (page, size)
+    };
     let mut request = client
         .get("https://fund.eastmoney.com/data/rankhandler.aspx")
         .query(&[
@@ -237,8 +278,8 @@ pub(crate) async fn ranking(
             ("st", if ascending { "asc" } else { "desc" }),
             ("sd", ""),
             ("ed", ""),
-            ("pi", &page.to_string()),
-            ("pn", &size.to_string()),
+            ("pi", &request_page.to_string()),
+            ("pn", &request_size.to_string()),
             ("v", &Utc::now().timestamp_millis().to_string()),
         ]);
     if matches!(market, RankingMarket::Open) {
@@ -246,8 +287,50 @@ pub(crate) async fn ranking(
     }
     response_text(request, referer)
         .await
-        .and_then(|body| parse_ranking(&body, market, page))
+        .and_then(|body| parse_ranking(&body, market, request_page))
+        .and_then(|ranking| match exchange_filter {
+            Some(filter) => filter_exchange_ranking(ranking, filter, page, size),
+            None => Ok(ranking),
+        })
         .map_err(|error| format!("东方财富基金排行失败：{error}"))
+}
+
+fn filter_exchange_ranking(
+    mut ranking: RankingPage,
+    filter: RankingFundType,
+    page: usize,
+    size: usize,
+) -> Result<RankingPage, String> {
+    if ranking.page_index != 1
+        || ranking.total_pages > 1
+        || ranking.items.len() != ranking.total_count
+    {
+        return Err("场内排行响应不完整，暂时无法按类型筛选。".into());
+    }
+    ranking.items.retain(|item| {
+        let name = item.fund.name.to_ascii_uppercase();
+        let code = item.fund.code.as_str();
+        let is_lof = name.contains("LOF")
+            || code.starts_with("16")
+            || code.starts_with("501")
+            || code.starts_with("502");
+        item.fund.is_on_exchange
+            && match filter {
+                RankingFundType::Etf => !is_lof && name.contains("ETF") && !name.contains("联接"),
+                RankingFundType::Lof => is_lof,
+                _ => false,
+            }
+    });
+    ranking.total_count = ranking.items.len();
+    ranking.total_pages = ranking.total_count.div_ceil(size);
+    ranking.page_index = page.min(ranking.total_pages.max(1));
+    ranking.items = ranking
+        .items
+        .into_iter()
+        .skip((ranking.page_index - 1) * size)
+        .take(size)
+        .collect();
+    Ok(ranking)
 }
 
 fn parse_ranking(
@@ -311,8 +394,23 @@ fn parse_ranking(
 pub(crate) struct FundValuation {
     pub value: f64,
     pub change_percent: Option<f64>,
-    pub as_of: String,
+    #[serde(serialize_with = "serialize_valuation_time")]
+    as_of: NaiveDateTime,
     pub source: &'static str,
+}
+
+fn serialize_valuation_time<S>(time: &NaiveDateTime, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.collect_str(time)
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct FundEstimate {
+    #[serde(flatten)]
+    valuation: FundValuation,
+    stale: bool,
 }
 
 fn estimate(
@@ -329,7 +427,7 @@ fn estimate(
     Some(FundValuation {
         value: json_number(value).filter(|v| *v > 0.0)?,
         change_percent: json_number(growth),
-        as_of: format!("{date} {}", time.format("%H:%M:%S")),
+        as_of: date.and_time(time),
         source,
     })
 }
@@ -379,27 +477,61 @@ fn parse_sina_estimate(fields: &[String]) -> Option<FundValuation> {
     )
 }
 
+fn usable_estimate(
+    candidate: Option<FundValuation>,
+    published_through: Option<NaiveDate>,
+    newest_stale: &mut Option<FundValuation>,
+) -> Option<FundEstimate> {
+    let valuation = candidate?;
+    if published_through.is_some_and(|date| valuation.as_of.date() <= date) {
+        if newest_stale
+            .as_ref()
+            .is_none_or(|previous| valuation.as_of > previous.as_of)
+        {
+            *newest_stale = Some(valuation);
+        }
+        return None;
+    }
+    Some(FundEstimate {
+        valuation,
+        stale: false,
+    })
+}
+
 async fn estimate_chain<F1, F2, F3>(
+    published_through: Option<NaiveDate>,
     fundgz: F1,
     sina: impl FnOnce() -> F2,
     mobile: impl FnOnce() -> F3,
-) -> Option<FundValuation>
+) -> Option<FundEstimate>
 where
     F1: Future<Output = Option<FundValuation>>,
     F2: Future<Output = Option<FundValuation>>,
     F3: Future<Output = Option<FundValuation>>,
 {
-    if let Some(value) = fundgz.await {
+    let mut newest_stale = None;
+    if let Some(value) = usable_estimate(fundgz.await, published_through, &mut newest_stale) {
         return Some(value);
     }
-    if let Some(value) = sina().await {
+    if let Some(value) = usable_estimate(sina().await, published_through, &mut newest_stale) {
         return Some(value);
     }
-    mobile().await
+    usable_estimate(mobile().await, published_through, &mut newest_stale).or_else(|| {
+        newest_stale.map(|valuation| FundEstimate {
+            valuation,
+            stale: true,
+        })
+    })
 }
 
-async fn estimated_nav(client: &Client, code: &str) -> Option<FundValuation> {
-    estimate_chain(
+pub(crate) async fn estimated_nav(
+    client: &Client,
+    code: &str,
+    published_through: Option<NaiveDate>,
+) -> Result<Option<FundEstimate>, String> {
+    let code = validated_code(code)?;
+    Ok(estimate_chain(
+        published_through,
         async {
             let body = response_text(
                 client
@@ -438,10 +570,11 @@ async fn estimated_nav(client: &Client, code: &str) -> Option<FundValuation> {
             parse_mobile_estimate(&body, code)
         },
     )
-    .await
+    .await)
 }
 
-async fn exchange_quote(client: &Client, code: &str) -> Result<FundValuation, String> {
+pub(crate) async fn exchange_quote(client: &Client, code: &str) -> Result<FundValuation, String> {
+    let code = validated_code(code)?;
     let key = exchange_instrument(code)
         .and_then(|item| item.sina_code())
         .ok_or("场外基金无场内成交价。")?;
@@ -466,67 +599,24 @@ fn parse_exchange_quote(fields: &[String]) -> Result<FundValuation, String> {
     Ok(FundValuation {
         value,
         change_percent,
-        as_of: format!("{date} {time}"),
+        as_of: date.and_time(time),
         source: "新浪财经 · 场内行情",
-    })
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Snapshot {
-    code: String,
-    official_nav: Option<fund_kline::NavRow>,
-    official_source: Option<&'static str>,
-    official_error: Option<String>,
-    estimated_nav: Option<FundValuation>,
-    exchange_quote: Option<FundValuation>,
-    exchange_error: Option<String>,
-}
-
-pub(crate) async fn snapshot(client: &Client, code: &str) -> Result<Snapshot, String> {
-    let code = validated_code(code)?;
-    let (official, estimated_nav, exchange) = tokio::join!(
-        fund_kline::history(client, code, None, 1),
-        estimated_nav(client, code),
-        async {
-            if on_exchange_fund_market(code).is_some() {
-                exchange_quote(client, code).await.map(Some)
-            } else {
-                Ok(None)
-            }
-        }
-    );
-    let (official_nav, official_source, official_error) = match official {
-        Ok(page) => (page.rows.into_iter().next(), Some(page.source_label), None),
-        Err(error) => (None, None, Some(error)),
-    };
-    let (exchange_quote, exchange_error) = match exchange {
-        Ok(quote) => (quote, None),
-        Err(error) => (None, Some(error)),
-    };
-    Ok(Snapshot {
-        code: code.into(),
-        official_nav,
-        official_source,
-        official_error,
-        estimated_nav,
-        exchange_quote,
-        exchange_error,
     })
 }
 
 pub(crate) fn list(connection: &Connection) -> rusqlite::Result<Vec<Fund>> {
     connection
         .prepare(
-            "SELECT code, name, fund_type, is_on_exchange FROM followed_funds
+            "SELECT code, name, fund_type FROM followed_funds
          WHERE removed_at IS NULL ORDER BY sort_order, id",
         )?
         .query_map([], |row| {
+            let code: String = row.get(0)?;
             Ok(Fund {
-                code: row.get(0)?,
+                is_on_exchange: on_exchange_fund_market(&code).is_some(),
+                code,
                 name: row.get(1)?,
                 fund_type: row.get(2)?,
-                is_on_exchange: row.get(3)?,
             })
         })?
         .collect()
@@ -620,12 +710,12 @@ mod tests {
             parse_exchange_quote(&sina_quote::parse_fund_record(trade_bytes, "sh510300").unwrap())
                 .unwrap();
         assert_eq!(
-            (estimate.value, estimate.as_of.as_str()),
-            (4.0034, "2026-11-26 16:04:00")
+            (estimate.value, estimate.as_of.to_string()),
+            (4.0034, "2026-11-26 16:04:00".into())
         );
         assert_eq!(
-            (trade.value, trade.as_of.as_str()),
-            (4.162, "2026-11-27 15:34:59")
+            (trade.value, trade.as_of.to_string()),
+            (4.162, "2026-11-27 15:34:59".into())
         );
         assert_ne!(estimate.source, trade.source);
     }
@@ -636,19 +726,22 @@ mod tests {
         let mobile = r#"{"Success":true,"Datas":[{"FCODE":"999999","GSZ":"8.25","GZTIME":"2026-11-25 14:35"},{"FCODE":"110011","NAV":"2.99","GSZ":"3.0456","GZTIME":"2026-11-27 14:35"}]}"#;
         let invalid = r#"{"Success":true,"Datas":[{"FCODE":"110011","NAV":"2.99","PDATE":"2026-11-27","GSZ":"0"}]}"#;
         let valid_first = estimate_chain(
+            NaiveDate::from_ymd_opt(2026, 11, 26),
             ready(parse_fundgz(fundgz, "110011")),
             panic_future,
             panic_future,
         )
         .await
         .unwrap();
-        assert_eq!(valid_first.value, 3.0123);
-        assert_eq!(valid_first.change_percent, Some(0.0));
+        assert!(!valid_first.stale);
+        assert_eq!(valid_first.valuation.value, 3.0123);
+        assert_eq!(valid_first.valuation.change_percent, Some(0.0));
         assert!(parse_fundgz(fundgz, "110012").is_none());
         assert!(parse_mobile_estimate(invalid, "110011").is_none());
 
         let calls = RefCell::new(Vec::new());
         let third = estimate_chain(
+            NaiveDate::from_ymd_opt(2026, 11, 26),
             async {
                 calls.borrow_mut().push("fundgz");
                 None
@@ -665,8 +758,75 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(calls.into_inner(), ["fundgz", "sina", "mobile"]);
-        assert_eq!(third.value, 3.0456);
-        assert_eq!(third.source, "天天基金 · fundmobapi");
+        assert!(!third.stale);
+        assert_eq!(third.valuation.value, 3.0456);
+        assert_eq!(third.valuation.source, "天天基金 · fundmobapi");
+    }
+
+    #[tokio::test]
+    async fn published_dates_skip_stale_estimates_and_keep_the_newest_expired_value() {
+        let past = r#"jsonpgz({"fundcode":"110011","gsz":"3.01","gztime":"2026-11-26 14:35"});"#;
+        let mobile = r#"{"Success":true,"Datas":[{"FCODE":"110011","GSZ":"3.04","GZTIME":"2026-11-27 14:35"}]}"#;
+        let sina = || {
+            let frame = include_bytes!("../tests/fixtures/sina-fund-estimate-110011.gb18030");
+            ready(parse_sina_estimate(
+                &sina_quote::parse_fund_record(frame, "fu_110011").unwrap(),
+            ))
+        };
+        for (published_day, stale) in [(26, false), (27, true)] {
+            let result = estimate_chain(
+                NaiveDate::from_ymd_opt(2026, 11, published_day),
+                ready(parse_fundgz(past, "110011")),
+                sina,
+                || ready(parse_mobile_estimate(mobile, "110011")),
+            )
+            .await
+            .unwrap();
+            let json = serde_json::to_value(result).unwrap();
+            assert_eq!(json["stale"], stale);
+            assert_eq!(json["asOf"], "2026-11-27 14:35:00");
+            assert_eq!(json["value"], 3.04);
+        }
+    }
+
+    #[test]
+    fn ranking_filters_match_the_legacy_market_query_values() {
+        for code in ["gp", "hh", "zq", "zs", "qdii", "fof", "etf", "lof"] {
+            let filter = serde_json::from_value(Value::String(code.into())).unwrap();
+            let (market, other) = if matches!(code, "etf" | "lof") {
+                (RankingMarket::Exchange, RankingMarket::Open)
+            } else {
+                (RankingMarket::Open, RankingMarket::Exchange)
+            };
+            assert_eq!(market.filter_code(Some(filter)).unwrap(), code);
+            assert!(other.filter_code(Some(filter)).is_err());
+        }
+        assert_eq!(RankingMarket::Open.filter_code(None).unwrap(), "all");
+        assert_eq!(RankingMarket::Exchange.filter_code(None).unwrap(), "ct");
+    }
+
+    #[test]
+    fn exchange_ranking_filters_the_complete_feed_before_paginating() {
+        let mixed = r#"var rankData = {datas:[
+            "510300,沪深300ETF,HS300,2026-11-27,4.13,4.13,1,2,3,4,5,6,7,8,9,2020-01-01,",
+            "160119,南方中证500ETF联接(LOF)A,NF500,2026-11-27,1.58,1.68,1,2,3,4,5,6,7,8,9,2020-01-01,",
+            "163208,诺安油气能源,NAYQ,2026-11-27,1.22,1.22,1,2,3,4,5,6,7,8,9,2020-01-01,",
+            "551500,科创债ETF易方达,KCZ,2026-11-27,1.02,1.02,1,2,3,4,5,6,7,8,9,2025-07-17,"
+        ],allRecords:4,pageIndex:1,pageNum:5000,allPages:1};"#;
+        let ranked = || parse_ranking(mixed, RankingMarket::Exchange, 1).unwrap();
+        let etf = filter_exchange_ranking(ranked(), RankingFundType::Etf, 2, 1).unwrap();
+        assert_eq!((etf.total_count, etf.total_pages), (2, 2));
+        assert_eq!(etf.items[0].fund.code, "551500");
+        let bond_etf = exchange_instrument(&etf.items[0].fund.code).unwrap();
+        assert_eq!(bond_etf.storage_key(), "SH:etf:551500");
+        assert_eq!(bond_etf.sina_code().as_deref(), Some("sh551500"));
+        let lof = filter_exchange_ranking(ranked(), RankingFundType::Lof, 1, 2).unwrap();
+        assert_eq!(lof.total_count, 2);
+        assert_eq!(lof.items[0].fund.code, "160119");
+        assert_eq!(lof.items[1].fund.code, "163208");
+        let mut partial = ranked();
+        partial.total_count += 1;
+        assert!(filter_exchange_ranking(partial, RankingFundType::Lof, 1, 2).is_err());
     }
 
     fn panic_future() -> std::future::Ready<Option<FundValuation>> {
@@ -679,12 +839,15 @@ mod tests {
         let path = temp.path().join("phase3.sqlite3");
         let etf = Fund::new("510300", "ETF", "指数型").unwrap();
         let over_the_counter = Fund::new("110011", "混合基金", "混合型").unwrap();
+        let mut legacy_bond_etf = Fund::new("551500", "科创债ETF", "债券型").unwrap();
+        legacy_bond_etf.is_on_exchange = false;
         {
             let mut conn = crate::watchlist::open(&path).unwrap();
             let tx = conn.transaction().unwrap();
             follow(&tx, &over_the_counter).unwrap();
             follow(&tx, &etf).unwrap();
             follow(&tx, &Fund::new("510300", "沪深300ETF", "").unwrap()).unwrap();
+            follow(&tx, &legacy_bond_etf).unwrap();
             tx.commit().unwrap();
         }
         let mut conn = crate::watchlist::open(&path).unwrap();
@@ -694,10 +857,11 @@ mod tests {
                 .iter()
                 .map(|row| row.code.as_str())
                 .collect::<Vec<_>>(),
-            ["110011", "510300"]
+            ["110011", "510300", "551500"]
         );
         assert_eq!(followed[1].name, "沪深300ETF");
         assert_eq!(followed[1].fund_type, "指数型");
+        assert!(followed[2].is_on_exchange);
         let tx = conn.transaction().unwrap();
         unfollow(&tx, "110011").unwrap();
         follow(&tx, &over_the_counter).unwrap();
@@ -717,15 +881,18 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "makes read-only requests to the fund search, ranking, NAV and quote providers"]
-    async fn live_fund_search_ranking_and_snapshots() {
+    async fn live_fund_search_ranking_and_quotes() {
+        use crate::fund_kline;
         let client = client().unwrap();
-        let (positions, otc, etf, open_rank, exchange_rank) = tokio::join!(
+        let (positions, otc, etf, trade, open_rank, exchange_rank) = tokio::join!(
             search(&client, "510300", 10),
-            snapshot(&client, "110011"),
-            snapshot(&client, "510300"),
+            fund_kline::history(&client, "110011", None, 15),
+            fund_kline::history(&client, "510300", None, 15),
+            exchange_quote(&client, "510300"),
             ranking(
                 &client,
                 RankingMarket::Open,
+                None,
                 RankingSort::Short,
                 false,
                 1,
@@ -734,6 +901,7 @@ mod tests {
             ranking(
                 &client,
                 RankingMarket::Exchange,
+                None,
                 RankingSort::Year,
                 false,
                 2,
@@ -755,12 +923,31 @@ mod tests {
         );
         let otc = otc.unwrap();
         let etf = etf.unwrap();
-        assert!(otc.exchange_quote.is_none());
-        assert!(otc.official_nav.is_some());
-        assert!(etf.official_nav.is_some());
-        assert!(etf.exchange_quote.is_some());
-        println!("110011 snapshot: {}", serde_json::to_value(otc).unwrap());
-        println!("510300 snapshot: {}", serde_json::to_value(etf).unwrap());
+        for (code, history) in [("110011", otc), ("510300", etf)] {
+            let official = &history.rows[0];
+            let estimated = estimated_nav(&client, code, Some(official.date))
+                .await
+                .unwrap();
+            if let Some(estimate) = &estimated {
+                assert_eq!(
+                    estimate.stale,
+                    estimate.valuation.as_of.date() <= official.date
+                );
+            }
+            println!(
+                "{code} official: {}",
+                serde_json::to_value(official).unwrap()
+            );
+            println!(
+                "{code} estimated: {}",
+                serde_json::to_value(estimated).unwrap()
+            );
+        }
+        assert!(trade.as_ref().is_ok_and(|quote| quote.value > 0.0));
+        println!(
+            "510300 trade: {}",
+            serde_json::to_value(trade.unwrap()).unwrap()
+        );
         let (open_rank, exchange_rank) = (open_rank.unwrap(), exchange_rank.unwrap());
         assert_eq!(open_rank.items.len(), 5);
         assert_eq!(exchange_rank.page_index, 2);
@@ -784,6 +971,39 @@ mod tests {
                 rank.items.len(),
                 rank.total_count,
                 rank.items[0].fund.code
+            );
+        }
+        for (market, filter) in [
+            (RankingMarket::Open, RankingFundType::Bond),
+            (RankingMarket::Exchange, RankingFundType::Etf),
+            (RankingMarket::Exchange, RankingFundType::Lof),
+        ] {
+            let filtered = ranking(&client, market, Some(filter), RankingSort::Ytd, false, 1, 5)
+                .await
+                .unwrap();
+            assert_eq!(filtered.items.len(), filtered.total_count.min(5));
+            match filter {
+                RankingFundType::Bond => assert!(!filtered.items.is_empty()),
+                RankingFundType::Etf => {
+                    assert!(!filtered.items.is_empty());
+                    assert!(
+                        filtered
+                            .items
+                            .iter()
+                            .all(|item| item.fund.name.contains("ETF"))
+                    );
+                }
+                RankingFundType::Lof => assert!(filtered.items.iter().all(|item| {
+                    item.fund.is_on_exchange
+                        && (!item.fund.name.contains("ETF") || item.fund.name.contains("LOF"))
+                })),
+                _ => unreachable!(),
+            }
+            println!(
+                "rank {:?} {}: {} rows total",
+                market,
+                market.filter_code(Some(filter)).unwrap(),
+                filtered.total_count
             );
         }
     }

@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { CandlestickSeries, createChart, LineSeries } from "lightweight-charts";
 
 import type {
-  Fund, FundHistoryPage, FundPeriod, FundRankingPage, FundSeries, FundSnapshot,
+  Fund, FundEstimate, FundHistoryPage, FundPeriod, FundRankingPage, FundSeries, FundValuation,
 } from "../funds.ts";
 import { directionClass, formatAdjustLabel, formatPrice, formatSignedPercent } from "../kline.ts";
 import "./FundWorkbench.css";
@@ -218,9 +218,21 @@ const periods = [
 function FundDetail({ fund, followed, busy, onToggle }: FundActions & { fund: Fund }) {
   const [period, setPeriod] = useState<FundPeriod>("101");
   const [refresh, setRefresh] = useState(0);
+  const [historyAttempt, setHistoryAttempt] = useState(0);
   const [accumulated, setAccumulated] = useState(false);
-  const snapshot = useFundRequest(
-    `${fund.code}/${refresh}`, () => invoke<FundSnapshot>("fund_quote_snapshot", { code: fund.code }),
+  const latestHistory = useFundRequest(
+    `${fund.code}/${refresh}/${historyAttempt}`,
+    () => invoke<FundHistoryPage>("fund_history_nav", { code: fund.code, before: null }),
+  );
+  const official = latestHistory?.data?.rows[0];
+  const publishedThrough = official?.date ?? null;
+  const estimate = useFundRequest(
+    latestHistory ? `${fund.code}/${refresh}/${publishedThrough}` : null,
+    () => invoke<FundEstimate | null>("fund_estimated_nav", { code: fund.code, publishedThrough }),
+  );
+  const exchangeQuote = useFundRequest(
+    fund.isOnExchange ? `${fund.code}/${refresh}` : null,
+    () => invoke<FundValuation>("fund_exchange_quote", { code: fund.code }),
   );
   const series = useFundRequest(
     `${fund.code}/${period}/${refresh}`,
@@ -228,11 +240,9 @@ function FundDetail({ fund, followed, busy, onToggle }: FundActions & { fund: Fu
       code: fund.code, period, limit: periods.find((item) => item.code === period)?.limit,
     }),
   );
-  const valuation = snapshot?.data;
   const data = series?.data;
-  const official = valuation?.officialNav;
-  const estimated = valuation?.estimatedNav;
-  const exchange = valuation?.exchangeQuote;
+  const estimated = estimate?.data;
+  const exchange = exchangeQuote?.data;
   const hasAccumulated = data?.nav.some((bar) => bar.accumulatedNav !== null);
 
   return (
@@ -252,16 +262,20 @@ function FundDetail({ fund, followed, busy, onToggle }: FundActions & { fund: Fu
         </div>
       </header>
 
-      <div className="fund-metrics" aria-busy={!snapshot}>
-        <FundMetric label="最新公布净值 (DWJZ)" value={official?.unitNav} change={official?.dailyGrowth}
-          source={valuation?.officialSource} detail={official
+      <div className="fund-metrics">
+        <FundMetric label="最新公布净值 (DWJZ)" value={official?.unitNav} change={official?.dailyGrowth} busy={!latestHistory}
+          source={official ? latestHistory?.data?.sourceLabel : undefined} detail={official
             ? `${official.date} · 累计净值 ${formatPrice(official.accumulatedNav, 4)}`
-            : valuation?.officialError ?? snapshot?.error ?? (snapshot ? "暂无公布净值" : "正在获取…")} />
-        <FundMetric label="盘中估值 (GSZ)" tone="estimate" value={estimated?.value} change={estimated?.changePercent}
-          source={estimated?.source} detail={estimated ? `${estimated.asOf} · 仅供参考` : snapshot ? "暂无估值" : "正在获取…"} />
+            : latestHistory?.error ?? (latestHistory ? "暂无公布净值" : "正在获取…")} />
+        <FundMetric label={estimated?.stale ? "历史估值 (GSZ)" : "盘中估值 (GSZ)"} tone="estimate"
+          value={estimated?.value} change={estimated?.changePercent} busy={!estimate}
+          source={estimated?.source} detail={estimated
+            ? `${estimated.asOf} · ${estimated.stale ? "已过期" : "仅供参考"}`
+            : estimate?.error ?? (estimate ? "暂无估值" : "正在获取…")} />
         <FundMetric label="场内二级市场成交价" tone="exchange" value={exchange?.value} change={exchange?.changePercent}
+          busy={fund.isOnExchange && !exchangeQuote}
           source={exchange?.source} detail={exchange ? exchange.asOf : !fund.isOnExchange ? "场外基金不适用"
-            : valuation?.exchangeError ?? (snapshot ? "暂无场内报价" : "正在获取…")} />
+            : exchangeQuote?.error ?? (exchangeQuote ? "暂无场内报价" : "正在获取…")} />
       </div>
 
       <div className="fund-detail-grid">
@@ -292,14 +306,15 @@ function FundDetail({ fund, followed, busy, onToggle }: FundActions & { fund: Fu
             series?.error ? <RequestError error={series.error} retry={() => setRefresh((n) => n + 1)} /> :
             <p className="fund-status" role="status">正在加载基金趋势…</p>}
         </section>
-        <FundHistory code={fund.code} refresh={refresh} />
+        <FundHistory code={fund.code} refresh={refresh} latest={latestHistory}
+          onRetryLatest={() => setHistoryAttempt((n) => n + 1)} />
       </div>
     </section>
   );
 }
 
 function FundMetric({
-  label, value, change, source, detail, tone,
+  label, value, change, source, detail, tone, busy,
 }: {
   label: string;
   value?: number;
@@ -307,9 +322,10 @@ function FundMetric({
   source?: string | null;
   detail: string;
   tone?: "estimate" | "exchange";
+  busy: boolean;
 }) {
   return (
-    <section className={`fund-metric ${tone ?? ""}`} aria-label={label}>
+    <section className={`fund-metric ${tone ?? ""}`} aria-label={label} aria-busy={busy}>
       <h2>{label}</h2>
       <div className="fund-metric-value">
         <strong className="num">{tone === "exchange" && value != null ? "¥" : ""}{formatPrice(value, tone === "exchange" ? 3 : 4)}</strong>
@@ -360,13 +376,20 @@ function FundChart({ series, accumulated }: { series: FundSeries; accumulated: b
   } />;
 }
 
-function FundHistory({ code, refresh }: { code: string; refresh: number }) {
+function FundHistory({ code, refresh, latest, onRetryLatest }: {
+  code: string;
+  refresh: number;
+  latest: RequestResult<FundHistoryPage> | null;
+  onRetryLatest: () => void;
+}) {
   const [cursors, setCursors] = useState<(string | null)[]>([null]);
   const [attempt, setAttempt] = useState(0);
   const before = cursors[cursors.length - 1];
-  const result = useFundRequest(
-    `${code}/${before}/${refresh}/${attempt}`, () => invoke<FundHistoryPage>("fund_history_nav", { code, before }),
+  const earlierPage = useFundRequest(
+    before ? `${code}/${before}/${refresh}/${attempt}` : null,
+    () => invoke<FundHistoryPage>("fund_history_nav", { code, before }),
   );
+  const result = before ? earlierPage : latest;
   const data = result?.data;
   const next = data?.nextBefore;
 
@@ -388,7 +411,8 @@ function FundHistory({ code, refresh }: { code: string; refresh: number }) {
             ))}</tbody>
           </table>
         </div>
-      ) : result?.error ? <RequestError error={result.error} retry={() => setAttempt((n) => n + 1)} /> :
+      ) : result?.error ? <RequestError error={result.error}
+        retry={before ? () => setAttempt((n) => n + 1) : onRetryLatest} /> :
         <p className="fund-status" role="status">{data ? "暂无历史净值。" : "正在加载历史净值…"}</p>}
       <div className="fund-pagination">
         <button type="button" className="btn-secondary" disabled={cursors.length < 2}
@@ -404,18 +428,36 @@ function FundHistory({ code, refresh }: { code: string; refresh: number }) {
 type RankingMarket = "kf" | "fb";
 type RankingSort = "jnzf" | "1nzf" | "short";
 
+const rankingFilters = {
+  kf: [
+    ["", "全部"], ["gp", "股票型"], ["hh", "混合型"], ["zq", "债券型"],
+    ["zs", "指数型"], ["qdii", "QDII"], ["fof", "FOF"],
+  ],
+  fb: [["", "全部"], ["etf", "ETF"], ["lof", "LOF"]],
+} as const;
+type RankingFilter = (typeof rankingFilters)[RankingMarket][number][0];
+
 function FundRanking({ followed, busy, onSelect, onToggle }: FundActions) {
   const [market, setMarket] = useState<RankingMarket>("kf");
+  const [filter, setFilter] = useState<RankingFilter>("");
   const [sort, setSort] = useState<RankingSort>("jnzf");
   const [ascending, setAscending] = useState(false);
   const [page, setPage] = useState(1);
   const [attempt, setAttempt] = useState(0);
   const result = useFundRequest(
-    `${market}/${sort}/${ascending}/${page}/${attempt}`,
-    () => invoke<FundRankingPage>("fund_ranking", { market, sort, ascending, page }),
+    `${market}/${filter}/${sort}/${ascending}/${page}/${attempt}`,
+    () => invoke<FundRankingPage>("fund_ranking", { market, filter: filter || null, sort, ascending, page }),
   );
   const ranking = result?.data;
+  const currentPage = ranking?.pageIndex ?? page;
   const shortTermLabel = market === "fb" ? "近 1 周" : "日涨幅";
+  const emptyMessage = filter === "lof" ? "东方财富场内排行暂无 LOF 数据。" : "暂无排行数据。";
+
+  function selectMarket(nextMarket: RankingMarket) {
+    setMarket(nextMarket);
+    setFilter("");
+    setPage(1);
+  }
 
   return (
     <section className="fund-ranking" aria-label="基金排行榜">
@@ -423,9 +465,15 @@ function FundRanking({ followed, busy, onSelect, onToggle }: FundActions) {
         <div><h1>基金排行榜</h1>{ranking ? <div className="fund-subline">{ranking.source} · {ranking.totalCount} 只</div> : null}</div>
         <div className="fund-head-actions">
           <div className="fund-segment" role="group" aria-label="排行榜市场">
-            <button type="button" aria-pressed={market === "kf"} onClick={() => { setMarket("kf"); setPage(1); }}>开放式</button>
-            <button type="button" aria-pressed={market === "fb"} onClick={() => { setMarket("fb"); setPage(1); }}>场内基金</button>
+            <button type="button" aria-pressed={market === "kf"} onClick={() => selectMarket("kf")}>开放式</button>
+            <button type="button" aria-pressed={market === "fb"} onClick={() => selectMarket("fb")}>场内基金</button>
           </div>
+          <select aria-label="排行榜基金类型" value={filter} onChange={(event) => {
+            setFilter(event.target.value as RankingFilter);
+            setPage(1);
+          }}>
+            {rankingFilters[market].map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
           <select aria-label="排行榜排序指标" value={sort} onChange={(event) => {
             setSort(event.target.value as RankingSort);
             setPage(1);
@@ -456,13 +504,13 @@ function FundRanking({ followed, busy, onSelect, onToggle }: FundActions) {
           </table>
         </div>
       ) : result?.error ? <RequestError error={result.error} retry={() => setAttempt((n) => n + 1)} /> :
-        <p className="fund-status" role="status">{ranking ? "暂无排行数据。" : "正在加载基金排行…"}</p>}
+        <p className="fund-status" role="status">{ranking ? emptyMessage : "正在加载基金排行…"}</p>}
       <div className="fund-pagination">
-        <button type="button" className="btn-secondary" disabled={page <= 1}
-          onClick={() => setPage((n) => n - 1)}>上一页</button>
-        <span>第 {ranking?.pageIndex ?? page} 页{ranking?.totalPages ? ` / ${ranking.totalPages}` : ""}</span>
+        <button type="button" className="btn-secondary" disabled={currentPage <= 1}
+          onClick={() => setPage(currentPage - 1)}>上一页</button>
+        <span>第 {currentPage} 页{ranking?.totalPages ? ` / ${ranking.totalPages}` : ""}</span>
         <button type="button" className="btn-secondary" disabled={!ranking || ranking.pageIndex >= ranking.totalPages}
-          onClick={() => setPage((n) => n + 1)}>下一页</button>
+          onClick={() => setPage(currentPage + 1)}>下一页</button>
       </div>
     </section>
   );

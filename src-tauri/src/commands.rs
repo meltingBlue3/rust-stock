@@ -10,7 +10,10 @@ use tokio::sync::{Notify, watch};
 
 use crate::{
     alerts::{self, AlertEvent, AlertRuleType, CreateAlertInput, PriceAlert},
-    fund::{self, Fund, RankingMarket, RankingPage, RankingSort, Snapshot},
+    fund::{
+        self, Fund, FundEstimate, FundValuation, RankingFundType, RankingMarket, RankingPage,
+        RankingSort,
+    },
     fund_kline::{self, FundPeriod, FundSeries, HistoryPage},
     instrument::{Instrument, SAMPLE},
     kline::{KlineCutoff, KlinePeriod, resolve_effective_adjust},
@@ -382,6 +385,7 @@ pub(crate) async fn search_funds(
 #[tauri::command]
 pub(crate) async fn fund_ranking(
     market: RankingMarket,
+    filter: Option<RankingFundType>,
     sort: RankingSort,
     ascending: Option<bool>,
     page: Option<usize>,
@@ -391,6 +395,7 @@ pub(crate) async fn fund_ranking(
     fund::ranking(
         &state.fund_client,
         market,
+        filter,
         sort,
         ascending.unwrap_or(false),
         page.unwrap_or(1),
@@ -400,11 +405,20 @@ pub(crate) async fn fund_ranking(
 }
 
 #[tauri::command]
-pub(crate) async fn fund_quote_snapshot(
+pub(crate) async fn fund_estimated_nav(
+    code: String,
+    published_through: Option<chrono::NaiveDate>,
+    state: State<'_, AppState>,
+) -> Result<Option<FundEstimate>, String> {
+    fund::estimated_nav(&state.fund_client, &code, published_through).await
+}
+
+#[tauri::command]
+pub(crate) async fn fund_exchange_quote(
     code: String,
     state: State<'_, AppState>,
-) -> Result<Snapshot, String> {
-    fund::snapshot(&state.fund_client, &code).await
+) -> Result<FundValuation, String> {
+    fund::exchange_quote(&state.fund_client, &code).await
 }
 
 #[tauri::command]

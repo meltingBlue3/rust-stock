@@ -102,21 +102,16 @@ pub fn timezone_for(market: &str, symbol: &str) -> &'static str {
 }
 
 pub fn is_on_exchange_fund_code(symbol: &str) -> bool {
-    if symbol.len() != 6 || !symbol.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    matches!(
-        &symbol[..2],
-        "15" | "16" | "50" | "51" | "52" | "53" | "56" | "58"
-    )
+    on_exchange_fund_market(symbol).is_some()
 }
 
 pub fn on_exchange_fund_market(symbol: &str) -> Option<&'static str> {
-    if !is_on_exchange_fund_code(symbol) {
+    if symbol.len() != 6 || !symbol.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     match &symbol[..2] {
         "50" | "51" | "52" | "53" | "56" | "58" => Some("SH"),
+        "55" if symbol.starts_with("551") => Some("SH"),
         "15" | "16" => Some("SZ"),
         _ => None,
     }

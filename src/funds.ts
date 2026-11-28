@@ -14,21 +14,15 @@ export type FundNav = {
   dailyGrowth: number | null;
 };
 
-type Valuation = {
+export type FundValuation = {
   value: number;
   changePercent: number | null;
   asOf: string;
   source: string;
 };
 
-export type FundSnapshot = {
-  code: string;
-  officialNav: FundNav | null;
-  officialSource: string | null;
-  officialError: string | null;
-  estimatedNav: Valuation | null;
-  exchangeQuote: Valuation | null;
-  exchangeError: string | null;
+export type FundEstimate = FundValuation & {
+  stale: boolean;
 };
 
 export type FundPeriod = "101" | "102" | "103";

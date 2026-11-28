@@ -18,7 +18,7 @@
 | **沪深/北证指数** | `SH:index:000001`<br>与 `SZ:stock:000001` 以 `(market, kind, symbol)` 隔离 | 腾讯 `qt.gtimg.cn`（`sh000001` / `sz399006` / `bj899050`） | A 股主链（有沪深镜像代码如 `000300.SH` 走 `tdx-mac` 主站） | `tdx-mac` → `eastmoney` → `tdx` | 恒定 **`none`**，隐藏复权切换 | 标准协议当日/历史分时；无五档与逐笔方向 | `Asia/Shanghai`<br>09:30–11:30、13:00–15:00 | 点位 2 位（无币种）；量：手；额：元/亿 |
 | **中证指数（`.CSI`）** | `CSI:index:930599`<br>无沪深镜像代码（`930XXX`） | 东财快照 / K 线最新条兜底 | `tdx-mac-ex`（`ExKLine2` `cat=62`）→ `eastmoney`（`90.930599`）；**无 Yahoo 兜底** | `tdx-mac-ex` → `eastmoney` | 默认 **`none`**；保留切换（东财支持） | `ExTickChart` / 东财 `trends2`；无逐笔 | `Asia/Shanghai`<br>09:30–11:30、13:00–15:00 | 点位 2 位；量：手；额：元 |
 | **海外指数（`100.*`）** | `GLOBAL:index:100.NDX`<br>后缀纯字母（`DJIA/SPX/NDX/HSI`）；**跳过 MAC 主站** | 腾讯全球指数 `indexRankDetail2` / 东财 `trends2` | **直走东财**（`secid=100.NDX`），跳过 MAC/新浪/腾讯/TDX/Yahoo | 仅东财（`end` 日期游标） | 恒定 **`none`**，隐藏复权切换 | 东财 `trends2`（**`push2his → push2delay`** 粘性主备域）；无逐笔 | 按指数交易所当地时间（HSI=HKT、NDX/SPX=ET） | 点位 2 位 |
-| **场内 ETF / LOF** | `SH/SZ:etf:510300`<br>沪 `50/51/52/53/56/58`、深 `15/16` | 股票入口：腾讯 `sh510300`；基金页：新浪场内 + 东财净值双栏 | **股票入口**：走 A 股主 K 线链；<br>**基金页入口**：`sina(场内)` → `eastmoney(场内)` → `tencent(场内)` → **东财真实净值直读** | 股票入口：`tdx-mac → eastmoney → tdx` | 默认 **`none`** 且**隐藏复权切换** | 同 A 股标准分时与全量分笔（含五档盘口） | `Asia/Shanghai`<br>09:15–11:30、13:00–15:00 | 价 **3 位小数**（`¥`）；量：手（100 份）；额：元 |
+| **场内 ETF / LOF** | `SH/SZ:etf:510300`<br>沪 `50/51/52/53/56/58` 与 `551xxx`，深 `15/16` | 股票入口用腾讯 `sh510300`。基金页分别读取新浪场内行情和东财公布净值 | 股票入口走 A 股主 K 线链。基金页走 `sina(场内)` → `eastmoney(场内)` → `tencent(场内)` → 东财真实净值直读 | 股票入口走 `tdx-mac → eastmoney → tdx` | 股票入口默认 `none`，隐藏复权切换。基金页的东财场内兜底沿用旧版 `fqt=1`，展示来源的实际复权 | 同 A 股标准分时与全量分笔（含五档盘口） | `Asia/Shanghai`<br>09:15–11:30、13:00–15:00 | 价格 3 位小数（`¥`），成交量用手（100 份），成交额用元 |
 | **场外开放式基金** | `CN:fund:110011`<br>6 位非场内前缀；搜索走 `FundSearchAPI.ashx` | 公布净值：`/f10/lsjz`；盘中估值 3 级链：**`fundgz → sina fu_ → fundmobapi`** | 东财 `/f10/lsjz` → `pingzhongdata/{code}.js`（支持日 / 周合成 / 月合成） | 按 `startDate/endDate` 或 `pageIndex` | 仅单位净值 / 累计净值序列，无股票复权 | 无撮合分时与分笔（仅盘中估值） | 交易日 15:00 截单，T 日晚间公布净值 | 净值 **4 位小数**；无成交量与成交额 |
 
 ### 1.1 三项关键旧版防坑守卫
@@ -37,7 +37,7 @@
 ActiveSelection    { selectionSeq, instrument, chartView: "kline" | "timeshare" }
 KlineViewState     { requestedPeriod, requestedAdjust, bars: KlineBar[], loaded: LoadedSeriesMeta | null, nextBeforeCursor, ... }
 TimeshareViewState { mode: "today" | "history" | "multi3" | "multi5", tradeDate, points, summary, ticks, bucketStats, netInflowSeries, cacheMeta }
-FundViewState      { followedFunds, activeFund, snapshot: { officialNav, estimatedNav, exchangeQuote }, series, ranking }
+FundViewState      { followedFunds, activeFund, latestHistory, estimate, exchangeQuote, series, ranking }
 ```
 
 - **10 周期全覆盖与客户端聚合**：支持 `1`、`5`、`15`、`30`、`60`（分钟）与 `101`（日）、`102`（周）、`103`（月）、`104`（季）、`106`（年）；同时保留 `10m`（`1m × 10`）、`120m`（`60m × 2`）、`105` 半年（`102 × 26`）聚合逻辑。
@@ -46,7 +46,8 @@ FundViewState      { followedFunds, activeFund, snapshot: { officialNav, estimat
   - 切换 `分时` 不销毁已加载的 K 线状态；分时主区绘制股价线 + VWAP 均价线 + 午休压缩分隔（A 股 `11:30/13:00`、港股 `12:00/13:00`）+ 成交量 + 分笔净流入副图。
   - 适配层将通达信倒序分笔统一反转为**由早到晚升序**，基于已返回的分笔（上限 50,000 笔）计算大/中/小单分档与净流入。港美股扩展行情接口提供单批分笔，资金统计标为样本。分笔按分时的实际交易日查询，美股分时及分笔统一使用美东时间。UI 明细表按时间倒序分页呈现。
   - 普通查询优先命中 5 分钟 SQLite 缓存并标示 `缓存命中 · 5m TTL`；点击「强刷直取」传 `skipCache=true` 直连上游并原子覆盖缓存。
-- **基金双轨与三口径隔离**：顶部新增 `股票 · 指数 · ETF` / `基金` 轻量模式切换；基金详情页将「最新公布净值 (`DWJZ`)」、「盘中实时估值 (`GSZ`)」与「场内二级市场成交价」分卡展示，各自独立标注来源与有效时间，严禁混写或覆盖。场内 ETF 作为股票加入自选时走股票主图通道。
+- **基金双轨与三口径隔离。** 顶部可在 `股票 · 指数 · ETF` 与 `基金` 之间切换。公布净值从历史净值第一页取最新记录，场内价单独加载。估值日期早于或等于最新公布净值时继续尝试下一来源，全部尝试后仍无新估值则将最近一项标为历史估值。每张卡独立标注来源和时间。场内 ETF 作为股票加入自选时走股票主图通道。
+- **基金排行。** 开放式分类沿用东财 `rankhandler.aspx` 的 `ft` 参数。场内 ETF 和 LOF 分类从同一场内接口取完整结果，在分页前筛选，用类别内总数计算页码。上游未提供该类别时显示空结果。`551xxx` 债券 ETF 归入沪市场内基金。
 
 ---
 
@@ -76,7 +77,7 @@ Phase 0/2 的 `watchlist` 与 `price_alerts` 已采用复合键 `(market, kind, 
 - **扩展既有模块（7 个）**：`instrument.rs`、`tencent.rs`、`tdx_mac.rs`、`tdx_std.rs`、`eastmoney.rs`、`kline_router.rs`、`monitor.rs`/`alerts.rs`。
 - **新增 / 扩展 Tauri IPC 命令**：
   - 扩展：`search_instruments`（多市场 + ETF 补充）、`quote_batch`（返回 `currency`、`volumeUnit`、`timezone`、`extendedQuote?`）。
-  - 新增：`kline_page`（保留 `daily_kline` 兼容别名）、`timeshare_series`、`tick_transactions`、`search_funds`、`fund_ranking`、`fund_quote_snapshot`、`fund_kline` / `fund_history_nav`、`follow_fund` / `unfollow_fund`。
+  - 新增命令包括 `kline_page`（保留 `daily_kline` 兼容别名）、`timeshare_series`、`tick_transactions`、`search_funds`、`fund_ranking`、`fund_estimated_nav`、`fund_exchange_quote`、`fund_kline`、`fund_history_nav`、`follow_fund` 与 `unfollow_fund`。
 
 ---
 
