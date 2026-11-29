@@ -1,4 +1,4 @@
-import { Activity, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
+import { Activity, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { formatPrice } from "../kline.ts";
 import { instrumentKey, instrumentPriceDecimals } from "../quotes.ts";
@@ -110,23 +110,26 @@ type ReplayControlsProps = {
   onDate: (date: string | null) => void;
   status?: BoardView<unknown>["status"];
   sample?: Sample;
+  latestSample?: Sample;
   source: string;
   error?: string | null;
   busy: boolean;
   refresh: () => void;
 };
 
-function ReplayControls({ date, dates, onDate, status, sample, source, error, busy, refresh }: ReplayControlsProps) {
+function ReplayControls({ date, dates, onDate, status, sample, latestSample = sample, source, error, busy, refresh }: ReplayControlsProps) {
   const history = date !== null;
+  const readonlySample = sample?.tradeDate === null;
+  const missingClose = status === "afterClose" && (!latestSample || latestSample.snapMinute < "15:00");
   const statusLabel = history ? "历史回放 · SQLite 本地回放"
     : error ? "刷新失败"
-    : status === "closed" ? sample ? "非交易日 · 展示最近记录" : "非交易日 · 休市"
-    : status === "preopen" ? sample ? "开盘前 · 展示最近记录" : "开盘前"
+    : status === "closed" ? sample?.tradeDate ? "非交易日 · 展示最近记录" : "非交易日 · 休市"
+    : status === "preopen" ? sample?.tradeDate ? "开盘前 · 展示最近记录" : "开盘前"
     : status === "unknown" ? "交易日待确认"
-    : status === "readonly" ? "财联社最新截面 · 休市只读"
+    : status === "afterClose" ? missingClose ? "已收盘 · 暂无收盘快照" : "已收盘"
     : status === "live" ? "实时" : "正在读取";
   const sourceLabel = history ? ""
-    : status === "readonly" ? " · x-quote"
+    : readonlySample ? ` · ${source} 只读截面`
     : sample?.tradeDate && (status !== "live" || error) ? " · SQLite 本地快照" : ` · ${source}`;
   const timeLabel = sample?.tradeDate
     ? ` · ${sample.tradeDate} ${sample.snapMinute} CST`
@@ -153,7 +156,7 @@ function ReplayControls({ date, dates, onDate, status, sample, source, error, bu
           ) : null}
         </>
       ) : null}
-      <span className={`mb-provenance ${error || status === "unknown" ? "warning" : status === "live" ? "live" : ""}`}
+      <span className={`mb-provenance ${error || status === "unknown" || missingClose ? "warning" : status === "live" ? "live" : ""}`}
         title={sample ? `采集时间 ${fetchedTime(sample.fetchedAt)} CST` : undefined}>
         <i />{statusLabel}{sourceLabel}{timeLabel}
       </span>
@@ -192,6 +195,7 @@ function ReplayEmpty({ date, isTradingDay, dates, busy, error, status, label, en
       ? "该交易日无本地采集快照" : "交易日状态待确认"}`
     : status === "unknown" ? "交易日状态待确认，已暂停采集。"
     : status === "closed" ? "当前为非交易日。"
+    : status === "afterClose" ? "暂无本交易日收盘快照，可手动刷新。"
     : status === "preopen" ? "尚未到采集时段。" : "等待采集本交易日的快照。";
   return (
     <div className="mb-empty mb-card" role={error ? "alert" : "status"}>
@@ -228,6 +232,10 @@ function SnapshotView({ onOpen }: { onOpen: OpenInstrument }) {
     : invoke<BoardView<MarketSnapshot[]>>("market_snapshot_refresh", { mode }));
   const [minute, setMinute] = useState<string | null>(null);
   const [indexError, setIndexError] = useState("");
+  const indexRequest = useRef(0);
+  useLayoutEffect(() => () => {
+    indexRequest.current += 1;
+  }, []);
   const samples = replay.view?.data ?? [];
   const found = minute === null ? -1 : samples.findIndex((sample) => sample.snapMinute === minute);
   const selected = found >= 0 ? found : samples.length - 1;
@@ -235,6 +243,7 @@ function SnapshotView({ onOpen }: { onOpen: OpenInstrument }) {
   const latest = samples[samples.length - 1];
   const changeDate = (date: string | null) => {
     if (date !== replay.date) {
+      indexRequest.current += 1;
       setMinute(null);
       setIndexError("");
       replay.setDate(date);
@@ -242,17 +251,19 @@ function SnapshotView({ onOpen }: { onOpen: OpenInstrument }) {
   };
 
   async function openIndex(code: string) {
+    const request = ++indexRequest.current;
     setIndexError("");
     try {
-      onOpen(await invoke<Instrument>("market_snapshot_index", { code }), "市场快照");
+      const instrument = await invoke<Instrument>("market_snapshot_index", { code });
+      if (request === indexRequest.current) onOpen(instrument, "市场快照");
     } catch (error) {
-      setIndexError(String(error));
+      if (request === indexRequest.current) setIndexError(String(error));
     }
   }
 
   return (
     <section className="mb-view" aria-label="市场快照">
-      <ReplayControls {...replay} onDate={changeDate} status={replay.view?.status} sample={point} source="财联社 x-quote" />
+      <ReplayControls {...replay} onDate={changeDate} status={replay.view?.status} sample={point} latestSample={latest} source="财联社 x-quote" />
       <div className="mb-body">
         {point && latest ? (
           <>
@@ -528,9 +539,12 @@ function SectorTrend({ boardType, rank, onConstituents }: {
   const [minute, setMinute] = useState<string | null>(null);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
-  const lead = [...rank.rows].sort((a, b) => Math.abs(b.netInflowYuan) - Math.abs(a.netInflowYuan)).slice(0, 5);
+  const lead = [...rank.rows].sort((a, b) => Math.abs(b.netInflowYuan) - Math.abs(a.netInflowYuan))
+    .slice(0, 5).map((row) => row.bkCode);
   const available = new Map(rank.rows.map((row) => [row.bkCode, row]));
-  const codes = [...new Set([...lead.map((row) => row.bkCode), ...added])].filter((code) => available.has(code)).slice(0, 12);
+  const pinned = [...new Set(focused ? [focused, ...added] : added)].filter((code) => available.has(code));
+  const retained = new Set([...new Set([...pinned, ...lead])].slice(0, 12));
+  const codes = [...new Set([...lead, ...pinned])].filter((code) => retained.has(code));
   const requestKey = `${rank.tradeDate}:${codes.join(",")}`;
   const trend = useRemote(requestKey, () => invoke<SectorPoint[]>("sector_fund_flow_trend",
     { boardType, date: rank.tradeDate, codes }), rank.fetchedAt);
@@ -685,8 +699,9 @@ function ConstituentsDrawer({ sector, onOpen, onClose }: { sector: SectorFlow; o
       {details.data ? (
         <>
           <div className="mb-drawer-meta">
-            <span className={`mb-provenance ${details.data.source === "push2delay" ? "warning" : "live"}`}>
-              <i />来源 东财 {details.data.source}{details.data.source === "push2delay" ? "（主域降级）" : ""} · {fetchedTime(details.data.fetchedAt)} CST
+            <span className={`mb-provenance ${details.data.source === "push2" ? "live" : "warning"}`}>
+              <i />来源 东财 {details.data.source === "mixed" ? "push2 + push2delay（部分页降级）"
+                : details.data.source === "push2delay" ? "push2delay（主域降级）" : "push2"} · {fetchedTime(details.data.fetchedAt)} CST
             </span>
             <span>{count(details.data.rows.length)} 只</span>
           </div>

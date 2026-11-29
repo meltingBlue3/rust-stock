@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, header::REFERER};
@@ -400,61 +403,33 @@ pub(crate) struct Constituents {
     rows: Vec<Constituent>,
 }
 
-async fn fetch_constituent_pages(
+async fn fetch_constituent_page(
     client: &Client,
     url: &str,
     code: &str,
-) -> Result<Vec<Constituent>> {
-    let mut rows = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for page in 1..=60 {
-        let bytes = response_bytes(
-            client
-                .get(url)
-                .header(REFERER, "https://quote.eastmoney.com/center/boardlist.html")
-                .query(&[
-                    ("pn", page.to_string().as_str()),
-                    ("pz", "100"),
-                    ("po", "1"),
-                    ("np", "1"),
-                    ("fltt", "2"),
-                    ("invt", "2"),
-                    ("fid", "f62"),
-                    ("fs", format!("b:{code}").as_str()),
-                    (
-                        "fields",
-                        "f12,f13,f14,f2,f3,f4,f5,f6,f8,f10,f20,f21,f23,f62,f184",
-                    ),
-                ]),
-        )
-        .await?;
-        let (total, batch) = eastmoney_page::<ConstituentRaw>(&bytes)?;
-        let before = rows.len();
-        for item in batch {
-            if seen.insert((item.f13, item.f12.clone())) {
-                rows.push(item.into_constituent()?);
-            }
-        }
-        if rows.len() >= total {
-            rows.sort_by(
-                |a, b| match (a.quote.net_inflow_yuan, b.quote.net_inflow_yuan) {
-                    (Some(l), Some(r)) => r.total_cmp(&l),
-                    _ => b
-                        .quote
-                        .net_inflow_yuan
-                        .is_some()
-                        .cmp(&a.quote.net_inflow_yuan.is_some()),
-                },
-            );
-            return Ok(rows);
-        }
-        ensure!(
-            rows.len() > before,
-            "东财成分股分页不完整（{} / {total}）",
-            rows.len()
-        );
-    }
-    bail!("东财成分股超出分页范围")
+    page: usize,
+) -> Result<(usize, Vec<ConstituentRaw>)> {
+    let bytes = response_bytes(
+        client
+            .get(url)
+            .header(REFERER, "https://quote.eastmoney.com/center/boardlist.html")
+            .query(&[
+                ("pn", page.to_string().as_str()),
+                ("pz", "100"),
+                ("po", "1"),
+                ("np", "1"),
+                ("fltt", "2"),
+                ("invt", "2"),
+                ("fid", "f62"),
+                ("fs", format!("b:{code}").as_str()),
+                (
+                    "fields",
+                    "f12,f13,f14,f2,f3,f4,f5,f6,f8,f10,f20,f21,f23,f62,f184",
+                ),
+            ]),
+    )
+    .await?;
+    eastmoney_page(&bytes)
 }
 
 pub(crate) async fn constituents(client: &Client, code: &str) -> Result<Constituents> {
@@ -475,20 +450,74 @@ async fn fetch_constituents(
     endpoints: [&str; 2],
 ) -> Result<Constituents> {
     ensure!(board_code(code), "东财板块代码无效");
-    let (source, rows) = match fetch_constituent_pages(client, endpoints[0], code).await {
-        Ok(rows) => ("push2", rows),
-        Err(primary) => (
-            "push2delay",
-            fetch_constituent_pages(client, endpoints[1], code)
-                .await
-                .with_context(|| format!("东财 push2（{primary:#}）与 push2delay 均请求失败"))?,
-        ),
-    };
-    Ok(Constituents {
-        source,
-        fetched_at: chrono::Utc::now().timestamp(),
-        rows,
-    })
+    let mut rows: Vec<Constituent> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut expected = 0;
+    let mut used_primary = false;
+    let mut used_delayed = false;
+    for page in 1..=60 {
+        let load_page = |url| {
+            let seen = &seen;
+            async move {
+                let (total, raw) = fetch_constituent_page(client, url, code, page).await?;
+                let total = expected.max(total);
+                let mut page_keys = HashSet::new();
+                let mut batch = Vec::new();
+                for raw_row in raw {
+                    let row = raw_row.into_constituent()?;
+                    let key = row.instrument.storage_key();
+                    if !seen.contains(&key) && page_keys.insert(key) {
+                        batch.push(row);
+                    }
+                }
+                ensure!(
+                    !batch.is_empty() || seen.len() >= total,
+                    "东财成分股分页不完整（{} / {total}）",
+                    seen.len()
+                );
+                Ok::<_, anyhow::Error>((total, batch, page_keys))
+            }
+        };
+        let (total, batch, page_keys) = match load_page(endpoints[0]).await {
+            Ok(batch) => {
+                used_primary = true;
+                batch
+            }
+            Err(primary) => {
+                let batch = load_page(endpoints[1]).await.with_context(|| {
+                    format!("东财成分股第 {page} 页 push2（{primary:#}）与 push2delay 均请求失败")
+                })?;
+                used_delayed = true;
+                batch
+            }
+        };
+        expected = total;
+        seen.extend(page_keys);
+        rows.extend(batch);
+        if rows.len() >= expected {
+            rows.sort_by(
+                |a, b| match (a.quote.net_inflow_yuan, b.quote.net_inflow_yuan) {
+                    (Some(l), Some(r)) => r.total_cmp(&l),
+                    _ => b
+                        .quote
+                        .net_inflow_yuan
+                        .is_some()
+                        .cmp(&a.quote.net_inflow_yuan.is_some()),
+                },
+            );
+            let source = match (used_primary, used_delayed) {
+                (true, true) => "mixed",
+                (false, true) => "push2delay",
+                _ => "push2",
+            };
+            return Ok(Constituents {
+                source,
+                fetched_at: chrono::Utc::now().timestamp(),
+                rows,
+            });
+        }
+    }
+    bail!("东财成分股超出分页范围")
 }
 
 #[derive(Deserialize)]
@@ -841,20 +870,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn constituent_host_fallback_paginates_and_preserves_missing_values_and_exact_keys() {
+    async fn constituent_fallback_keeps_primary_page_and_retries_only_the_failed_page() {
         let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = server.local_addr().unwrap();
         let handler = tokio::spawn(async move {
             for (route, page, status, body) in [
-                ("/push2", 1, "502 Bad Gateway", ""),
                 (
-                    "/push2delay",
+                    "/push2",
                     1,
                     "200 OK",
                     r#"{"rc":0,"data":{"total":3,"diff":[
                     {"f12":"600519","f13":1,"f14":"贵州茅台","f2":1472.36,"f62":"100000000","f184":4.5},
                     {"f12":"002241","f13":0,"f14":"歌尔股份","f2":"-","f3":"-","f62":"-"}]}}"#,
                 ),
+                ("/push2", 2, "502 Bad Gateway", ""),
                 (
                     "/push2delay",
                     2,
@@ -891,7 +920,7 @@ mod tests {
             .await
             .unwrap();
         handler.await.unwrap();
-        assert_eq!(payload.source, "push2delay");
+        assert_eq!(payload.source, "mixed");
         assert_eq!(
             payload
                 .rows

@@ -306,6 +306,12 @@ pub(crate) enum RefreshMode {
     Manual,
 }
 
+impl RefreshMode {
+    fn should_fetch(self, has_data: bool) -> bool {
+        self == Self::Manual || (self == Self::Initial && !has_data)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum ViewStatus {
@@ -313,8 +319,14 @@ enum ViewStatus {
     History,
     Closed,
     Preopen,
-    Readonly,
+    AfterClose,
     Unknown,
+}
+
+impl ViewStatus {
+    fn uses_today(self) -> bool {
+        matches!(self, Self::Live | Self::AfterClose)
+    }
 }
 
 #[derive(Serialize)]
@@ -346,6 +358,7 @@ impl Session {
 
     fn status(&self, start: u32) -> ViewStatus {
         match self.is_trading_day {
+            Some(true) if self.after_close() => ViewStatus::AfterClose,
             Some(true) if self.minute_of_day >= start => ViewStatus::Live,
             Some(true) => ViewStatus::Preopen,
             Some(false) => ViewStatus::Closed,
@@ -386,11 +399,11 @@ struct FeedState {
 }
 
 impl FeedState {
-    fn should_collect(&mut self, session: &Session, mode: RefreshMode, has_data: bool) -> bool {
+    fn should_collect(&mut self, session: &Session, mode: RefreshMode) -> bool {
         let key = (session.date, session.minute_of_day);
         let collect = match mode {
             RefreshMode::Read => false,
-            RefreshMode::Initial => self.last_attempt != Some(key) && !has_data,
+            RefreshMode::Initial => self.last_attempt != Some(key),
             RefreshMode::Manual => true,
         };
         if collect {
@@ -413,13 +426,20 @@ struct MarketState {
     readonly: Option<(NaiveDate, MarketSnapshot)>,
 }
 
+#[derive(Default)]
+struct Feed<T> {
+    // Only collectors need to serialize upstream I/O and writes.
+    collection: Mutex<()>,
+    state: Mutex<T>,
+}
+
 pub(crate) struct MarketBoard {
     path: PathBuf,
     pub(crate) client: Client,
     calendar: HolidayCache,
-    market: Mutex<MarketState>,
-    industry: Mutex<FeedState>,
-    concept: Mutex<FeedState>,
+    market: Feed<MarketState>,
+    industry: Feed<FeedState>,
+    concept: Feed<FeedState>,
 }
 
 impl MarketBoard {
@@ -428,9 +448,9 @@ impl MarketBoard {
             path,
             client,
             calendar: HolidayCache::new(),
-            market: Mutex::default(),
-            industry: Mutex::default(),
-            concept: Mutex::default(),
+            market: Feed::default(),
+            industry: Feed::default(),
+            concept: Feed::default(),
         }
     }
 
@@ -469,13 +489,13 @@ impl MarketBoard {
                             let session = &session;
                             let board = &self;
                             async move {
-                            if session.is_collecting(SECTOR_OPEN) {
-                                board.collect_sector(session, board_type, RefreshMode::Initial, false).await;
-                            }
+                                if session.is_collecting(SECTOR_OPEN) {
+                                    board.collect_sector(session, board_type, RefreshMode::Initial).await;
+                                }
                             }
                         };
                         tokio::join!(
-                            self.collect_market(&session, RefreshMode::Initial, false, true),
+                            self.collect_market(&session, RefreshMode::Initial, true),
                             sector(BoardType::Industry),
                             sector(BoardType::Concept),
                         );
@@ -523,15 +543,16 @@ impl MarketBoard {
         parse_snapshot(&bytes, Utc::now()).map_err(|e| format!("{e:#}"))
     }
 
-    async fn collect_market(
-        &self,
-        session: &Session,
-        mode: RefreshMode,
-        has_data: bool,
-        persist: bool,
-    ) {
-        let mut state = self.market.lock().await;
-        if !state.feed.should_collect(session, mode, has_data) {
+    async fn collect_market(&self, session: &Session, mode: RefreshMode, persist: bool) {
+        let _collection = self.market.collection.lock().await;
+        if !self
+            .market
+            .state
+            .lock()
+            .await
+            .feed
+            .should_collect(session, mode)
+        {
             return;
         }
         let result = match self.fetch_market().await {
@@ -556,14 +577,19 @@ impl MarketBoard {
                     Ok(())
                 })
                 .await
+                .map(|()| None)
             }
-            Ok(snapshot) => {
-                state.readonly = Some((session.date, snapshot));
-                Ok(())
-            }
+            Ok(snapshot) => Ok(Some((session.date, snapshot))),
             Err(error) => Err(error),
         };
-        state.feed.last_error = result.err().map(|error| (session.date, error));
+        let mut state = self.market.state.lock().await;
+        match result {
+            Ok(readonly) => {
+                state.readonly = readonly;
+                state.feed.last_error = None;
+            }
+            Err(error) => state.feed.last_error = Some((session.date, error)),
+        }
     }
 
     pub(crate) async fn market_refresh(
@@ -585,33 +611,28 @@ impl MarketBoard {
         let read =
             |date: String| with_database(self.path.clone(), move |conn| snapshots(conn, &date));
         let fallback = dates.iter().find(|date| *date <= &day);
-        let data_day = if status == ViewStatus::Live {
-            Some(&day)
-        } else {
-            fallback
-        };
-        let data = match data_day {
+        let uses_today = status.uses_today();
+        let data_day = if uses_today { Some(&day) } else { fallback };
+        let mut data = match data_day {
             Some(date) => read(date.clone()).await?,
             None => Vec::new(),
         };
-        if status == ViewStatus::Live || (mode == RefreshMode::Manual && dates.is_empty()) {
-            self.collect_market(&session, mode, !data.is_empty(), status == ViewStatus::Live)
-                .await;
+        let should_fetch = mode.should_fetch(!data.is_empty())
+            && (uses_today || (mode == RefreshMode::Manual && dates.is_empty()));
+        if should_fetch {
+            self.collect_market(&session, mode, uses_today).await;
+            if uses_today {
+                data = read(day.clone()).await?;
+            }
         }
-        let (mut status, mut data) = if status == ViewStatus::Live && mode != RefreshMode::Read {
-            (status, read(day.clone()).await?)
-        } else {
-            (status, data)
-        };
-        let state = self.market.lock().await;
+        let state = self.market.state.lock().await;
         let error = state.feed.error(session.date);
         if data.is_empty()
-            && status != ViewStatus::Live
+            && !uses_today
             && let Some((date, snapshot)) = &state.readonly
             && *date == session.date
         {
             data.push(snapshot.clone());
-            status = ViewStatus::Readonly;
         }
         drop(state);
         if data.is_empty()
@@ -620,8 +641,7 @@ impl MarketBoard {
         {
             data = read(other.clone()).await?;
         }
-        // A successful collection can create or prune selectable dates.
-        let dates = if status == ViewStatus::Live && mode != RefreshMode::Read {
+        let dates = if uses_today && should_fetch {
             self.market_dates().await?
         } else {
             dates
@@ -635,22 +655,17 @@ impl MarketBoard {
         })
     }
 
-    fn sector_feed(&self, board_type: BoardType) -> &Mutex<FeedState> {
+    fn sector_feed(&self, board_type: BoardType) -> &Feed<FeedState> {
         match board_type {
             BoardType::Industry => &self.industry,
             BoardType::Concept => &self.concept,
         }
     }
 
-    async fn collect_sector(
-        &self,
-        session: &Session,
-        board_type: BoardType,
-        mode: RefreshMode,
-        has_data: bool,
-    ) {
-        let mut feed = self.sector_feed(board_type).lock().await;
-        if !feed.should_collect(session, mode, has_data) {
+    async fn collect_sector(&self, session: &Session, board_type: BoardType, mode: RefreshMode) {
+        let feed = self.sector_feed(board_type);
+        let _collection = feed.collection.lock().await;
+        if !feed.state.lock().await.should_collect(session, mode) {
             return;
         }
         let result = match fund_flow::fetch_sectors(&self.client, board_type).await {
@@ -674,7 +689,7 @@ impl MarketBoard {
             }
             Err(error) => Err(format!("{error:#}")),
         };
-        feed.last_error = result.err().map(|error| (session.date, error));
+        feed.state.lock().await.last_error = result.err().map(|error| (session.date, error));
     }
 
     pub(crate) async fn sector_refresh(
@@ -694,18 +709,18 @@ impl MarketBoard {
             })
         };
         let (mut dates, mut data) = read(day.clone()).await?;
-        if status == ViewStatus::Live && mode != RefreshMode::Read {
-            self.collect_sector(&session, board_type, mode, data.is_some())
-                .await;
+        if status.uses_today() && mode.should_fetch(data.is_some()) {
+            self.collect_sector(&session, board_type, mode).await;
             (dates, data) = read(day.clone()).await?;
         }
         let error = self
             .sector_feed(board_type)
+            .state
             .lock()
             .await
             .error(session.date);
         if data.is_none()
-            && (status != ViewStatus::Live || error.is_some())
+            && (!status.uses_today() || error.is_some())
             && let Some(other) = dates.iter().find(|date| *date < &day)
         {
             (_, data) = read(other.clone()).await?;
@@ -852,12 +867,19 @@ mod tests {
             assert!(!Session::new(now, Some(false)).is_collecting(MARKET_COLLECTION_START));
         }
         let after_close = Session::new(shanghai(27, 16, 12, 0), Some(true));
+        assert!(matches!(
+            after_close.status(MARKET_OPEN),
+            ViewStatus::AfterClose
+        ));
         assert_eq!(after_close.minute(Some("15:01")), "15:01");
         assert_eq!(after_close.minute(Some("11:30")), "15:00");
+        assert!(!RefreshMode::Read.should_fetch(false));
+        assert!(!RefreshMode::Initial.should_fetch(true));
+        assert!(RefreshMode::Manual.should_fetch(true));
         let mut feed = FeedState::default();
-        assert!(feed.should_collect(&after_close, RefreshMode::Initial, false));
-        assert!(!feed.should_collect(&after_close, RefreshMode::Initial, false));
-        assert!(feed.should_collect(&after_close, RefreshMode::Manual, true));
+        assert!(feed.should_collect(&after_close, RefreshMode::Initial));
+        assert!(!feed.should_collect(&after_close, RefreshMode::Initial));
+        assert!(feed.should_collect(&after_close, RefreshMode::Manual));
     }
 
     #[tokio::test]
@@ -934,6 +956,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_reads_skip_collection_locks_and_label_after_close() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("stock.sqlite3");
+        let conn = watchlist::open(&path).unwrap();
+        save_snapshot(&conn, &replay(27, 10, 0, 0)).unwrap();
+        alerts::write_calendar_cache(&path, "CN", "2026-11-27", true, 9_999_999_999).unwrap();
+        let today = Utc::now().with_timezone(&Shanghai).date_naive().to_string();
+        alerts::write_calendar_cache(&path, "CN", &today, true, 9_999_999_999).unwrap();
+        let board = MarketBoard::new(path, fund_flow::client().unwrap());
+
+        let _market_collection = board.market.collection.lock().await;
+        let _sector_collection = board.industry.collection.lock().await;
+        for mode in [RefreshMode::Initial, RefreshMode::Read] {
+            let view = tokio::time::timeout(
+                Duration::from_secs(2),
+                board.market_refresh_at(mode, shanghai(27, 16, 0, 0)),
+            )
+            .await
+            .expect("reading a stored snapshot must not wait for collection")
+            .unwrap();
+            assert!(matches!(view.status, ViewStatus::AfterClose));
+            assert_eq!(view.data[0].snap_minute, "10:00");
+        }
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            board.sector_refresh(BoardType::Industry, RefreshMode::Read),
+        )
+        .await
+        .expect("reading the sector cache must not wait for collection")
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn readonly_sample_preserves_unconfirmed_calendar_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("stock.sqlite3");
+        watchlist::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO market_calendar_cache (market, trade_date, is_trading, expires_at, confirmed)
+                 VALUES ('CN','2026-11-27',1,9999999999,0)",
+                [],
+            )
+            .unwrap();
+        let now = shanghai(27, 10, 0, 0);
+        let board = MarketBoard::new(path, fund_flow::client().unwrap());
+        let point = parse_snapshot(CLS, now).unwrap();
+        board.market.state.lock().await.readonly =
+            Some((now.with_timezone(&Shanghai).date_naive(), point));
+
+        let view = board
+            .market_refresh_at(RefreshMode::Read, now)
+            .await
+            .unwrap();
+        assert!(matches!(view.status, ViewStatus::Unknown));
+        assert_eq!(view.is_trading_day, None);
+        assert!(view.data[0].trade_date.is_none());
+        assert!(view.dates.is_empty());
+    }
+
+    #[tokio::test]
     #[ignore = "read-only check against CLS"]
     async fn live_phase4a_market_snapshot() {
         let temp = tempfile::tempdir().unwrap();
@@ -952,11 +1035,8 @@ mod tests {
             .market_refresh_at(RefreshMode::Manual, weekend)
             .await
             .unwrap();
-        assert!(
-            matches!(manual.status, ViewStatus::Readonly),
-            "{:?}",
-            manual.error
-        );
+        assert!(matches!(manual.status, ViewStatus::Closed));
+        assert!(manual.error.is_none(), "{:?}", manual.error);
         let point = &manual.data[0];
         assert_eq!(point.indices.len(), 4);
         assert!(point.trade_date.is_none());

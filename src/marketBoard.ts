@@ -5,7 +5,7 @@ export type BoardType = "industry" | "concept";
 export type RefreshMode = "read" | "initial" | "manual";
 
 export type BoardView<T> = {
-  status: "live" | "history" | "closed" | "preopen" | "readonly" | "unknown";
+  status: "live" | "history" | "closed" | "preopen" | "afterClose" | "unknown";
   data: T;
   dates: string[];
   isTradingDay: boolean | null;
@@ -60,7 +60,7 @@ export type Constituent = {
   netInflowYuan: number | null;
   netInflowPercent: number | null;
 };
-export type Constituents = { source: "push2" | "push2delay"; fetchedAt: number; rows: Constituent[] };
+export type Constituents = { source: "push2" | "push2delay" | "mixed"; fetchedAt: number; rows: Constituent[] };
 
 export const STOCK_SORTS = [
   { id: "netamount", field: "totalNet", label: "总净流入", unit: "万元" },
