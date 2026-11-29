@@ -222,6 +222,24 @@ input:focus-visible {
   margin-left: auto;
 }
 
+.board-return {
+  flex: none;
+  padding: 4px 12px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--border);
+}
+
+.board-return button {
+  padding: 4px 6px;
+  border-radius: 4px;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.board-return button:hover {
+  background: #dceafb;
+}
+
 .search-form {
   display: flex;
   align-items: center;

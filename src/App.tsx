@@ -89,6 +89,7 @@ import {
 import "./App.css";
 
 const FundWorkbench = lazy(() => import("./components/FundWorkbench.tsx"));
+const MarketBoard = lazy(() => import("./components/MarketBoard.tsx"));
 
 const quantityFormat = new Intl.NumberFormat("zh-CN");
 const levelNames = ["一", "二", "三", "四", "五"];
@@ -214,8 +215,10 @@ function OrderBookPopover({
 }
 
 function App() {
-  const [mode, setMode] = useState<"stock" | "fund">("stock");
+  const [mode, setMode] = useState<"stock" | "fund" | "board">("stock");
   const [fundOpened, setFundOpened] = useState(false);
+  const [boardOpened, setBoardOpened] = useState(false);
+  const [boardContext, setBoardContext] = useState<string | null>(null);
   const fundSearchInputRef = useRef<HTMLInputElement>(null);
   const [workspaceReady, setWorkspaceReady] = useState(false);
   const [startupError, setStartupError] = useState("");
@@ -544,6 +547,7 @@ function App() {
         ? "none"
         : instrumentDefaultAdjust(target);
 
+      setBoardContext(null);
       setQuickIndexOverride(null);
       setActiveInstrument(target);
       setOrderbookOpen(false);
@@ -1552,6 +1556,7 @@ function App() {
 
   const staleErrorText = activeQuoteEntry?.staleError ?? (quote ? quoteError : "");
 
+  const headerSession = mode === "board" ? marketSessions?.cn : activeSession;
   const headerStatusText =
     chartView === "timeshare"
       ? timeshare.bundle
@@ -1579,11 +1584,15 @@ function App() {
         </div>
 
         <div className="workbench-mode" role="group" aria-label="工作台模式">
-          <button type="button" aria-pressed={mode === "stock"} onClick={() => setMode("stock")}>股票 · 指数 · ETF</button>
+          <button type="button" aria-pressed={mode === "stock"} onClick={() => setMode("stock")}>股票 · ETF</button>
           <button type="button" aria-pressed={mode === "fund"} onClick={() => {
             setFundOpened(true);
             setMode("fund");
           }}>基金</button>
+          <button type="button" aria-pressed={mode === "board"} onClick={() => {
+            setBoardOpened(true);
+            setMode("board");
+          }}>市场看板</button>
         </div>
         {mode === "stock" ? <div className="search-wrap" ref={searchWrapRef}>
           <form
@@ -1712,19 +1721,19 @@ function App() {
           ) : null}
         </div> : null}
 
-        <div className={`header-meta ${mode === "fund" ? "fund-header-meta" : ""}`}>
-          {activeInstrument && mode === "stock" ? (
+        <div className={`header-meta ${mode !== "stock" ? "fund-header-meta" : ""}`}>
+          {(activeInstrument && mode === "stock") || mode === "board" ? (
             <span
-              className={`header-session-pill ${activeSession?.phase ?? "closed"}`}
-              title={activeSession
-                ? `${activeSession.market} 交易所当地时间 ${activeSession.exchangeDate} ${activeSession.localTime} (${activeSession.timezoneAbbr})`
+              className={`header-session-pill ${headerSession?.phase ?? "closed"}`}
+              title={headerSession
+                ? `${headerSession.market} 交易所当地时间 ${headerSession.exchangeDate} ${headerSession.localTime} (${headerSession.timezoneAbbr})`
                 : "交易所时段未知"}
             >
               <span
-                className={`session-dot ${activeSession?.phase ?? "closed"}`}
+                className={`session-dot ${headerSession?.phase ?? "closed"}`}
                 aria-hidden="true"
               />
-              <span>{activeSession?.label ?? "交易时段未知"}</span>
+              <span>{headerSession?.label ?? "交易时段未知"}</span>
             </span>
           ) : null}
           <button
@@ -1990,6 +1999,11 @@ function App() {
 
         {/* Right Detail Area: Quote on Top + Max-Space K-Line Chart */}
         <section className="detail-area" aria-label="行情与 K 线主区">
+          {boardContext ? (
+            <div className="board-return">
+              <button type="button" onClick={() => setMode("board")}>← 返回 市场看板 · {boardContext}</button>
+            </div>
+          ) : null}
           {displayInstrument ? (
             <div className="detail-content">
               {/* Top Quote Region */}
@@ -2473,6 +2487,18 @@ function App() {
         <Activity mode={mode === "fund" ? "visible" : "hidden"}>
           <Suspense fallback={<main className="workbench" role="status">正在打开基金工作台…</main>}>
             <FundWorkbench searchInput={fundSearchInputRef} />
+          </Suspense>
+        </Activity>
+      ) : null}
+
+      {boardOpened ? (
+        <Activity mode={mode === "board" ? "visible" : "hidden"}>
+          <Suspense fallback={<main className="workbench" role="status">正在打开市场看板…</main>}>
+            <MarketBoard onOpenInstrument={(instrument, context) => {
+              selectInstrument(instrument);
+              setBoardContext(context);
+              setMode("stock");
+            }} />
           </Suspense>
         </Activity>
       ) : null}

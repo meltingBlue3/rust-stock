@@ -2,10 +2,12 @@ pub mod alerts;
 mod commands;
 pub mod eastmoney;
 mod fund;
+mod fund_flow;
 mod fund_kline;
 pub mod instrument;
 pub mod kline;
 pub mod kline_router;
+mod market_board;
 mod monitor;
 pub mod sina_kline;
 pub mod sina_quote;
@@ -78,6 +80,12 @@ pub fn run() {
                 .unwrap_or((0, None));
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let board = Arc::new(market_board::MarketBoard::new(
+                database_path.clone(),
+                fund_flow::client()?,
+            ));
+            app.manage(board.clone());
+            board.spawn(shutdown_rx.clone());
             let monitor_wake = Arc::new(Notify::new());
             let allow_exit = Arc::new(AtomicBool::new(false));
             let latest_alert_event = Arc::new(Mutex::new(initial_latest_event.clone()));
@@ -136,6 +144,16 @@ pub fn run() {
             commands::kline_page,
             commands::timeshare_series,
             commands::tick_transactions,
+            commands::market_snapshot_refresh,
+            commands::market_snapshot_by_date,
+            commands::market_snapshot_dates,
+            commands::market_snapshot_index,
+            commands::sector_fund_flow_refresh,
+            commands::sector_fund_flow_rank,
+            commands::sector_fund_flow_trend,
+            commands::sector_constituents,
+            commands::stock_money_rank,
+            commands::stock_money_trend,
             commands::search_funds,
             commands::fund_ranking,
             commands::fund_estimated_nav,

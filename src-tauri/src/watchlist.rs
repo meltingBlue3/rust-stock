@@ -1,4 +1,8 @@
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
@@ -27,30 +31,30 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version =
         transaction.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
-    match version {
-        0 => {
-            transaction.execute_batch(include_str!("../migrations/001_watchlist.sql"))?;
-            transaction.execute_batch(include_str!("../migrations/002_alerts.sql"))?;
-            transaction.execute_batch(include_str!(
-                "../migrations/003_phase3_market_expansion.sql"
-            ))?;
-        }
-        1 => {
-            transaction.execute_batch(include_str!("../migrations/002_alerts.sql"))?;
-            transaction.execute_batch(include_str!(
-                "../migrations/003_phase3_market_expansion.sql"
-            ))?;
-        }
-        2 => {
-            transaction.execute_batch(include_str!(
-                "../migrations/003_phase3_market_expansion.sql"
-            ))?;
-        }
-        3 => (),
-        other => bail!("当前应用无法读取版本为 {other} 的本地数据库"),
+    const MIGRATIONS: [&str; 4] = [
+        include_str!("../migrations/001_watchlist.sql"),
+        include_str!("../migrations/002_alerts.sql"),
+        include_str!("../migrations/003_phase3_market_expansion.sql"),
+        include_str!("../migrations/004_phase4a_market_board.sql"),
+    ];
+    if version as usize > MIGRATIONS.len() {
+        bail!("当前应用无法读取版本为 {version} 的本地数据库");
+    }
+    for migration in &MIGRATIONS[version as usize..] {
+        transaction.execute_batch(migration)?;
     }
     transaction.commit()?;
     Ok(connection)
+}
+
+pub(crate) async fn with_database<T: Send + 'static>(
+    path: PathBuf,
+    operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || operation(&mut open(&path)?))
+        .await
+        .map_err(|error| format!("本地数据库任务失败（{error}）。"))?
+        .map_err(|error| format!("无法读写本地数据库（{error:#}）。"))
 }
 
 pub(crate) fn list(connection: &Connection) -> Result<Vec<WatchItem>> {
@@ -126,7 +130,7 @@ mod tests {
             let version: u32 = connection
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 3);
+            assert_eq!(version, 4);
             assert!(list(&connection).unwrap().is_empty());
             update(&mut connection, |tx| add(tx, &SAMPLE, SAMPLE.name.as_ref())).unwrap();
             update(&mut connection, |tx| add(tx, &SAMPLE, SAMPLE.name.as_ref())).unwrap();
@@ -157,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_phase1_v1_and_phase2_v2_databases_to_v3_and_stores_multimarket_keys() {
+    fn upgrades_phase1_v1_and_phase2_v2_databases_to_v4_and_stores_multimarket_keys() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("stock.sqlite3");
         {
@@ -175,7 +179,7 @@ mod tests {
         let version: u32 = upgraded
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         let items = list(&upgraded).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].symbol, "002241");

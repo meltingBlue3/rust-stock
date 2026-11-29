@@ -3,7 +3,6 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
-use rusqlite::Connection;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Notify, watch};
@@ -14,16 +13,21 @@ use crate::{
         self, Fund, FundEstimate, FundValuation, RankingFundType, RankingMarket, RankingPage,
         RankingSort,
     },
+    fund_flow::{
+        self, BoardType, Constituents, SectorPoint, SectorRank, StockRank, StockSort,
+        StockTrendPoint,
+    },
     fund_kline::{self, FundPeriod, FundSeries, HistoryPage},
     instrument::{Instrument, SAMPLE},
     kline::{KlineCutoff, KlinePeriod, resolve_effective_adjust},
     kline_router::KlineRouter,
+    market_board::{self, BoardView, MarketBoard, MarketSnapshot, RefreshMode},
     tdx_mac::{self, Adjust, DailyKLinePage},
     tencent::{self, Quote},
     ticks::{TickBundle, TickRouter},
     timeshare::{TimeshareBundle, TimeshareQuoteHint, TimeshareRouter},
     tray,
-    watchlist::{self, WatchItem},
+    watchlist::{self, WatchItem, with_database},
 };
 
 pub(crate) struct AppState {
@@ -37,6 +41,96 @@ pub(crate) struct AppState {
     pub monitor_wake: Arc<Notify>,
     pub allow_exit: Arc<AtomicBool>,
     pub latest_alert_event: Arc<Mutex<Option<AlertEvent>>>,
+}
+
+#[tauri::command]
+pub(crate) async fn market_snapshot_refresh(
+    mode: RefreshMode,
+    board: State<'_, Arc<MarketBoard>>,
+) -> Result<BoardView<Vec<MarketSnapshot>>, String> {
+    board.market_refresh(mode).await
+}
+
+#[tauri::command]
+pub(crate) async fn market_snapshot_by_date(
+    date: String,
+    board: State<'_, Arc<MarketBoard>>,
+) -> Result<BoardView<Vec<MarketSnapshot>>, String> {
+    board.market_by_date(date).await
+}
+
+#[tauri::command]
+pub(crate) async fn market_snapshot_dates(
+    board: State<'_, Arc<MarketBoard>>,
+) -> Result<Vec<String>, String> {
+    board.market_dates().await
+}
+
+#[tauri::command]
+pub(crate) async fn sector_fund_flow_refresh(
+    board_type: BoardType,
+    mode: RefreshMode,
+    board: State<'_, Arc<MarketBoard>>,
+) -> Result<BoardView<Option<SectorRank>>, String> {
+    board.sector_refresh(board_type, mode).await
+}
+
+#[tauri::command]
+pub(crate) async fn sector_fund_flow_rank(
+    board_type: BoardType,
+    date: String,
+    board: State<'_, Arc<MarketBoard>>,
+) -> Result<BoardView<Option<SectorRank>>, String> {
+    board.sector_rank(board_type, date).await
+}
+
+#[tauri::command]
+pub(crate) async fn sector_fund_flow_trend(
+    board_type: BoardType,
+    date: String,
+    codes: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<SectorPoint>, String> {
+    market_board::parse_date(&date)?;
+    with_database(state.database_path.clone(), move |conn| {
+        fund_flow::sector_trend(conn, board_type, &date, &codes)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn sector_constituents(
+    code: String,
+    board: State<'_, Arc<MarketBoard>>,
+) -> Result<Constituents, String> {
+    fund_flow::constituents(&board.client, &code)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub(crate) async fn stock_money_rank(
+    sort: StockSort,
+    board: State<'_, Arc<MarketBoard>>,
+) -> Result<StockRank, String> {
+    fund_flow::stock_rank(&board.client, sort)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub(crate) async fn stock_money_trend(
+    input: String,
+    board: State<'_, Arc<MarketBoard>>,
+) -> Result<Vec<StockTrendPoint>, String> {
+    fund_flow::stock_trend(&board.client, &input)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub(crate) fn market_snapshot_index(code: String) -> Result<Instrument, String> {
+    market_board::index_instrument(&code).ok_or_else(|| format!("无法识别指数 {code}"))
 }
 
 #[derive(Serialize)]
@@ -53,19 +147,6 @@ pub(crate) struct Workspace {
 pub(crate) struct FollowResult {
     quote: Quote,
     watchlist: Vec<WatchItem>,
-}
-
-async fn with_database<T: Send + 'static>(
-    path: PathBuf,
-    operation: impl FnOnce(&mut Connection) -> anyhow::Result<T> + Send + 'static,
-) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut connection = watchlist::open(&path)?;
-        operation(&mut connection)
-    })
-    .await
-    .map_err(|error| format!("本地数据库任务失败（{error}）。"))?
-    .map_err(|error| format!("无法读写本地数据库（{error:#}）。"))
 }
 
 struct KlineBefore<'a> {

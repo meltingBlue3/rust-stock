@@ -424,6 +424,23 @@ fn resolve_explicit_market_symbol(market: &str, symbol: &str) -> Option<Instrume
                 "场内ETF/LOF",
             ))
         }
+        "SH" | "SZ" if norm_sym.len() == 6 && norm_sym.bytes().all(|b| b.is_ascii_digit()) => {
+            // Live lists can contain listings newer than the installed instrument catalog.
+            let (market, currency) = match (norm_mkt, &norm_sym[..3]) {
+                ("SH", "600" | "601" | "603" | "605" | "688" | "689") => ("SH", "CNY"),
+                ("SZ", "000" | "001" | "002" | "003" | "300" | "301" | "302") => ("SZ", "CNY"),
+                ("SH", "900") => ("SH", "USD"),
+                ("SZ", "200") => ("SZ", "HKD"),
+                _ => return None,
+            };
+            let name = format!("{market} {norm_sym}");
+            let mut instrument = make_dynamic_instrument(market, "stock", norm_sym, name, "");
+            instrument.currency = currency;
+            if currency != "CNY" {
+                instrument.price_decimals = 3;
+            }
+            Some(instrument)
+        }
         "BJ" if is_bj_stock_code(&norm_sym) => {
             let name = format!("北交所 {norm_sym}");
             Some(make_dynamic_instrument(

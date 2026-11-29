@@ -452,7 +452,14 @@ pub fn build_all_market_sessions(
 /// Caches CN (`timor.tech`), HK (`100.HSI`), and US (`fincalapi.com` NYSE) holiday status
 /// in memory and in SQLite `market_calendar_cache`, failing open to weekday-only when offline.
 pub struct HolidayCache {
-    cached: Mutex<HashMap<(MarketSessionKind, String), (bool, i64)>>,
+    cached: Mutex<HashMap<(MarketSessionKind, String), CalendarEntry>>,
+}
+
+#[derive(Clone, Copy)]
+struct CalendarEntry {
+    is_holiday: bool,
+    confirmed: bool,
+    expires_at: i64,
 }
 
 impl HolidayCache {
@@ -469,31 +476,59 @@ impl HolidayCache {
         kind: MarketSessionKind,
         now_utc: DateTime<Utc>,
     ) -> bool {
-        let local = now_utc.with_timezone(&kind.timezone());
+        self.market_holiday(
+            client,
+            db_path,
+            kind,
+            now_utc.with_timezone(&kind.timezone()).date_naive(),
+            true,
+        )
+        .await
+        .unwrap_or(false)
+    }
+
+    pub(crate) async fn market_holiday(
+        &self,
+        client: &reqwest::Client,
+        db_path: Option<&Path>,
+        kind: MarketSessionKind,
+        local: NaiveDate,
+        persist: bool,
+    ) -> Option<bool> {
         if matches!(local.weekday(), Weekday::Sat | Weekday::Sun) {
-            return true;
+            return Some(true);
         }
         let date_key = local.format("%Y-%m-%d").to_string();
-        let now_ts = now_utc.timestamp();
+        let now = Utc::now();
+        let now_ts = now.timestamp();
+        let historical = !persist && local < now.with_timezone(&kind.timezone()).date_naive();
+        let key = (kind, date_key.clone());
 
         if let Ok(guard) = self.cached.lock()
-            && let Some(&(is_holiday, expires_at)) = guard.get(&(kind, date_key.clone()))
-            && expires_at > now_ts
+            && let Some(entry) = guard.get(&key)
+            && (entry.expires_at > now_ts || (historical && entry.confirmed))
         {
-            return is_holiday;
+            return entry.confirmed.then_some(entry.is_holiday);
         }
 
-        if let Some(path) = db_path
-            && let Some(is_trading) = read_calendar_cache(path, kind.as_str(), &date_key, now_ts)
-        {
-            let is_holiday = !is_trading;
-            if let Ok(mut guard) = self.cached.lock() {
-                guard.insert(
-                    (kind, date_key),
-                    (is_holiday, now_ts + CALENDAR_FALLBACK_TTL_SECS),
-                );
+        if let Some(path) = db_path {
+            let cached_date = date_key.clone();
+            if let Ok(Some(entry)) = watchlist::with_database(path.to_owned(), move |conn| {
+                Ok(read_calendar_entry(
+                    conn,
+                    kind.as_str(),
+                    &cached_date,
+                    now_ts,
+                    historical,
+                ))
+            })
+            .await
+            {
+                if let Ok(mut guard) = self.cached.lock() {
+                    guard.insert(key, entry);
+                }
+                return entry.confirmed.then_some(entry.is_holiday);
             }
-            return is_holiday;
         }
 
         let (is_holiday, confirmed) = match kind {
@@ -507,15 +542,24 @@ impl HolidayCache {
         } else {
             CALENDAR_FALLBACK_TTL_SECS
         };
-        let expires_at = now_ts + ttl;
+        let entry = CalendarEntry {
+            is_holiday,
+            confirmed,
+            expires_at: now_ts + ttl,
+        };
 
         if let Ok(mut guard) = self.cached.lock() {
-            guard.insert((kind, date_key.clone()), (is_holiday, expires_at));
+            guard.insert(key, entry);
         }
-        if let Some(path) = db_path {
-            let _ = write_calendar_cache(path, kind.as_str(), &date_key, !is_holiday, expires_at);
+        if let Some(path) = db_path
+            && persist
+        {
+            let _ = watchlist::with_database(path.to_owned(), move |conn| {
+                write_calendar_entry(conn, kind.as_str(), &date_key, entry)
+            })
+            .await;
         }
-        is_holiday
+        confirmed.then_some(is_holiday)
     }
 
     pub async fn resolve_all_holidays(
@@ -543,24 +587,45 @@ impl Default for HolidayCache {
     }
 }
 
+fn read_calendar_entry(
+    conn: &Connection,
+    market: &str,
+    trade_date: &str,
+    now_ts: i64,
+    historical: bool,
+) -> Option<CalendarEntry> {
+    conn.query_row(
+        "SELECT is_trading, expires_at, confirmed FROM market_calendar_cache
+         WHERE market = ?1 AND trade_date = ?2 AND (expires_at > ?3 OR (?4 AND confirmed))",
+        params![market, trade_date, now_ts, historical],
+        |r| {
+            Ok(CalendarEntry {
+                is_holiday: !r.get::<_, bool>(0)?,
+                expires_at: r.get(1)?,
+                confirmed: r.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+#[cfg(test)]
 fn read_calendar_cache(
     db_path: &Path,
     market: &str,
     trade_date: &str,
     now_ts: i64,
 ) -> Option<bool> {
-    let conn = watchlist::open(db_path).ok()?;
-    let row: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT is_trading, expires_at FROM market_calendar_cache
-             WHERE market = ?1 AND trade_date = ?2",
-            params![market, trade_date],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .ok()
-        .flatten();
-    row.and_then(|(is_trading, expires_at)| (expires_at > now_ts).then_some(is_trading != 0))
+    read_calendar_entry(
+        &watchlist::open(db_path).ok()?,
+        market,
+        trade_date,
+        now_ts,
+        false,
+    )
+    .map(|entry| !entry.is_holiday)
 }
 
 pub(crate) fn cached_market_holidays(
@@ -591,16 +656,41 @@ pub fn write_calendar_cache(
     is_trading: bool,
     expires_at: i64,
 ) -> Result<()> {
-    let mut conn = watchlist::open(db_path)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
-        "INSERT INTO market_calendar_cache (market, trade_date, is_trading, expires_at)
-         VALUES (?1, ?2, ?3, ?4)
+    write_calendar_entry(
+        &watchlist::open(db_path)?,
+        market,
+        trade_date,
+        CalendarEntry {
+            is_holiday: !is_trading,
+            confirmed: true,
+            expires_at,
+        },
+    )
+}
+
+fn write_calendar_entry(
+    conn: &Connection,
+    market: &str,
+    trade_date: &str,
+    entry: CalendarEntry,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO market_calendar_cache (market, trade_date, is_trading, expires_at, confirmed)
+         VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(market, trade_date) DO UPDATE
-         SET is_trading = excluded.is_trading, expires_at = excluded.expires_at",
-        params![market, trade_date, i64::from(is_trading), expires_at],
+         SET is_trading = excluded.is_trading, expires_at = excluded.expires_at,
+             confirmed = excluded.confirmed
+         WHERE excluded.confirmed OR NOT market_calendar_cache.confirmed
+            OR market_calendar_cache.expires_at <= ?6",
+        params![
+            market,
+            trade_date,
+            !entry.is_holiday,
+            entry.expires_at,
+            entry.confirmed,
+            Utc::now().timestamp()
+        ],
     )?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -614,10 +704,11 @@ async fn probe_cn_holiday(client: &reqwest::Client, date_key: &str) -> (bool, bo
                         .get("type")
                         .and_then(|t| t.get("type"))
                         .and_then(serde_json::Value::as_i64);
-                    if let Some(t) = day_type {
-                        return (matches!(t, 1 | 2), true);
+                    match day_type {
+                        Some(1 | 2) => (true, true),
+                        Some(0 | 3) => (false, true),
+                        _ => (false, false),
                     }
-                    (false, false)
                 }
                 Err(_) => (false, false),
             },
