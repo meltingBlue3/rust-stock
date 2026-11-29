@@ -1,0 +1,3033 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Rust Stock · Phase 4B UI Design 原型</title>
+<style>
+  :root {
+    --font-sans: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
+
+    --shell-bg: #0c1724;
+    --shell-surface: #142437;
+    --shell-border: #253b55;
+    --shell-text: #dce8f6;
+    --shell-muted: #8fa8c4;
+
+    --header-bg: #12243a;
+    --header-surface: #1e3550;
+    --header-border: #304b69;
+    --header-text: #f3f7fc;
+    --header-muted: #a6bdd6;
+
+    --canvas-bg: #eef2f7;
+    --panel-bg: #ffffff;
+    --panel-subtle: #f7f9fc;
+    --panel-hover: #f2f6fb;
+    --panel-active: #eaf2fc;
+
+    --border: #d8e1eb;
+    --border-soft: #e8eef4;
+    --text: #152536;
+    --text-secondary: #4c6075;
+    --text-muted: #728599;
+
+    --accent: #1756a5;
+    --accent-hover: #124587;
+    --accent-soft: #edf4fc;
+    --accent-border: #bfd6f0;
+
+    /* A-share Red-Up / Green-Down */
+    --up: #c82534;
+    --up-soft: #fdf1f2;
+    --up-border: #f5c2c7;
+
+    --down: #077b52;
+    --down-soft: #edf9f4;
+    --down-border: #b5e7d3;
+
+    --flat: #54667a;
+    --flat-soft: #f1f4f8;
+
+    --warn-text: #9a5204;
+    --warn-bg: #fff8eb;
+    --warn-border: #f2cf8d;
+    --warn-dot: #d97706;
+
+    --ok-text: #0f6b47;
+    --ok-bg: #ecf9f3;
+    --ok-border: #b3e5cf;
+
+    --purple-text: #6b349a;
+    --purple-bg: #f3edf9;
+    --purple-border: #decbf2;
+    --teal-text: #0e6973;
+    --teal-bg: #e9f7f8;
+    --teal-border: #b5e3e8;
+    --amber-text: #92400e;
+    --amber-bg: #fef3c7;
+    --orange-text: #c2410c;
+    --orange-bg: #fff7ed;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    font-family: var(--font-sans); font-size: 13px;
+    color: var(--text); background: var(--canvas-bg);
+    -webkit-font-smoothing: antialiased;
+  }
+  h1, h2, h3, h4, p, ul, dl, dd { margin: 0; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: none; background: none; padding: 0; }
+  button:disabled { cursor: not-allowed; opacity: 0.48; }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+    outline: 2px solid #3b82f6; outline-offset: 1px;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .num { font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .up { color: var(--up); }
+  .down { color: var(--down); }
+  .flat { color: var(--flat); }
+
+  /* ================= PROTOTYPE SHELL NAV ================= */
+  .design-nav {
+    position: sticky; top: 0; z-index: 90;
+    background: var(--shell-bg); color: var(--shell-text);
+    border-bottom: 1px solid #1d3149; padding: 0 16px; height: 46px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .design-brand { display: flex; align-items: center; gap: 9px; white-space: nowrap; }
+  .design-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #38bdf8; box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22);
+  }
+  .design-title { font-size: 13.5px; font-weight: 700; color: #fff; }
+  .design-sub {
+    font-size: 11.5px; color: var(--shell-muted);
+    padding-left: 9px; border-left: 1px solid #28405c;
+  }
+  .design-tabs {
+    display: flex; align-items: center; gap: 3px;
+    background: var(--shell-surface); border: 1px solid var(--shell-border);
+    border-radius: 7px; padding: 3px;
+  }
+  .design-tab {
+    padding: 4px 12px; border-radius: 5px; font-size: 12px; font-weight: 500;
+    color: #adc3dc; white-space: nowrap; transition: background 0.12s, color 0.12s;
+  }
+  .design-tab:hover { color: #fff; background: rgba(255,255,255,0.06); }
+  .design-tab.active { background: #1f5596; color: #fff; font-weight: 600; }
+  .design-meta { display: flex; align-items: center; gap: 6px; font-size: 11px; white-space: nowrap; }
+  .meta-pill {
+    padding: 2px 8px; border-radius: 4px;
+    background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12);
+    color: #c8dcf2;
+  }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  /* ================= PROTOTYPE STAGE & CONTROLS ================= */
+  .proto-stage-wrap {
+    padding: 10px 16px 20px; display: flex; flex-direction: column; gap: 10px;
+    min-height: calc(100vh - 46px);
+    background: radial-gradient(circle at 1px 1px, rgba(18, 36, 58, 0.08) 1px, transparent 0);
+    background-size: 20px 20px; background-color: #dce4ee;
+  }
+  .proto-control-bar {
+    background: #102033; color: #d7e4f3; border: 1px solid #243b55; border-radius: 7px;
+    padding: 6px 12px; display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap; font-size: 12px;
+  }
+  .proto-ctrl-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .proto-label { color: #8da8c6; font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+  .sim-seg {
+    display: inline-flex; background: #182b42; border: 1px solid #2c4564;
+    border-radius: 5px; padding: 2px; gap: 2px; flex-wrap: wrap;
+  }
+  .sim-seg button {
+    padding: 3px 9px; border-radius: 3px; font-size: 11.5px; color: #a8c0da; white-space: nowrap;
+  }
+  .sim-seg button:hover { color: #fff; background: rgba(255,255,255,0.07); }
+  .sim-seg button.active { background: #265c9c; color: #fff; font-weight: 600; }
+  .sim-seg button.warn-active { background: #9a5204; color: #fffbeb; font-weight: 600; }
+  .sim-seg button.muted-active { background: #475569; color: #f8fafc; font-weight: 600; }
+  .proto-toast-btn {
+    padding: 4px 10px; border-radius: 5px; font-size: 11.5px; font-weight: 600;
+    background: #234973; color: #eef5ff; border: 1px solid #3c6da1; white-space: nowrap;
+  }
+  .proto-toast-btn:hover { background: #2c5b8f; }
+
+  .app-viewport-host { display: flex; justify-content: center; width: 100%; overflow-x: auto; }
+  .app-window {
+    width: 1440px; max-width: 100%; height: min(860px, calc(100vh - 114px)); min-height: 660px;
+    background: var(--canvas-bg); border-radius: 8px; overflow: hidden;
+    display: flex; flex-direction: column; position: relative;
+    box-shadow: 0 16px 44px rgba(15, 29, 46, 0.22), 0 0 0 1px rgba(15, 29, 46, 0.16);
+    transition: width 0.18s ease, height 0.18s ease;
+  }
+  .app-window.vp-1280 { width: 1280px; max-width: 100%; height: 720px; min-height: 720px; }
+  .app-window.vp-fluid { width: 100%; height: calc(100vh - 114px); }
+
+  /* ================= APP TOP HEADER (48px #12243a) ================= */
+  .app-header {
+    height: 48px; flex: 0 0 48px; background: var(--header-bg); color: var(--header-text);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 0 14px; border-bottom: 1px solid #0b1726; user-select: none; z-index: 30;
+  }
+  .brand { display: flex; align-items: center; gap: 9px; flex: 0 0 auto; }
+  .brand-mark {
+    width: 24px; height: 24px; border-radius: 5px; background: #245b9d;
+    display: inline-flex; align-items: flex-end; justify-content: center;
+    gap: 2.5px; padding: 5px 4px; box-shadow: inset 0 1px 0 rgba(255,255,255,0.16);
+  }
+  .brand-mark i { display: block; width: 3px; border-radius: 1px; background: #eef5ff; }
+  .brand-mark i:nth-child(1) { height: 6px; }
+  .brand-mark i:nth-child(2) { height: 10px; }
+  .brand-mark i:nth-child(3) { height: 13px; }
+  .brand-name { font-size: 14.5px; font-weight: 700; color: #fff; white-space: nowrap; }
+
+  .workbench-mode {
+    display: inline-flex; flex: 0 0 auto; gap: 2px; padding: 2px;
+    background: var(--header-surface); border: 1px solid var(--header-border); border-radius: 6px;
+  }
+  .workbench-mode button {
+    padding: 4px 10px; border-radius: 4px; font-size: 12px; font-weight: 500;
+    color: var(--header-muted); white-space: nowrap; display: inline-flex; align-items: center; gap: 5px;
+  }
+  .workbench-mode button:hover { background: rgba(41, 77, 116, 0.65); color: var(--header-text); }
+  .workbench-mode button[aria-pressed="true"] {
+    background: #295992; color: #fff; font-weight: 600;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.12);
+  }
+  .nav-live-dot { width: 6px; height: 6px; border-radius: 50%; background: #34d399; display: inline-block; }
+  .nav-live-dot.warn { background: #fbbf24; }
+  .nav-live-dot.off { background: #64748b; }
+
+  .header-search {
+    display: flex; align-items: center; gap: 7px; flex: 0 1 320px; width: min(320px, 28vw);
+  }
+  .search-box {
+    flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px;
+    height: 30px; padding: 0 8px 0 10px;
+    background: var(--header-surface); border: 1px solid var(--header-border); border-radius: 6px;
+  }
+  .search-box input {
+    flex: 1; min-width: 0; border: none; background: transparent;
+    color: #f6faff; font-size: 12px; outline: none;
+  }
+  .search-box input::placeholder { color: #8ea8c6; }
+  .search-kbd {
+    font-family: var(--font-mono); font-size: 10px; color: #8ea8c6;
+    background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 3px; padding: 1px 5px;
+  }
+  .header-right { display: flex; align-items: center; gap: 7px; flex: 0 0 auto; margin-left: auto; }
+  .header-pill {
+    font-size: 11.5px; color: #cfe0f4; background: rgba(255,255,255,0.07);
+    border: 1px solid rgba(255,255,255,0.15); border-radius: 4px; padding: 3px 8px;
+    display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+  }
+  .header-pill.clickable:hover { background: rgba(255,255,255,0.14); color: #fff; }
+  .session-dot { width: 6px; height: 6px; border-radius: 50%; background: #34d399; }
+  .session-dot.warn { background: #fbbf24; }
+  .session-dot.off { background: #94a3b8; }
+
+  /* ================= COMMON WORKBENCH PATTERNS (PHASE 4A COMPAT) ================= */
+  .app-main { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; overflow: hidden; }
+  .mb-tabs {
+    display: flex; flex: none; align-items: center; gap: 20px; padding: 0 16px;
+    background: #fff; border-bottom: 1px solid var(--border); overflow-x: auto;
+  }
+  .mb-tabs button {
+    flex: none; padding: 10px 2px 8px; color: var(--text-secondary);
+    border-bottom: 3px solid transparent; font-weight: 600; font-size: 13px;
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  }
+  .mb-tabs button:hover { color: var(--text); }
+  .mb-tabs button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+  .mb-tab-sep { width: 1px; height: 15px; background: var(--border); flex: none; margin: 0 -4px; }
+  .tab-count {
+    font-size: 10.5px; font-weight: 600; padding: 0 5px; border-radius: 9px;
+    background: #eef2f7; color: var(--text-secondary); line-height: 16px;
+  }
+  .mb-tabs button[aria-pressed="true"] .tab-count { background: var(--accent-soft); color: var(--accent); }
+
+  .mb-toolbar {
+    flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 7px 10px;
+    min-height: 44px; padding: 7px 16px; background: var(--panel-subtle);
+    border-bottom: 1px solid var(--border);
+  }
+  .mb-toolbar-right { margin-left: auto; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+
+  .mb-buttons {
+    display: inline-flex; padding: 2px; gap: 2px;
+    border: 1px solid var(--border); border-radius: 6px; background: #edf2f8;
+  }
+  .mb-buttons button {
+    padding: 3px 9px; border-radius: 4px; font-size: 12px; color: var(--text-secondary); white-space: nowrap;
+  }
+  .mb-buttons button:hover { color: var(--accent); background: rgba(255,255,255,0.65); }
+  .mb-buttons button[aria-pressed="true"] {
+    background: #fff; color: var(--accent); box-shadow: 0 1px 3px rgba(35,63,96,0.14); font-weight: 600;
+  }
+
+  .mb-action, .mb-input {
+    height: 28px; border: 1px solid var(--border); border-radius: 5px;
+    color: var(--text-secondary); background: #fff; padding: 0 9px; font-size: 12px;
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .mb-action { white-space: nowrap; font-weight: 500; }
+  .mb-action:hover:enabled { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+  .mb-action.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); font-weight: 600; }
+  .mb-action.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .mb-action.primary:hover:enabled { background: var(--accent-hover); color: #fff; }
+  .mb-action.danger { color: var(--up); border-color: var(--up-border); background: var(--up-soft); }
+  .mb-input { color: var(--text); outline: none; }
+  .mb-input:focus { border-color: var(--accent); }
+
+  .mb-provenance {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+    border: 1px solid var(--border); border-radius: 16px; background: #eaf0f8;
+    color: #38526f; font-size: 11.5px; white-space: nowrap;
+  }
+  .mb-provenance i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+  .mb-provenance.live { color: var(--ok-text); background: var(--ok-bg); border-color: var(--ok-border); }
+  .mb-provenance.warning { color: var(--warn-text); background: var(--warn-bg); border-color: var(--warn-border); }
+  .mb-provenance.info { color: var(--accent); background: var(--accent-soft); border-color: var(--accent-border); }
+
+  .mb-body {
+    flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column;
+    gap: 10px; padding: 10px 16px 16px;
+  }
+  .mb-card {
+    background: #fff; border: 1px solid var(--border); border-radius: 7px; overflow: hidden;
+    display: flex; flex-direction: column; min-width: 0; flex: none;
+  }
+  .mb-card-head {
+    min-height: 36px; padding: 6px 12px; border-bottom: 1px solid var(--border-soft);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    background: #fbfcfe;
+  }
+  .mb-card-head h3 { font-size: 13px; font-weight: 650; display: inline-flex; align-items: center; gap: 7px; }
+  .mb-card-meta { font-size: 11.5px; color: var(--text-secondary); }
+
+  /* ================= SEMANTIC TAGS & BADGES ================= */
+  .tag {
+    display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px;
+    border-radius: 3px; font-size: 11px; font-weight: 600; white-space: nowrap; line-height: 16px;
+  }
+  .tag-sh { background: var(--purple-bg); color: var(--purple-text); }
+  .tag-sz { background: var(--accent-soft); color: var(--accent); }
+  .tag-bj { background: var(--amber-bg); color: var(--amber-text); }
+  .tag-up, .tag-bull, .tag-hotmoney, .tag-risk { background: var(--up-soft); color: var(--up); border: 1px solid var(--up-border); }
+  .tag-down, .tag-bear { background: var(--down-soft); color: var(--down); border: 1px solid var(--down-border); }
+  .tag-warn, .tag-retail, .tag-corp { background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-border); }
+  .tag-info, .tag-inst { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
+  .tag-north { background: var(--purple-bg); color: var(--purple-text); border: 1px solid var(--purple-border); }
+  .tag-quant { background: var(--teal-bg); color: var(--teal-text); border: 1px solid var(--teal-border); }
+  .tag-gray, .tag-neutral { background: var(--flat-soft); color: var(--text-secondary); border: 1px solid var(--border-soft); }
+  .tag-ok { background: var(--ok-bg); color: var(--ok-text); border: 1px solid var(--ok-border); }
+  .tag-board-yi { background: #c82534; color: #fff; }
+  .tag-board-t { background: #d97706; color: #fff; }
+  .tag-board-zi { background: #1756a5; color: #fff; }
+  .tag-board-lan { background: #ea580c; color: #fff; }
+  .tag-board-zha { background: #64748b; color: #fff; }
+
+  .stock-link {
+    font-weight: 600; color: var(--accent); cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+  }
+  .stock-link:hover { text-decoration: underline; }
+  .inline-act {
+    padding: 2px 6px; border-radius: 3px; font-size: 11.5px; color: var(--accent);
+    background: transparent; border: 1px solid transparent; white-space: nowrap;
+  }
+  .inline-act:hover { background: var(--accent-soft); border-color: var(--accent-border); }
+
+  /* ================= TABLES ================= */
+  .mb-table-wrap { overflow: auto; width: 100%; }
+  .mb-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  .mb-table thead th {
+    background: var(--panel-subtle); color: var(--text-secondary); font-weight: 600; font-size: 11.5px;
+    padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap;
+    position: sticky; top: 0; z-index: 2;
+  }
+  .mb-table td {
+    padding: 7px 10px; border-bottom: 1px solid var(--border-soft); text-align: right; vertical-align: middle;
+  }
+  .mb-table th.left, .mb-table td.left { text-align: left; }
+  .mb-table tbody tr:hover { background: var(--panel-hover); }
+  .mb-table tbody tr.clickable { cursor: pointer; }
+  .cell-ellipsis { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+  .cell-sub { font-size: 11px; color: var(--text-muted); margin-top: 1px; }
+
+  /* ================= BANNERS, EMPTY, LOADING ================= */
+  .mb-warning-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-border);
+    border-radius: 6px; padding: 7px 12px; font-size: 12px; flex: none;
+  }
+  .mb-info-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border);
+    border-radius: 6px; padding: 6px 12px; font-size: 12px; flex: none;
+  }
+  .state-empty-card {
+    margin: 34px auto; width: min(560px, 100%); background: #fff; border: 1px solid var(--border);
+    border-radius: 8px; padding: 28px 24px; text-align: center; display: flex; flex-direction: column;
+    align-items: center; gap: 10px;
+  }
+  .state-empty-icon {
+    width: 40px; height: 40px; border-radius: 50%; background: var(--panel-subtle);
+    border: 1px solid var(--border); display: flex; align-items: center; justify-content: center;
+    font-size: 18px; color: var(--text-secondary);
+  }
+  .state-empty-card h3 { font-size: 15px; font-weight: 650; }
+  .state-empty-card p { font-size: 12.5px; color: var(--text-secondary); line-height: 1.55; max-width: 440px; }
+  .state-empty-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin-top: 4px; }
+
+  .skeleton-grid { display: flex; flex-direction: column; gap: 10px; padding: 4px 0; }
+  .skel-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .skel-box {
+    height: 74px; border-radius: 7px; border: 1px solid var(--border);
+    background: linear-gradient(90deg, #f4f7fb 25%, #e9eff7 50%, #f4f7fb 75%);
+    background-size: 200% 100%; animation: shimmer 1.4s infinite;
+  }
+  .skel-list {
+    height: 280px; border-radius: 7px; border: 1px solid var(--border); padding: 14px; background: #fff;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .skel-line {
+    height: 14px; border-radius: 4px;
+    background: linear-gradient(90deg, #f2f5fa 25%, #e6edf6 50%, #f2f5fa 75%);
+    background-size: 200% 100%; animation: shimmer 1.4s infinite;
+  }
+  @keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+
+  /* ================= VIEW 1: WIRE & BLOOMBERG ================= */
+  .wire-split { display: grid; grid-template-columns: minmax(0, 1.58fr) minmax(0, 1fr); gap: 10px; flex: 1; min-height: 0; }
+  .wire-split.single { grid-template-columns: 1fr; }
+  .wire-col { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .wire-scroll { flex: 1; min-height: 0; overflow: auto; }
+  .wire-date-divider {
+    display: flex; align-items: center; gap: 10px; padding: 6px 14px;
+    background: #f4f7fb; border-bottom: 1px solid var(--border-soft);
+    font-size: 11px; font-weight: 600; color: var(--text-muted);
+  }
+  .wire-date-divider::before, .wire-date-divider::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+  .wire-item {
+    padding: 10px 14px; border-bottom: 1px solid var(--border-soft);
+    display: flex; gap: 11px; align-items: flex-start; border-left: 3px solid transparent;
+    transition: background 0.1s;
+  }
+  .wire-item:hover { background: var(--panel-hover); }
+  .wire-item.urgent { border-left-color: var(--up); background: #fffafa; }
+  .wire-item.urgent:hover { background: #fdf3f4; }
+  .wire-time { flex: 0 0 60px; font-size: 11.5px; color: var(--text-muted); padding-top: 2px; }
+  .wire-item.urgent .wire-time { color: var(--up); font-weight: 600; }
+  .wire-content { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+  .wire-headline {
+    font-size: 13px; font-weight: 650; color: var(--text); line-height: 1.45; cursor: pointer;
+    display: flex; align-items: flex-start; gap: 6px;
+  }
+  .wire-item.urgent .wire-headline { color: #9f1b28; }
+  .wire-body { font-size: 12.5px; color: var(--text-secondary); line-height: 1.55; }
+  .wire-body.clamped {
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .wire-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 1px; }
+  .wire-chip-stock {
+    font-size: 11px; padding: 1px 6px; border-radius: 3px; cursor: pointer;
+    background: #edf4fc; color: var(--accent); border: 1px solid #c9ddf4; font-weight: 600;
+  }
+  .wire-chip-stock:hover { background: #dbeafa; }
+  .bb-item { padding: 10px 13px; border-bottom: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: 4px; }
+  .bb-item:hover { background: var(--panel-hover); }
+  .bb-title { font-size: 13px; font-weight: 650; color: #123663; line-height: 1.4; }
+  .bb-desc {
+    font-size: 12px; color: var(--text-secondary); line-height: 1.5;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+
+  /* ================= VIEW 2: POLICY NEWS ================= */
+  .policy-grid { display: grid; grid-template-columns: 224px minmax(0, 1fr); gap: 10px; flex: 1; min-height: 0; }
+  .dept-sidebar {
+    background: #fff; border: 1px solid var(--border); border-radius: 7px;
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  }
+  .dept-list { flex: 1; min-height: 0; overflow: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+  .dept-btn {
+    width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 6px 8px; border-radius: 5px; font-size: 12.5px; color: var(--text-secondary); text-align: left;
+  }
+  .dept-btn:hover { background: var(--panel-hover); color: var(--text); }
+  .dept-btn.active { background: var(--accent-soft); color: var(--accent); font-weight: 650; }
+  .dept-rm { opacity: 0; font-size: 13px; color: var(--text-muted); padding: 0 3px; border-radius: 3px; }
+  .dept-btn:hover .dept-rm { opacity: 1; }
+  .dept-rm:hover { background: var(--up-soft); color: var(--up); }
+  .dept-section-label {
+    font-size: 11px; font-weight: 650; color: var(--text-muted); padding: 8px 8px 4px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .dept-footer { padding: 8px; border-top: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: 6px; background: var(--panel-subtle); }
+  .policy-row {
+    display: flex; align-items: center; gap: 9px; padding: 9px 13px;
+    border-bottom: 1px solid var(--border-soft);
+  }
+  .policy-row:hover { background: var(--panel-hover); }
+  .policy-title { flex: 1; min-width: 0; font-size: 13px; color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ================= VIEW 4: LHB & UPLIMIT ================= */
+  .kpi-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; flex: none; }
+  .kpi-strip.cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .kpi-tile {
+    background: #fff; border: 1px solid var(--border); border-radius: 7px; padding: 9px 12px;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .kpi-tile .kpi-label { font-size: 11.5px; color: var(--text-secondary); display: flex; justify-content: space-between; align-items: center; }
+  .kpi-tile .kpi-val { font-size: 21px; font-weight: 700; line-height: 1.2; }
+  .kpi-tile .kpi-sub { font-size: 11px; color: var(--text-muted); }
+
+  .ladder-group { background: #fff; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; flex: none; }
+  .ladder-head {
+    padding: 7px 12px; background: var(--panel-subtle); border-bottom: 1px solid var(--border-soft);
+    display: flex; align-items: center; justify-content: space-between; cursor: pointer;
+  }
+  .ladder-cards {
+    padding: 10px 12px; display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 8px;
+  }
+  .ladder-card {
+    border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px;
+    padding: 8px 10px; background: #fff; display: flex; flex-direction: column; gap: 6px;
+  }
+  .ladder-card.b-yi { border-left-color: #c82534; }
+  .ladder-card.b-t { border-left-color: #d97706; }
+  .ladder-card.b-zi { border-left-color: #1756a5; }
+  .ladder-card.b-lan { border-left-color: #ea580c; }
+  .ladder-card:hover { background: var(--panel-hover); border-color: #b7cae0; }
+  .ladder-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .ladder-metrics {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-secondary);
+  }
+  .ladder-plates { display: flex; gap: 4px; flex-wrap: wrap; }
+  .plate-chip {
+    font-size: 10.5px; padding: 1px 6px; border-radius: 3px; cursor: pointer;
+    background: var(--flat-soft); color: var(--text-secondary); border: 1px solid var(--border-soft);
+  }
+  .plate-chip:hover { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+
+  .hm-stock-chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px; margin: 2px 5px 2px 0;
+    border-radius: 4px; border: 1px solid var(--border-soft); background: var(--panel-subtle);
+    font-size: 12px;
+  }
+  .hm-stock-chip:hover { border-color: var(--accent-border); background: var(--accent-soft); }
+
+  /* ================= VIEW 5: UNUSUAL (EASTMONEY & TDX) ================= */
+  .type-panel {
+    background: #fff; border-bottom: 1px solid var(--border); padding: 9px 16px;
+    display: flex; flex-direction: column; gap: 7px; flex: none;
+  }
+  .type-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .type-row-label { font-size: 11.5px; font-weight: 650; width: 74px; flex: none; }
+  .type-chip {
+    padding: 2px 8px; border-radius: 4px; font-size: 11.5px; border: 1px solid var(--border);
+    background: #fff; color: var(--text-secondary);
+  }
+  .type-chip.bull.selected { background: var(--up-soft); color: var(--up); border-color: var(--up-border); font-weight: 600; }
+  .type-chip.bear.selected { background: var(--down-soft); color: var(--down); border-color: var(--down-border); font-weight: 600; }
+
+  .cursor-strip {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 16px; background: #fff; border-bottom: 1px solid var(--border); flex: none;
+  }
+  .cursor-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 6px; border: 1px solid var(--border); background: var(--panel-subtle);
+    font-size: 12px;
+  }
+  .cursor-pill.ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
+  .cursor-pill.baseline { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+  .cursor-pill.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
+  .cursor-pill.off { background: var(--flat-soft); border-color: var(--border); color: var(--text-muted); }
+  .cursor-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+  .switch-btn {
+    display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600;
+    padding: 3px 9px 3px 5px; border-radius: 16px; border: 1px solid var(--border); background: #fff;
+  }
+  .switch-track {
+    width: 28px; height: 16px; border-radius: 9px; background: #cbd5e1; position: relative; transition: background 0.15s;
+  }
+  .switch-track::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px;
+    border-radius: 50%; background: #fff; transition: transform 0.15s; box-shadow: 0 1px 2px rgba(0,0,0,0.2);
+  }
+  .switch-btn.on { border-color: var(--ok-border); background: var(--ok-bg); color: var(--ok-text); }
+  .switch-btn.on .switch-track { background: #10b981; }
+  .switch-btn.on .switch-track::after { transform: translateX(12px); }
+
+  .charts-3col { display: grid; grid-template-columns: 1.25fr 1fr 1fr; gap: 10px; flex: none; }
+  .charts-2col { display: grid; grid-template-columns: 1.25fr 1fr; gap: 10px; flex: none; }
+  .ranks-3col { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; flex: none; }
+  .chart-box { padding: 10px 12px; }
+  .ratio-bar { display: flex; height: 7px; border-radius: 4px; overflow: hidden; background: #e8eef5; }
+  .ratio-bar .b-bull { background: var(--up); }
+  .ratio-bar .b-bear { background: var(--down); }
+  .ratio-bar .b-neu { background: #94a3b8; }
+
+  .rank-item {
+    display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+    border-bottom: 1px solid var(--border-soft); cursor: pointer;
+  }
+  .rank-item:hover { background: var(--panel-hover); }
+  .rank-item.selected { background: var(--accent-soft); }
+  .rank-num { width: 18px; font-size: 11px; color: var(--text-muted); text-align: center; font-weight: 600; }
+  .rank-name { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rank-mini-bar { width: 70px; height: 6px; border-radius: 3px; overflow: hidden; display: flex; background: #edf2f7; }
+
+  /* ================= DRAWER & MODAL ================= */
+  .drawer-backdrop {
+    position: absolute; inset: 0; background: rgba(15, 29, 46, 0.24); z-index: 40;
+    display: none; justify-content: flex-end;
+  }
+  .drawer-backdrop.open { display: flex; }
+  .drawer-panel {
+    width: min(680px, 94%); height: 100%; background: #fff; border-left: 1px solid var(--border);
+    box-shadow: -10px 0 30px rgba(15, 29, 46, 0.2); display: flex; flex-direction: column;
+  }
+  .drawer-head {
+    flex: none; padding: 11px 16px; background: var(--panel-subtle); border-bottom: 1px solid var(--border);
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  }
+  .drawer-head h3 { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .drawer-sub { font-size: 12px; color: var(--text-secondary); margin-top: 3px; }
+  .drawer-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 16px; display: flex; flex-direction: column; gap: 12px; }
+  .drawer-foot {
+    flex: none; padding: 9px 16px; border-top: 1px solid var(--border); background: var(--panel-subtle);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11.5px; color: var(--text-muted);
+  }
+
+  .modal-backdrop {
+    position: absolute; inset: 0; background: rgba(15, 29, 46, 0.32); z-index: 55;
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-box {
+    width: min(540px, 100%); background: #fff; border-radius: 8px; border: 1px solid var(--border);
+    box-shadow: 0 18px 44px rgba(15, 29, 46, 0.28); overflow: hidden; display: flex; flex-direction: column;
+  }
+
+  /* ================= GLOBAL TDX UNUSUAL MERGED TOAST ================= */
+  .tdx-toast-host {
+    position: absolute; right: 14px; bottom: 14px; z-index: 65; pointer-events: none;
+    display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+  }
+  .tdx-toast {
+    pointer-events: auto; background: #fff; border: 1px solid #bfd2e6; border-radius: 8px;
+    box-shadow: 0 12px 32px rgba(15, 29, 46, 0.24), 0 0 0 1px rgba(23, 86, 165, 0.08);
+    min-width: 390px; max-width: min(580px, calc(100% - 28px)); overflow: hidden;
+    display: none; flex-direction: column; animation: toastIn 0.18s ease-out;
+  }
+  .tdx-toast.open { display: flex; }
+  @keyframes toastIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+  .tdx-toast-head {
+    padding: 8px 12px; background: #132842; color: #f1f7fe;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .tdx-toast-title { font-size: 12.5px; font-weight: 700; display: flex; align-items: center; gap: 7px; }
+  .tdx-toast-body {
+    max-height: 230px; overflow: auto; padding: 6px 0; background: #fff;
+  }
+  .tdx-toast-line {
+    padding: 4px 12px; font-family: var(--font-mono); font-size: 12px; white-space: pre;
+    cursor: pointer; display: flex; align-items: center; gap: 8px; border-bottom: 1px solid #f2f5f9;
+  }
+  .tdx-toast-line:last-child { border-bottom: none; }
+  .tdx-toast-line:hover { background: var(--panel-hover); }
+  .tdx-toast-line.bull { color: var(--up); }
+  .tdx-toast-line.bear { color: var(--down); }
+  .tdx-toast-line.neu { color: #38526f; }
+  .tdx-toast-foot {
+    padding: 5px 12px; background: var(--panel-subtle); border-top: 1px solid var(--border-soft);
+    display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--text-muted);
+  }
+
+  /* ================= STOCK JUMP TARGET VIEW ================= */
+  .board-return {
+    flex: none; padding: 6px 14px; background: #edf4fc; border-bottom: 1px solid #c9ddf4;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .board-return button {
+    font-size: 12px; font-weight: 650; color: var(--accent); padding: 3px 9px;
+    border-radius: 4px; background: #fff; border: 1px solid #bfd6f0;
+  }
+  .board-return button:hover { background: var(--accent); color: #fff; }
+  .stock-mock-wrap { flex: 1; min-height: 0; display: grid; grid-template-columns: 235px minmax(0, 1fr); }
+  .stock-watch-col { background: #fff; border-right: 1px solid var(--border); display: flex; flex-direction: column; }
+  .stock-detail-col { display: flex; flex-direction: column; min-height: 0; background: var(--canvas-bg); }
+  .stock-quote-card {
+    background: #fff; border-bottom: 1px solid var(--border); padding: 12px 16px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  }
+
+  /* ================= TAB 2: UI SPEC & COMPONENT MATRIX ================= */
+  .spec-wrap { max-width: 1320px; margin: 0 auto; padding: 18px 20px 36px; display: flex; flex-direction: column; gap: 16px; }
+  .spec-card { background: #fff; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .spec-card-head {
+    padding: 11px 16px; background: var(--panel-subtle); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .spec-card-head h2 { font-size: 14.5px; font-weight: 700; }
+  .spec-card-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+  .spec-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .spec-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .token-box {
+    border: 1px solid var(--border-soft); border-radius: 6px; padding: 11px 12px;
+    background: #fbfcfe; display: flex; flex-direction: column; gap: 8px;
+  }
+  .token-box h4 { font-size: 12.5px; font-weight: 650; color: var(--text); }
+  .token-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+  /* Compact density for 1280x720 viewport simulation */
+  .app-window.vp-1280 .mb-toolbar { padding: 6px 12px; min-height: 40px; }
+  .app-window.vp-1280 .mb-body { padding: 8px 12px 12px; gap: 8px; }
+  .app-window.vp-1280 .kpi-tile { padding: 7px 10px; }
+  .app-window.vp-1280 .kpi-tile .kpi-val { font-size: 18px; }
+  .app-window.vp-1280 .wire-split { grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr); }
+  .app-window.vp-1280 .charts-3col { grid-template-columns: 1.15fr 1fr 1fr; }
+</style>
+</head>
+<body>
+
+<!-- ================= TOP DESIGN PROTOTYPE NAV ================= -->
+<header class="design-nav">
+  <div class="design-brand">
+    <span class="design-dot"></span>
+    <span class="design-title">Rust Stock · Phase 4B UI Design</span>
+    <span class="design-sub">市场资讯 · 龙虎涨停 · 东财与通达信两路异动</span>
+  </div>
+  <nav class="design-tabs" id="designTabs" role="tablist">
+    <button type="button" class="design-tab active" data-tab="proto">1. 交互原型（资讯 · 异动工作台）</button>
+    <button type="button" class="design-tab" data-tab="spec">2. 视觉语义与界面状态规范</button>
+  </nav>
+  <div class="design-meta">
+    <span class="meta-pill">纯 UI Design</span>
+    <span class="meta-pill">延续 Phase 4A 浅色工作台</span>
+  </div>
+</header>
+
+<!-- ================= TAB 1: INTERACTIVE DESKTOP PROTOTYPE ================= -->
+<section id="tab-proto" class="tab-panel active">
+  <div class="proto-stage-wrap">
+    <!-- Prototype Simulator Control Bar -->
+    <div class="proto-control-bar">
+      <div class="proto-ctrl-group">
+        <span class="proto-label">桌面视口</span>
+        <div class="sim-seg" id="vpControl">
+          <button type="button" class="active" data-vp="1440">1440×900</button>
+          <button type="button" data-vp="1280">1280×720</button>
+          <button type="button" data-vp="fluid">自适应</button>
+        </div>
+        <span class="proto-label" style="margin-left:6px">界面状态</span>
+        <div class="sim-seg" id="stateControl">
+          <button type="button" class="active" data-state="live">盘中正常</button>
+          <button type="button" data-state="loading">首次加载</button>
+          <button type="button" data-state="empty">空态 / 未发布 / 未开启</button>
+          <button type="button" data-state="degraded">局部降级 / 分页续读</button>
+        </div>
+      </div>
+      <div class="proto-ctrl-group">
+        <button type="button" class="proto-toast-btn" id="triggerTdxToastBtn">🔔 演示通达信异动合并浮窗</button>
+      </div>
+    </div>
+
+    <!-- Desktop App Frame -->
+    <div class="app-viewport-host">
+      <div class="app-window" id="appWindow">
+        <!-- App 48px Deep Navy Header -->
+        <header class="app-header">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="brand-name">Rust Stock</span>
+          </div>
+          <div class="workbench-mode" id="appModeSwitch" role="group" aria-label="工作台模式">
+            <button type="button" data-mode="stock" aria-pressed="false">股票 · ETF</button>
+            <button type="button" data-mode="fund" aria-pressed="false">基金</button>
+            <button type="button" data-mode="board" aria-pressed="false">市场看板</button>
+            <button type="button" data-mode="news" aria-pressed="true">
+              资讯 · 异动
+              <span class="nav-live-dot" id="headerTdxDot" title="通达信盘中异动采集运行中"></span>
+            </button>
+          </div>
+          <div class="header-search" id="headerSearchWrap" style="display:none">
+            <div class="search-box">
+              <span style="color:#8ea8c6">⌕</span>
+              <input type="text" placeholder="搜索代码 / 名称 / 拼音（支持沪深北港美）" readonly />
+              <span class="search-kbd">Ctrl+K</span>
+            </div>
+          </div>
+          <div class="header-right">
+            <span class="header-pill" id="headerSessionPill"><i class="session-dot"></i> A股 盘中 14:26</span>
+            <button type="button" class="header-pill clickable" id="headerTdxQuickBtn" title="查看通达信异动与合并提醒">
+              ⚡ 通达信异动 <strong class="num" id="headerTdxCount">142</strong>
+            </button>
+            <span class="header-pill">🔔 预警 2</span>
+          </div>
+        </header>
+
+        <!-- Dynamic App Main Workspace -->
+        <div class="app-main" id="appMain"></div>
+
+        <!-- Global Right Slide-over Drawer (Seats / HotMoney Manager / Policy Reader / Plate Stocks) -->
+        <div class="drawer-backdrop" id="drawerBackdrop">
+          <aside class="drawer-panel" id="drawerPanel" role="dialog" aria-modal="true"></aside>
+        </div>
+
+        <!-- Global Modal (Custom Key Departments) -->
+        <div class="modal-backdrop" id="modalBackdrop">
+          <div class="modal-box" id="modalBox" role="dialog" aria-modal="true"></div>
+        </div>
+
+        <!-- Global In-App Merged Notification Toast (TDX Unusual) -->
+        <div class="tdx-toast-host">
+          <div class="tdx-toast" id="tdxToast" role="status" aria-live="polite">
+            <div class="tdx-toast-head">
+              <div class="tdx-toast-title">
+                <span>⚡ 通达信异动（9 条）</span>
+                <span class="tag" style="background:rgba(255,255,255,0.14);color:#dceaff">通达信</span>
+                <span style="font-weight:400;font-size:11px;color:#9cb8d6">全量逐行 · 点击跳看盘</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px">
+                <button type="button" class="inline-act" style="color:#cfe3fa" id="toastJumpStatsBtn">查看统计</button>
+                <button type="button" style="color:#b8cfe8;font-size:16px;padding:0 4px" id="toastCloseBtn" aria-label="关闭通知">×</button>
+              </div>
+            </div>
+            <div class="tdx-toast-body" id="tdxToastBody"></div>
+            <div class="tdx-toast-foot">
+              <span>仅应用内展示 · 按利好红 / 利空绿 / 中性灰逐行着色</span>
+              <span>30s 后自动收起</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= TAB 2: VISUAL SEMANTICS & UI STATE MATRIX ================= -->
+<section id="tab-spec" class="tab-panel">
+  <div class="spec-wrap">
+    <div class="spec-card">
+      <div class="spec-card-head">
+        <h2>1. 顶栏导航演进与 `1280×720` 宽度分配</h2>
+        <span class="tag tag-info">48px 深蓝顶栏 `#12243a`</span>
+      </div>
+      <div class="spec-card-body">
+        <p style="color:var(--text-secondary);line-height:1.6">
+          Phase 4B 新增顶栏一级模式 <strong>资讯 · 异动</strong>，避免向 Phase 4A 的「市场看板」继续堆叠过多二级标签，同时为后续 4D（扫描 · 回测）与 4E（交易记录）保留充足横向空间。二级标签采用与市场看板完全一致的白色平铺条（5 项，以细竖线轻度分隔「资讯研报 / 龙虎涨停 / 盘中异动」三组语义）。
+        </p>
+        <div style="background:#12243a;border-radius:7px;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <span style="color:#fff;font-weight:700">Rust Stock</span>
+            <div class="workbench-mode">
+              <button type="button">股票 · ETF</button>
+              <button type="button">基金</button>
+              <button type="button">市场看板</button>
+              <button type="button" aria-pressed="true">资讯 · 异动 <span class="nav-live-dot"></span></button>
+              <button type="button" style="opacity:0.48;border:1px dashed rgba(255,255,255,0.22)">4D 扫描 · 回测</button>
+              <button type="button" style="opacity:0.48;border:1px dashed rgba(255,255,255,0.22)">4E 交易记录</button>
+            </div>
+          </div>
+          <span style="color:#a6bdd6;font-size:11.5px">顶栏 6 项总宽 ≈ 445px，在 1280px 窗口依然充裕不折行</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="spec-card">
+      <div class="spec-card-head">
+        <h2>2. Phase 4B 专属语义徽标体系</h2>
+        <span class="tag tag-gray">继承红涨 `#c82534` / 绿跌 `#077b52`</span>
+      </div>
+      <div class="spec-card-body">
+        <div class="spec-grid-3">
+          <div class="token-box">
+            <h4>龙虎榜席位归属（6 类）</h4>
+            <div class="token-row">
+              <span class="tag tag-hotmoney">游资 · 章盟主</span>
+              <span class="tag tag-inst">机构专用</span>
+              <span class="tag tag-north">北向资金</span>
+              <span class="tag tag-quant">量化席位</span>
+              <span class="tag tag-retail">散户 · 拉萨</span>
+              <span class="tag tag-gray">普通营业部</span>
+            </div>
+            <p style="font-size:11.5px;color:var(--text-muted)">游资附带梯队/风格/风险提示，底部明示社区共识免责说明。</p>
+          </div>
+          <div class="token-box">
+            <h4>涨停板型编码（左色条 + 胶囊）</h4>
+            <div class="token-row">
+              <span class="tag tag-board-yi">一字</span>
+              <span class="tag tag-board-t">T字</span>
+              <span class="tag tag-board-zi">自然</span>
+              <span class="tag tag-board-lan">烂2板</span>
+              <span class="tag tag-board-zha">炸板</span>
+            </div>
+            <p style="font-size:11.5px;color:var(--text-muted)">连板卡片左侧 `3px` 色条与板型胶囊一一对应，一眼扫清连板成色。</p>
+          </div>
+          <div class="token-box">
+            <h4>公告风险与研报评级变动</h4>
+            <div class="token-row">
+              <span class="tag tag-risk">高关注 · 减持/质押/季报</span>
+              <span class="tag tag-corp">资本运作 · 回购/重组</span>
+              <span class="tag tag-bull">评级调高</span>
+              <span class="tag tag-info">首次覆盖</span>
+              <span class="tag tag-gray">维持</span>
+              <span class="tag tag-bear">调低</span>
+            </div>
+            <p style="font-size:11.5px;color:var(--text-muted)">避免所有公告千篇一律蓝色文字，风险类与资本运作类快速分层。</p>
+          </div>
+        </div>
+        <div class="spec-grid-2">
+          <div class="token-box">
+            <h4>通达信三市独立游标状态胶囊</h4>
+            <div class="token-row">
+              <span class="cursor-pill ok"><i class="cursor-dot"></i> 沪市 SH · 基线就绪 · 游标 #1,842</span>
+              <span class="cursor-pill baseline"><i class="cursor-dot"></i> 北交所 BJ · 首轮建立基线中（不补发）</span>
+              <span class="cursor-pill warn"><i class="cursor-dot"></i> 深市 SZ · 分页中断 · 保留游标 #600 续读</span>
+              <span class="cursor-pill off"><i class="cursor-dot"></i> 采集未开启</span>
+            </div>
+          </div>
+          <div class="token-box">
+            <h4>日期回退与来源溯源胶囊</h4>
+            <div class="token-row">
+              <span class="mb-provenance live"><i></i> 实时 · 东方财富 push2ex · 14:26:18</span>
+              <span class="mb-provenance warning"><i></i> 自动回退至最近交易日 2026-11-27</span>
+              <span class="mb-provenance info"><i></i> SQLite 本地已入库 · 后台 5m 同步</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="spec-card">
+      <div class="spec-card-head">
+        <h2>3. 关键边界状态 UI 处理规则</h2>
+        <span class="tag tag-warn">绝不假零值 · 绝不静默串日</span>
+      </div>
+      <div class="spec-card-body">
+        <div class="spec-grid-2">
+          <div class="token-box">
+            <h4>局部失败保缓存（如彭博代理超时 / 东财单轮失败）</h4>
+            <div class="mb-warning-bar" style="padding:6px 10px">
+              <span><strong>刷新失败</strong> · 保留 14:15 已加载内容 · 请检查网络或海外 HTTP 代理</span>
+              <button type="button" class="mb-action">立即重试</button>
+            </div>
+            <p style="font-size:11.5px;color:var(--text-muted)">不清空既有新闻、榜单或统计结果，仅以非破坏性琥珀条提示与重试。</p>
+          </div>
+          <div class="token-box">
+            <h4>显式历史日无数据（龙虎榜 17:00 前 / 休市日）</h4>
+            <div class="mb-info-bar" style="padding:6px 10px">
+              <span>2026-11-29（非交易日）暂无龙虎榜数据 · 不会静默替换为其他日期</span>
+              <button type="button" class="mb-action primary">查看 2026-11-27</button>
+            </div>
+            <p style="font-size:11.5px;color:var(--text-muted)">只有默认「最近交易日」入口允许自动向前回退，且必须用琥珀胶囊明示实际日期。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+(function () {
+  "use strict";
+
+  const DEFAULT_KEY_DEPTS = [
+    "国务院", "发改委", "财政部", "央行", "证监会", "工信部",
+    "商务部", "科技部", "能源局", "住建部", "交通部", "国家数据局"
+  ];
+
+  const ALL_DEPTS = [
+    { name: "国务院", group: "综合宏观", restricted: false },
+    { name: "发改委", group: "综合宏观", restricted: false },
+    { name: "财政部", group: "财税金融", restricted: false },
+    { name: "央行", group: "财税金融", restricted: false },
+    { name: "证监会", group: "财税金融", restricted: false },
+    { name: "金融监管总局", group: "财税金融", restricted: false },
+    { name: "外汇局", group: "财税金融", restricted: false },
+    { name: "工信部", group: "产业科技", restricted: false },
+    { name: "科技部", group: "产业科技", restricted: false },
+    { name: "国家数据局", group: "产业科技", restricted: false },
+    { name: "商务部", group: "贸易消费", restricted: false },
+    { name: "能源局", group: "能源基建", restricted: false },
+    { name: "住建部", group: "能源基建", restricted: false },
+    { name: "交通部", group: "能源基建", restricted: false },
+    { name: "国资委", group: "综合宏观", restricted: false },
+    { name: "市场监管总局", group: "贸易消费", restricted: false },
+    { name: "农业农村部", group: "民生行业", restricted: false },
+    { name: "生态环境部", group: "能源基建", restricted: false },
+    { name: "海关总署", group: "贸易消费", restricted: true, url: "http://www.customs.gov.cn/" },
+    { name: "公安部", group: "政务安全", restricted: true, url: "https://www.mps.gov.cn/" },
+    { name: "人社部", group: "民生行业", restricted: true, url: "http://www.mohrss.gov.cn/" },
+    { name: "国家卫健委", group: "民生行业", restricted: true, url: "http://www.nhc.gov.cn/" }
+  ];
+
+  const EM_TYPES = [
+    { code: "8201", name: "火箭发射", dir: "bull" },
+    { code: "8202", name: "快速反弹", dir: "bull" },
+    { code: "8193", name: "大笔买入", dir: "bull" },
+    { code: "4", name: "封涨停板", dir: "bull" },
+    { code: "32", name: "打开跌停板", dir: "bull" },
+    { code: "64", name: "有大买盘", dir: "bull" },
+    { code: "8207", name: "竞价上涨", dir: "bull" },
+    { code: "8209", name: "高开5日线", dir: "bull" },
+    { code: "8211", name: "向上缺口", dir: "bull" },
+    { code: "8213", name: "60日新高", dir: "bull" },
+    { code: "8215", name: "60日大幅上涨", dir: "bull" },
+    { code: "16", name: "打开涨停板", dir: "bull" },
+    { code: "8204", name: "加速下跌", dir: "bear" },
+    { code: "8203", name: "高台跳水", dir: "bear" },
+    { code: "8194", name: "大笔卖出", dir: "bear" },
+    { code: "8", name: "封跌停板", dir: "bear" },
+    { code: "128", name: "有大卖盘", dir: "bear" },
+    { code: "8208", name: "竞价下跌", dir: "bear" },
+    { code: "8210", name: "低开5日线", dir: "bear" },
+    { code: "8212", name: "向下缺口", dir: "bear" },
+    { code: "8214", name: "60日新低", dir: "bear" },
+    { code: "8216", name: "60日大幅下跌", dir: "bear" }
+  ];
+
+  const WIRE_ITEMS = [
+    {
+      id: "w1", date: "2026-11-30", time: "14:25:42", src: "财联社", urgent: true,
+      title: "国家发改委等四部门：加快全国一体化算力网建设，扩大高速光模块与液冷集群采购规模",
+      body: "通知明确提出到2027年底实现东西部枢纽节点间800G及以上全光互联，鼓励采用国产高算力芯片与液冷节能机柜，对符合PUE标准的智算中心给予绿电直供支持。",
+      tags: ["算力基础设施", "CPO光模块"],
+      stocks: [
+        { code: "300308", name: "中际旭创", mkt: "SZ", price: 162.40, chg: 7.82 },
+        { code: "300502", name: "新易盛", mkt: "SZ", price: 118.60, chg: 6.45 },
+        { code: "601138", name: "工业富联", mkt: "SH", price: 27.85, chg: 4.18 }
+      ]
+    },
+    {
+      id: "w2", date: "2026-11-30", time: "14:19:15", src: "新浪财经", urgent: false,
+      title: "沪深两市成交额突破1.32万亿元，较上一交易日同期放量约1,180亿元",
+      body: "午后算力硬件、人形机器人与半导体设备板块持续活跃，资金净流入居前；高股息红利板块小幅分化。",
+      tags: ["两市成交", "盘面资金"],
+      stocks: []
+    },
+    {
+      id: "w3", date: "2026-11-30", time: "14:08:03", src: "财联社", urgent: true,
+      title: "央行今日开展1,850亿元7天期逆回购操作，中标利率1.50%保持不变",
+      body: "因今日有1,120亿元逆回购到期，当日实现净投放730亿元，银行间DR007加权利率下行4bp至1.58%。",
+      tags: ["央行公开市场", "流动性"],
+      stocks: [{ code: "600036", name: "招商银行", mkt: "SH", price: 39.42, chg: 1.05 }]
+    },
+    {
+      id: "w4", date: "2026-11-30", time: "13:52:29", src: "财联社", urgent: false,
+      title: "华为具身智能创新中心与16家精密减速器、灵巧手企业签署合作备忘录",
+      body: "重点联合攻关轻量化谐波减速器、六维力传感器及末端执行器量产工艺，计划2027年Q2在汽车总装线规模化验证。",
+      tags: ["人形机器人", "精密制造"],
+      stocks: [
+        { code: "002896", name: "中大力德", mkt: "SZ", price: 48.20, chg: 10.00 },
+        { code: "688017", name: "绿的谐波", mkt: "SH", price: 124.80, chg: 8.34 }
+      ]
+    },
+    {
+      id: "w5", date: "2026-11-30", time: "13:31:10", src: "新浪财经", urgent: false,
+      title: "北交所板块午后走强，北证50指数涨幅扩大至2.4%，多只算力与专精特新个股冲板",
+      body: "流动性改善带动北交所成交额升至268亿元，部分次新硬件股获活跃资金集中关注。",
+      tags: ["北证50", "专精特新"],
+      stocks: [{ code: "832982", name: "锦波生物", mkt: "BJ", price: 242.50, chg: 5.90 }]
+    },
+    {
+      id: "w6", date: "2026-11-27", time: "17:35:00", src: "财联社", urgent: false,
+      title: "证监会发布上市公司市值管理指引修订征求意见稿，进一步便利长期资金回购增持",
+      body: "明确主要指数成分股建立常态化投资者沟通与中长期分红规划机制，简化回购专用账户资金调拨流程。",
+      tags: ["资本市场", "市值管理"],
+      stocks: [{ code: "600519", name: "贵州茅台", mkt: "SH", price: 1568.00, chg: 0.94 }]
+    }
+  ];
+
+  const BB_ITEMS = [
+    {
+      id: "bb1", time: "14:18", date: "11-30", cat: "Markets",
+      title: "Asian Tech Shares Rally as Optical Interconnect Demand Beats Forecasts",
+      desc: "Hyperscaler capital expenditure revisions lift optical transceiver suppliers across Shanghai, Shenzhen and Taipei trading sessions.",
+      url: "https://www.bloomberg.com/news/articles/2026-11-30/asian-tech-optical"
+    },
+    {
+      id: "bb2", time: "13:42", date: "11-30", cat: "Bonds",
+      title: "Treasury Yields Steady Ahead of US Manufacturing PMI and Fed Minutes",
+      desc: "Ten-year US yields hovered near 4.18% as rates traders weighed disinflation progress against resilient services outlays.",
+      url: "https://www.bloomberg.com/news/articles/2026-11-30/treasury-yields"
+    },
+    {
+      id: "bb3", time: "12:55", date: "11-30", cat: "Commodities",
+      title: "Copper Climbs Above $9,650 on Grid Upgrade Orders and Tighter Smelter Supply",
+      desc: "LME three-month copper gained 1.3% after refined inventory drawdowns accelerated in Asian warehouses.",
+      url: "https://www.bloomberg.com/news/articles/2026-11-30/copper-grid"
+    },
+    {
+      id: "bb4", time: "11:20", date: "11-30", cat: "FX",
+      title: "Offshore Yuan Holds Firm as PBOC Sets Stronger-Than-Expected Fixing",
+      desc: "USD/CNH traded near 7.1420 following net liquidity injections and steady equity inflows via Stock Connect.",
+      url: "https://www.bloomberg.com/news/articles/2026-11-30/yuan-fixing"
+    },
+    {
+      id: "bb5", time: "09:45", date: "11-30", cat: "Equities",
+      title: "Global Quant Funds Rebalance Into Asia-Pacific Semiconductor Equipment",
+      desc: "Prime brokerage data shows systematic strategies added exposure to foundry and lithography supply chains over the past week.",
+      url: "https://www.bloomberg.com/news/articles/2026-11-30/quant-semi"
+    }
+  ];
+
+  const POLICY_ITEMS = [
+    {
+      id: "p1", dept: "发改委", date: "2026-11-30",
+      title: "关于印发《全国一体化算力网高速光互联建设实施细则（2026—2028）》的通知",
+      summary: "明确八大算力枢纽节点间全光直连指标、绿色电力消纳比例及液冷数据中心专项债支持范围。",
+      url: "https://www.ndrc.gov.cn/xxgk/zcfb/tz/202611/t20261130.html",
+      paragraphs: [
+        "一、总体目标：到2027年底，国家枢纽节点间算力网络干线单波速率全面向400G/800G演进，跨区域时延控制在15毫秒以内。",
+        "二、设备与能效要求：新建大型及以上智算中心电能利用效率（PUE）不高于1.20，鼓励液冷机柜与余热回收技术规模化部署。",
+        "三、资金保障：支持符合条件的算力基础设施项目申报超长期特别国债和新型政策性金融工具，优先纳入绿色电力直接交易试点。"
+      ]
+    },
+    {
+      id: "p2", dept: "证监会", date: "2026-11-29",
+      title: "证监会就《上市公司常态化回购与市值管理指引（修订稿）》公开征求意见",
+      summary: "优化上市公司回购触发情形，鼓励现金流充裕企业在破净或大幅波动阶段实施快速回购注销。",
+      url: "https://www.csrc.gov.cn/csrc/c101953/202611/index.shtml",
+      paragraphs: [
+        "本次修订重点聚焦提升上市公司投资价值与股东回报稳定性，明确主要指数成分股公司应当制定年度估值提升计划。",
+        "对连续十二个月内收盘价低于最近一个会计年度每股净资产的公司，要求在定期报告中专项披露估值修复进展。",
+        "同时鼓励央国企和民营龙头将回购注销比例纳入管理层中长期考核指标。"
+      ]
+    },
+    {
+      id: "p3", dept: "工信部", date: "2026-11-28",
+      title: "工业和信息化部办公厅关于开展人形机器人核心零部件揭榜挂帅申报工作的通知",
+      summary: "围绕高扭矩密度关节模组、六维力传感器、端侧大模型推理芯片开展产学研联合攻关。",
+      url: "https://www.miit.gov.cn/jgsj/zbys/wjfb/202611.html",
+      paragraphs: [
+        "面向制造业装配、特种巡检及物流分拣三大典型场景，遴选一批掌握底层工艺的核心零部件领军企业。",
+        "验收指标着重考察万小时无故障运行寿命与批量降本能力，对通过中试验证的单位给予首台（套）保险补偿。"
+      ]
+    },
+    {
+      id: "p4", dept: "央行", date: "2026-11-28",
+      title: "中国人民银行召开科技金融与设备更新再贷款推进会",
+      summary: "加快落地科技创新和技术改造再贷款额度投放，引导商业银行加大对集成电路与工业母机中长期信贷支持。",
+      url: "https://www.pbc.gov.cn/goutongjiaoliu/113456/202611.html",
+      paragraphs: [
+        "会议要求各金融机构优化科技型中小企业授信审批模型，推广知识产权质押与研发投入联动授信机制。",
+        "加强与财政贴息政策协同，切实降低制造业重点产业链技术改造综合融资成本。"
+      ]
+    },
+    {
+      id: "p5", dept: "财政部", date: "2026-11-27",
+      title: "关于延续实施先进制造业企业增值税加计抵减政策的公告",
+      summary: "符合条件的高新技术制造业企业继续享受进项税额加计5%抵减应纳税额政策至2028年底。",
+      url: "https://www.mof.gov.cn/zhengwuxinxi/caizhengxinwen/202611.html",
+      paragraphs: [
+        "自2027年1月1日至2028年12月31日，允许先进制造业企业按照当期可抵扣进项税额加计5%抵减应纳增值税税额。",
+        "各地税务与工信部门应做好企业名单动态衔接，确保政策红利直达快享。"
+      ]
+    },
+    {
+      id: "p6", dept: "国家数据局", date: "2026-11-27",
+      title: "关于推进公共数据资源授权运营与高质量行业数据集建设的指导意见",
+      summary: "建立面向医疗、金融、工业制造的公共数据合规流通与收益分配试点机制。",
+      url: "https://www.nda.gov.cn/sjj/zwgk/zcfb/202611.html",
+      paragraphs: [
+        "鼓励行业龙头牵头建设多模态高质量语料库，探索可信数据空间在产业链协同中的标准化应用。"
+      ]
+    },
+    {
+      id: "p7", dept: "能源局", date: "2026-11-26",
+      title: "国家能源局关于加强新型储能并网调度与构网型技术示范应用的通知",
+      summary: "提升高比例新能源地区电网惯量支撑能力，完善储能电站容量电价与辅助服务结算机制。",
+      url: "https://www.nea.gov.cn/2026-11/26/c_1310.htm",
+      paragraphs: [
+        "加快西北、华北新能源基地构网型储能示范项目建设，探索按调用等效满负荷小时数分档补偿机制。"
+      ]
+    },
+    {
+      id: "p8", dept: "商务部", date: "2026-11-25",
+      title: "商务部等六部门部署2027年消费品以旧换新跨年度政策衔接方案",
+      summary: "保障家电、智能家居与新能源汽车置换补贴平稳过渡，扩大绿色智能消费品类覆盖。",
+      url: "https://www.mofcom.gov.cn/article/zwgk/202611.html",
+      paragraphs: [
+        "指导各地做好补贴资金预拨与审核流程数字化升级，防止跨年出现政策空窗期。"
+      ]
+    }
+  ];
+
+  const NOTICES = [
+    { id: "n1", date: "2026-11-30", code: "300308", name: "中际旭创", mkt: "SZ", price: 162.40, chg: 7.82, watch: true, sev: "corp", col: "股份回购", title: "关于以集中竞价交易方式回购公司股份（用于注销）的进展公告" },
+    { id: "n2", date: "2026-11-30", code: "002475", name: "立讯精密", mkt: "SZ", price: 42.15, chg: 2.31, watch: true, sev: "risk", col: "业绩预告", title: "2026年年度业绩预告修正暨精密组件大客户订单放量提示公告" },
+    { id: "n3", date: "2026-11-30", code: "603019", name: "中科曙光", mkt: "SH", price: 69.80, chg: -1.42, watch: false, sev: "risk", col: "股东减持", title: "持股5%以上股东集中竞价减持股份计划预披露公告（拟减持不超过1.0%）" },
+    { id: "n4", date: "2026-11-29", code: "688981", name: "中芯国际", mkt: "SH", price: 96.30, chg: 3.15, watch: true, sev: "corp", col: "重大合同", title: "关于全资子公司签署晶圆代工长期产能合作框架协议的公告" },
+    { id: "n5", date: "2026-11-29", code: "300750", name: "宁德时代", mkt: "SZ", price: 256.80, chg: 1.88, watch: true, sev: "normal", col: "投资者关系", title: "2026年11月投资者关系活动记录表（含固态电池中试进展答疑）" },
+    { id: "n6", date: "2026-11-28", code: "002371", name: "北方华创", mkt: "SZ", price: 418.20, chg: 4.10, watch: false, sev: "risk", col: "股权质押", title: "关于部分高管股份质押解除及新增补充质押的公告" },
+    { id: "n7", date: "2026-11-28", code: "600519", name: "贵州茅台", mkt: "SH", price: 1568.00, chg: 0.94, watch: true, sev: "corp", col: "权益分派", title: "2026年中期特别现金分红实施公告（每10股派发238.82元）" }
+  ];
+
+  const STOCK_REPORTS = [
+    { id: "sr1", date: "2026-11-30", code: "300308", name: "中际旭创", mkt: "SZ", price: 162.40, chg: 7.82, ind: "通信设备", title: "1.6T光模块放量节奏超预期，硅光渗透率持续抬升盈利中枢", org: "中信证券", rating: "买入", change: "维持" },
+    { id: "sr2", date: "2026-11-30", code: "688017", name: "绿的谐波", mkt: "SH", price: 124.80, chg: 8.34, ind: "自动化设备", title: "具身智能量产窗口临近，谐波与行星滚柱丝杠打开第二成长曲线", org: "中金公司", rating: "跑赢行业", change: "调高" },
+    { id: "sr3", date: "2026-11-29", code: "002371", name: "北方华创", mkt: "SZ", price: 418.20, chg: 4.10, ind: "半导体设备", title: "平台化布局持续兑现，刻蚀与薄膜沉积市占率稳步提升", org: "华泰证券", rating: "买入", change: "首次" },
+    { id: "sr4", date: "2026-11-29", code: "300750", name: "宁德时代", mkt: "SZ", price: 256.80, chg: 1.88, ind: "电池", title: "欧洲储能大单落地，单Wh净利韧性巩固全球领先地位", org: "国泰君安", rating: "增持", change: "维持" },
+    { id: "sr5", date: "2026-11-28", code: "603019", name: "中科曙光", mkt: "SH", price: 69.80, chg: -1.42, ind: "计算机设备", title: "液冷服务器订单结构优化，短期减持扰动后估值具备性价比", org: "广发证券", rating: "持有", change: "调低" }
+  ];
+
+  const IND_REPORTS = [
+    {
+      id: "ir1", date: "2026-11-30", ind: "通信设备", org: "中信证券", rating: "强于大市", change: "维持",
+      title: "AI算力互联2027年展望：从800G向1.6T与CPO光电共封装加速迁移",
+      summary: "北美与国内云厂商2027年Capex指引继续上修，高速光模块与OCS全光交换机迎来量价齐升周期；建议重点关注具备硅光芯片自研与海外交付能力的头部厂商。"
+    },
+    {
+      id: "ir2", date: "2026-11-29", ind: "人形机器人", org: "中金公司", rating: "强于大市", change: "调高",
+      title: "具身智能产业链深度跟踪：总成厂定点加速，精密减速器与力传感器率先放量",
+      summary: "随着工业巡检与汽车总装线小批量交付验证，零部件环节从主题博弈步入定点兑现期，具备规模化磨齿和标定能力的国内供应商更具弹性。"
+    },
+    {
+      id: "ir3", date: "2026-11-28", ind: "半导体", org: "华泰证券", rating: "看好", change: "首次",
+      title: "先进制程扩产周期复盘：量检测与涂胶显影设备国产替代进入深水区",
+      summary: "晶圆厂资本开支结构向先进逻辑和HBM封装倾斜，前后道核心设备验证通过率提升，订单能见度延伸至2027年下半年。"
+    },
+    {
+      id: "ir4", date: "2026-11-27", ind: "电力设备", org: "申万宏源", rating: "看好", change: "维持",
+      title: "构网型储能与特高压柔直共振，电网投资景气度维持高位",
+      summary: "新型储能容量电价机制明朗叠加绿电直供需求上升，头部变流器与一次设备龙头出口订单维持高增长。"
+    }
+  ];
+
+  const LHB_LIST = [
+    {
+      code: "300308", name: "中际旭创", mkt: "SZ", price: 162.40, chg: 7.82,
+      netBuy: 3.42, buyTotal: 9.86, sellTotal: 6.44, turnover: 68.40, ratio: 14.42,
+      reasons: ["日涨幅偏离值达7%的证券", "日换手率达到30%的证券"],
+      explanations: "连续三日内涨幅偏离值累计达30%；同日触发日涨幅偏离值达7%（已按营业部去重）",
+      buySeats: [
+        { name: "深股通专用", type: "north", hm: "", buy: 3.12, sell: 0.84, style: "外资通道资金", risk: "" },
+        { name: "国泰君安证券上海江苏路营业部", type: "hotmoney", hm: "章盟主", buy: 2.38, sell: 0.12, style: "一线大游资 · 趋势核心主升", risk: "次日高开承接弱时易分歧兑现" },
+        { name: "机构专用", type: "inst", hm: "", buy: 1.94, sell: 0.45, style: "公募/险资/私募专户", risk: "" },
+        { name: "机构专用（二）", type: "inst", hm: "", buy: 1.46, sell: 0.18, style: "机构联合加仓", risk: "" },
+        { name: "中国国际金融上海分公司", type: "quant", hm: "中金量化", buy: 0.96, sell: 0.62, style: "量化T+0与动量打板席位", risk: "量化高换手，盘中波动放大" }
+      ],
+      sellSeats: [
+        { name: "华泰证券总部", type: "quant", hm: "华泰量化", buy: 0.41, sell: 2.05, style: "程序化量化席位", risk: "次日早盘冲高倾向快速止盈" },
+        { name: "机构专用", type: "inst", hm: "", buy: 0.22, sell: 1.68, style: "机构逢高兑现", risk: "" },
+        { name: "东方财富证券拉萨团结路第二营业部", type: "retail", hm: "拉萨天团", buy: 0.58, sell: 1.12, style: "高活跃散户集中营", risk: "筹码分散，需防接力乏力" },
+        { name: "中信证券北京总部营业部", type: "normal", hm: "", buy: 0.10, sell: 0.88, style: "普通营业部", risk: "" },
+        { name: "招商证券深圳深南东路营业部", type: "hotmoney", hm: "作手新一", buy: 0.05, sell: 0.71, style: "知名新生代游资 · 获利了结", risk: "" }
+      ]
+    },
+    {
+      code: "002896", name: "中大力德", mkt: "SZ", price: 48.20, chg: 10.00,
+      netBuy: 1.56, buyTotal: 3.84, sellTotal: 2.28, turnover: 19.65, ratio: 19.54,
+      reasons: ["日涨幅偏离值达7%的证券"],
+      explanations: "当日涨停且偏离深成指达7%",
+      buySeats: [
+        { name: "招商证券交易单元（353800）", type: "hotmoney", hm: "消闲派", buy: 1.24, sell: 0.00, style: "一线打板游资 · 擅长主线二波", risk: "连板高位一致性过强时慎防炸板" },
+        { name: "国盛证券宁波桑田路营业部", type: "hotmoney", hm: "桑田路", buy: 0.92, sell: 0.04, style: "人气核心打板游资", risk: "偏短线快进快出" },
+        { name: "中国银河北京中关村大街营业部", type: "hotmoney", hm: "呼家楼", buy: 0.78, sell: 0.00, style: "顶级格局游资 · 偏好大主线容量标", risk: "" },
+        { name: "机构专用", type: "inst", hm: "", buy: 0.52, sell: 0.09, style: "机构席位", risk: "" },
+        { name: "东方财富证券拉萨东环路第一营业部", type: "retail", hm: "拉萨散户", buy: 0.38, sell: 0.24, style: "散户大本营", risk: "筹码偏散" }
+      ],
+      sellSeats: [
+        { name: "华鑫证券上海分公司", type: "quant", hm: "华鑫量化", buy: 0.14, sell: 0.89, style: "量化打板/接力", risk: "" },
+        { name: "申万宏源证券深圳福华一路营业部", type: "normal", hm: "", buy: 0.02, sell: 0.56, style: "普通营业部", risk: "" },
+        { name: "东方财富证券拉萨团结路第一营业部", type: "retail", hm: "拉萨散户", buy: 0.19, sell: 0.42, style: "散户席位", risk: "" },
+        { name: "广发证券广州天河路营业部", type: "normal", hm: "", buy: 0.00, sell: 0.25, style: "普通营业部", risk: "" },
+        { name: "中信建投杭州庆春路营业部", type: "normal", hm: "", buy: 0.01, sell: 0.16, style: "普通营业部", risk: "" }
+      ]
+    },
+    {
+      code: "688017", name: "绿的谐波", mkt: "SH", price: 124.80, chg: 8.34,
+      netBuy: -0.68, buyTotal: 3.10, sellTotal: 3.78, turnover: 22.10, ratio: 14.03,
+      reasons: ["有价格涨跌幅限制的日收盘价格涨幅达到15%"],
+      explanations: "科创板单日涨幅居前上榜",
+      buySeats: [
+        { name: "沪股通专用", type: "north", hm: "", buy: 1.15, sell: 0.31, style: "北向资金", risk: "" },
+        { name: "机构专用", type: "inst", hm: "", buy: 0.88, sell: 0.22, style: "机构专户", risk: "" },
+        { name: "中信证券上海溧阳路营业部", type: "hotmoney", hm: "孙哥", buy: 0.64, sell: 0.08, style: "老牌游资 · 题材切换敏锐", risk: "" }
+      ],
+      sellSeats: [
+        { name: "机构专用", type: "inst", hm: "", buy: 0.05, sell: 1.62, style: "机构减仓", risk: "" },
+        { name: "华泰证券总部", type: "quant", hm: "华泰量化", buy: 0.18, sell: 1.24, style: "量化席位", risk: "" },
+        { name: "国泰君安南京太平南路营业部", type: "hotmoney", hm: "作手新一", buy: 0.00, sell: 0.92, style: "游资兑现", risk: "" }
+      ]
+    },
+    {
+      code: "832982", name: "锦波生物", mkt: "BJ", price: 242.50, chg: 5.90,
+      netBuy: 0.42, buyTotal: 1.28, sellTotal: 0.86, turnover: 7.45, ratio: 17.18,
+      reasons: ["当日换手率达到20%的证券"],
+      explanations: "北交所日换手率触发披露标准",
+      buySeats: [
+        { name: "机构专用", type: "inst", hm: "", buy: 0.56, sell: 0.04, style: "北交所主题公募", risk: "" },
+        { name: "中信建投北京东城分公司", type: "hotmoney", hm: "北交活跃资金", buy: 0.44, sell: 0.10, style: "北交所专精特新波段资金", risk: "" }
+      ],
+      sellSeats: [
+        { name: "东方财富证券拉萨金融城南环路", type: "retail", hm: "拉萨散户", buy: 0.12, sell: 0.48, style: "散户席位", risk: "" },
+        { name: "开源证券西安西大街营业部", type: "normal", hm: "", buy: 0.05, sell: 0.38, style: "普通营业部", risk: "" }
+      ]
+    }
+  ];
+
+  const HOTMONEY_DAILY = [
+    {
+      name: "章盟主", tier: "一线顶级", style: "趋势核心主升 · 容量大票",
+      netBuy: 2.86, buyTotal: 3.12, sellTotal: 0.26, count: 3,
+      actions: [
+        { code: "300308", name: "中际旭创", mkt: "SZ", price: 162.40, chg: 7.82, dir: "buy", amt: 2.26 },
+        { code: "601138", name: "工业富联", mkt: "SH", price: 27.85, chg: 4.18, dir: "buy", amt: 0.86 },
+        { code: "002475", name: "立讯精密", mkt: "SZ", price: 42.15, chg: 2.31, dir: "sell", amt: -0.26 }
+      ]
+    },
+    {
+      name: "呼家楼", tier: "一线顶级", style: "大主线格局接力 · 锁仓意愿强",
+      netBuy: 1.94, buyTotal: 1.94, sellTotal: 0.00, count: 2,
+      actions: [
+        { code: "002896", name: "中大力德", mkt: "SZ", price: 48.20, chg: 10.00, dir: "buy", amt: 0.78 },
+        { code: "300502", name: "新易盛", mkt: "SZ", price: 118.60, chg: 6.45, dir: "buy", amt: 1.16 }
+      ]
+    },
+    {
+      name: "消闲派", tier: "一线活跃", style: "热点首板/二波精准打板",
+      netBuy: 1.24, buyTotal: 1.52, sellTotal: 0.28, count: 2,
+      actions: [
+        { code: "002896", name: "中大力德", mkt: "SZ", price: 48.20, chg: 10.00, dir: "buy", amt: 1.24 },
+        { code: "688017", name: "绿的谐波", mkt: "SH", price: 124.80, chg: 8.34, dir: "sell", amt: -0.28 }
+      ]
+    },
+    {
+      name: "作手新一", tier: "知名新生代", style: "强势连板分歧低吸与兑现",
+      netBuy: -1.58, buyTotal: 0.05, sellTotal: 1.63, count: 2,
+      actions: [
+        { code: "300308", name: "中际旭创", mkt: "SZ", price: 162.40, chg: 7.82, dir: "sell", amt: -0.66 },
+        { code: "688017", name: "绿的谐波", mkt: "SH", price: 124.80, chg: 8.34, dir: "sell", amt: -0.92 }
+      ]
+    }
+  ];
+
+  const INST_DAILY = [
+    { code: "300308", name: "中际旭创", mkt: "SZ", price: 162.40, chg: 7.82, buyCnt: 2, sellCnt: 1, buyAmt: 3.40, sellAmt: 1.68, net: 1.72 },
+    { code: "002896", name: "中大力德", mkt: "SZ", price: 48.20, chg: 10.00, buyCnt: 1, sellCnt: 0, buyAmt: 0.52, sellAmt: 0.09, net: 0.43 },
+    { code: "832982", name: "锦波生物", mkt: "BJ", price: 242.50, chg: 5.90, buyCnt: 1, sellCnt: 0, buyAmt: 0.56, sellAmt: 0.04, net: 0.52 },
+    { code: "688017", name: "绿的谐波", mkt: "SH", price: 124.80, chg: 8.34, buyCnt: 1, sellCnt: 1, buyAmt: 0.88, sellAmt: 1.62, net: -0.74 }
+  ];
+
+  const HOTMONEY_CATALOG = [
+    { id: "hm1", name: "章盟主", seat: "国泰君安证券上海江苏路营业部", type: "hotmoney", tier: "一线顶级", style: "大资金趋势主升与容量核心", builtin: true },
+    { id: "hm2", name: "呼家楼", seat: "中国银河证券北京中关村大街营业部", type: "hotmoney", tier: "一线顶级", style: "主线龙头重仓格局锁仓", builtin: true },
+    { id: "hm3", name: "消闲派", seat: "招商证券交易单元（353800）", type: "hotmoney", tier: "一线活跃", style: "情绪拐点打板与主线二波", builtin: true },
+    { id: "hm4", name: "华泰量化", seat: "华泰证券总部", type: "quant", tier: "程序化", style: "高频动量打板与日内做T", builtin: true },
+    { id: "hm5", name: "拉萨天团", seat: "东方财富证券拉萨团结路第二营业部", type: "retail", tier: "散户聚合", style: "高人气股散户接力集中地", builtin: true },
+    { id: "hm6", name: "自建观察席位", seat: "中信证券深圳滨海大道营业部", type: "hotmoney", tier: "自定义", style: "近期持续潜伏光通信与算力方向", builtin: false }
+  ];
+
+  const UPLIMIT_STOCKS = [
+    { code: "002896", name: "中大力德", mkt: "SZ", price: 48.20, chg: 10.00, height: 6, heightLabel: "6板", boardType: "yi", boardLabel: "一字", firstTime: "09:25:00", sealAmt: 6.45, turnoverRate: 4.82, openCnt: 0, plates: ["人形机器人", "精密减速器"], hotScore: 98 },
+    { code: "603667", name: "五洲新春", mkt: "SH", price: 34.18, chg: 10.01, height: 4, heightLabel: "4板", boardType: "t", boardLabel: "T字", firstTime: "09:31:12", sealAmt: 3.12, turnoverRate: 11.40, openCnt: 1, plates: ["人形机器人", "滚柱丝杠"], hotScore: 92 },
+    { code: "002281", name: "光迅科技", mkt: "SZ", price: 54.60, chg: 10.00, height: 3, heightLabel: "3板", boardType: "zi", boardLabel: "自然", firstTime: "09:48:36", sealAmt: 4.88, turnoverRate: 9.65, openCnt: 0, plates: ["CPO光模块", "算力网络"], hotScore: 95 },
+    { code: "300570", name: "太辰光", mkt: "SZ", price: 86.40, chg: 20.00, height: 3, heightLabel: "3板(20cm)", boardType: "zi", boardLabel: "自然", firstTime: "10:12:08", sealAmt: 2.76, turnoverRate: 14.30, openCnt: 0, plates: ["CPO光模块", "光纤连接器"], hotScore: 91 },
+    { code: "600588", name: "用友网络", mkt: "SH", price: 16.28, chg: 10.00, height: 2, heightLabel: "2板", boardType: "lan", boardLabel: "烂2板", firstTime: "10:25:44", sealAmt: 0.85, turnoverRate: 18.20, openCnt: 3, plates: ["AI智能体", "国产软件"], hotScore: 76 },
+    { code: "002371", name: "北方华创", mkt: "SZ", price: 441.80, chg: 10.00, height: 1, heightLabel: "首板", boardType: "zi", boardLabel: "自然", firstTime: "13:18:22", sealAmt: 5.20, turnoverRate: 3.45, openCnt: 0, plates: ["半导体设备", "国产替代"], hotScore: 89 },
+    { code: "688256", name: "寒武纪-U", mkt: "SH", price: 518.40, chg: 20.00, height: 1, heightLabel: "首板(20cm)", boardType: "zi", boardLabel: "自然", firstTime: "13:44:05", sealAmt: 4.10, turnoverRate: 6.12, openCnt: 0, plates: ["算力芯片", "算力网络"], hotScore: 96 }
+  ];
+
+  const BROKEN_STOCKS = [
+    { code: "300476", name: "胜宏科技", mkt: "SZ", price: 58.30, chg: 13.40, maxChg: 20.00, breakTime: "14:04:18", openCnt: 2, turnoverRate: 16.80, plates: ["CPO光模块", "AI PCB"] },
+    { code: "002527", name: "新时达", mkt: "SZ", price: 14.22, chg: 5.18, maxChg: 10.00, breakTime: "13:36:50", openCnt: 4, turnoverRate: 21.30, plates: ["人形机器人", "工业母机"] },
+    { code: "603019", name: "中科曙光", mkt: "SH", price: 73.10, chg: 4.65, maxChg: 10.00, breakTime: "11:12:09", openCnt: 1, turnoverRate: 12.90, plates: ["算力网络", "液冷服务器"] }
+  ];
+
+  const UPLIMIT_PLATES = [
+    { name: "人形机器人", upCount: 16, brokenCount: 3, topHeight: "6板 · 中大力德", avgChg: 6.42, leadCode: "002896", leadName: "中大力德" },
+    { name: "CPO光模块", upCount: 12, brokenCount: 2, topHeight: "3板 · 光迅科技", avgChg: 5.88, leadCode: "002281", leadName: "光迅科技" },
+    { name: "算力网络", upCount: 11, brokenCount: 2, topHeight: "3板 · 光迅科技", avgChg: 4.95, leadCode: "688256", leadName: "寒武纪-U" },
+    { name: "半导体设备", upCount: 8, brokenCount: 1, topHeight: "2板 · 拓荆科技", avgChg: 4.12, leadCode: "002371", leadName: "北方华创" },
+    { name: "AI智能体", upCount: 6, brokenCount: 3, topHeight: "2板 · 用友网络", avgChg: 3.24, leadCode: "600588", leadName: "用友网络" }
+  ];
+
+  const EM_LIVE_ROWS = [
+    { time: "14:26:12", code: "300308", name: "中际旭创", mkt: "SZ", watch: true, typeCode: "8201", typeName: "火箭发射", dir: "bull", price: 162.40, chg: 7.82, info: "3分钟急拉 +3.42%，主力净买 1.85亿", ind: "通信设备" },
+    { time: "14:25:48", code: "002896", name: "中大力德", mkt: "SZ", watch: true, typeCode: "4", typeName: "封涨停板", dir: "bull", price: 48.20, chg: 10.00, info: "涨停封单 13.4万手（6.45亿）", ind: "通用设备" },
+    { time: "14:24:31", code: "603019", name: "中科曙光", mkt: "SH", watch: false, typeCode: "8203", typeName: "高台跳水", dir: "bear", price: 69.80, chg: -1.42, info: "5分钟回落 -2.85%，大单连续砸盘", ind: "计算机设备" },
+    { time: "14:23:15", code: "688017", name: "绿的谐波", mkt: "SH", watch: true, typeCode: "8193", typeName: "大笔买入", dir: "bull", price: 124.80, chg: 8.34, info: "单笔主动买入 3,860手（4,817万）", ind: "自动化设备" },
+    { time: "14:21:04", code: "300476", name: "胜宏科技", mkt: "SZ", watch: false, typeCode: "16", typeName: "打开涨停板", dir: "bull", price: 58.30, chg: 13.40, info: "20cm涨停板炸板，瞬时换手放大", ind: "元件" },
+    { time: "14:19:50", code: "832982", name: "锦波生物", mkt: "BJ", watch: false, typeCode: "8213", typeName: "60日新高", dir: "bull", price: 242.50, chg: 5.90, info: "突破近60日高点 239.80元", ind: "美容护理" },
+    { time: "14:17:22", code: "601899", name: "紫金矿业", mkt: "SH", watch: true, typeCode: "8194", typeName: "大笔卖出", dir: "bear", price: 17.64, chg: -1.89, info: "单笔主动卖出 4.2万手（7,409万）", ind: "工业金属" },
+    { time: "14:14:06", code: "300502", name: "新易盛", mkt: "SZ", watch: true, typeCode: "64", typeName: "有大买盘", dir: "bull", price: 118.60, chg: 6.45, info: "买一至买五托单合计 2.1万手", ind: "通信设备" }
+  ];
+
+  const EM_STATS = {
+    stocks: [
+      { key: "300308", name: "中际旭创", mkt: "SZ", bull: 14, bear: 3, trend: [[6,2],[8,1],[11,3],[9,2],[14,3]] },
+      { key: "002896", name: "中大力德", mkt: "SZ", bull: 12, bear: 2, trend: [[4,1],[7,1],[9,2],[10,1],[12,2]] },
+      { key: "688017", name: "绿的谐波", mkt: "SH", bull: 10, bear: 4, trend: [[5,3],[6,2],[8,3],[7,4],[10,4]] },
+      { key: "300502", name: "新易盛", mkt: "SZ", bull: 9, bear: 2, trend: [[3,2],[5,1],[6,2],[8,2],[9,2]] },
+      { key: "603019", name: "中科曙光", mkt: "SH", bull: 4, bear: 9, trend: [[7,3],[5,4],[6,6],[4,7],[4,9]] }
+    ],
+    industries: [
+      { key: "通信设备", name: "通信设备", bull: 68, bear: 19, trend: [[32,18],[41,15],[52,20],[59,17],[68,19]] },
+      { key: "自动化设备", name: "自动化设备", bull: 54, bear: 21, trend: [[28,16],[34,19],[42,18],[48,22],[54,21]] },
+      { key: "半导体", name: "半导体", bull: 49, bear: 24, trend: [[35,20],[38,23],[44,21],[46,25],[49,24]] },
+      { key: "计算机设备", name: "计算机设备", bull: 31, bear: 36, trend: [[40,22],[36,28],[33,31],[32,34],[31,36]] }
+    ],
+    concepts: [
+      { key: "CPO光模块", name: "CPO光模块", bull: 82, bear: 22, trend: [[38,16],[49,18],[61,19],[73,21],[82,22]] },
+      { key: "人形机器人", name: "人形机器人", bull: 76, bear: 28, trend: [[44,19],[55,22],[64,25],[70,24],[76,28]] },
+      { key: "国产算力", name: "国产算力", bull: 63, bear: 31, trend: [[39,24],[45,27],[52,26],[58,29],[63,31]] },
+      { key: "液冷服务器", name: "液冷服务器", bull: 41, bear: 18, trend: [[21,14],[26,15],[31,17],[37,16],[41,18]] }
+    ],
+    todayTypes: [
+      { name: "火箭发射", dir: "bull", cnt: 146 },
+      { name: "大笔买入", dir: "bull", cnt: 128 },
+      { name: "快速反弹", dir: "bull", cnt: 94 },
+      { name: "封涨停板", dir: "bull", cnt: 64 },
+      { name: "大笔卖出", dir: "bear", cnt: 88 },
+      { name: "高台跳水", dir: "bear", cnt: 62 },
+      { name: "加速下跌", dir: "bear", cnt: 49 }
+    ]
+  };
+
+  const TDX_DAILY = [
+    { d: "11-17", bull: 410, bear: 280, neu: 72 },
+    { d: "11-18", bull: 365, bear: 340, neu: 68 },
+    { d: "11-19", bull: 495, bear: 245, neu: 81 },
+    { d: "11-20", bull: 520, bear: 260, neu: 77 },
+    { d: "11-21", bull: 438, bear: 312, neu: 69 },
+    { d: "11-24", bull: 560, bear: 230, neu: 84 },
+    { d: "11-25", bull: 490, bear: 295, neu: 75 },
+    { d: "11-26", bull: 615, bear: 218, neu: 88 },
+    { d: "11-27", bull: 582, bear: 246, neu: 79 },
+    { d: "11-30", bull: 648, bear: 214, neu: 92 }
+  ];
+
+  const TDX_TYPE_DIST = [
+    { name: "大笔买入", dir: "bull", cnt: 214 },
+    { name: "急速拉升", dir: "bull", cnt: 168 },
+    { name: "封涨停", dir: "bull", cnt: 74 },
+    { name: "有大买盘", dir: "bull", cnt: 112 },
+    { name: "大笔卖出", dir: "bear", cnt: 109 },
+    { name: "猛烈打压", dir: "bear", cnt: 78 },
+    { name: "大单托/压中性", dir: "neu", cnt: 92 }
+  ];
+
+  const TDX_INTRADAY = [
+    { t: "09:30", v: 138 }, { t: "09:45", v: 112 }, { t: "10:00", v: 94 },
+    { t: "10:15", v: 82 }, { t: "10:30", v: 76 }, { t: "10:45", v: 64 },
+    { t: "11:00", v: 58 }, { t: "11:15", v: 71 }, { t: "13:00", v: 96 },
+    { t: "13:15", v: 88 }, { t: "13:30", v: 104 }, { t: "13:45", v: 92 },
+    { t: "14:00", v: 118 }, { t: "14:15", v: 126 }, { t: "14:25", v: 84 }
+  ];
+
+  const TDX_ACTIVE_STOCKS = [
+    { code: "300308", name: "中际旭创", mkt: "SZ", price: 162.40, chg: 7.82, total: 18, bull: 14, bear: 2, neu: 2, streak: 5, firstToday: false },
+    { code: "002896", name: "中大力德", mkt: "SZ", price: 48.20, chg: 10.00, total: 15, bull: 13, bear: 1, neu: 1, streak: 6, firstToday: false },
+    { code: "688256", name: "寒武纪-U", mkt: "SH", price: 518.40, chg: 20.00, total: 13, bull: 11, bear: 1, neu: 1, streak: 3, firstToday: false },
+    { code: "002281", name: "光迅科技", mkt: "SZ", price: 54.60, chg: 10.00, total: 11, bull: 9, bear: 1, neu: 1, streak: 3, firstToday: false },
+    { code: "688017", name: "绿的谐波", mkt: "SH", price: 124.80, chg: 8.34, total: 10, bull: 7, bear: 2, neu: 1, streak: 2, firstToday: false },
+    { code: "002371", name: "北方华创", mkt: "SZ", price: 441.80, chg: 10.00, total: 9, bull: 8, bear: 0, neu: 1, streak: 1, firstToday: true }
+  ];
+
+  const TDX_FIRST_TODAY = [
+    { code: "002371", name: "北方华创", mkt: "SZ", price: 441.80, chg: 10.00, cnt: 9, firstType: "大笔买入", time: "13:12:04" },
+    { code: "832982", name: "锦波生物", mkt: "BJ", price: 242.50, chg: 5.90, cnt: 6, firstType: "创60日新高", time: "13:28:40" },
+    { code: "600588", name: "用友网络", mkt: "SH", price: 16.28, chg: 10.00, cnt: 5, firstType: "急速拉升", time: "10:18:11" },
+    { code: "300570", name: "太辰光", mkt: "SZ", price: 86.40, chg: 20.00, cnt: 5, firstType: "封涨停", time: "10:12:08" }
+  ];
+
+  const TDX_DETAILS = [
+    { idx: 1842, time: "14:26:10", mkt: "SH", code: "688256", name: "寒武纪-U", type: "封涨停", dir: "bull", price: 518.40, chg: 20.00, detail: "买一封单 7,910手 · 4.10亿" },
+    { idx: 2914, time: "14:26:05", mkt: "SZ", code: "300308", name: "中际旭创", type: "急速拉升", dir: "bull", price: 162.40, chg: 7.82, detail: "1分钟拉升 +2.35% · 成交 1.42亿" },
+    { idx: 1841, time: "14:25:49", mkt: "SH", code: "603019", name: "中科曙光", type: "猛烈打压", dir: "bear", price: 69.80, chg: -1.42, detail: "连续大卖单砸盘 -2.18%" },
+    { idx: 2913, time: "14:25:33", mkt: "SZ", code: "002896", name: "中大力德", type: "封涨停", dir: "bull", price: 48.20, chg: 10.00, detail: "一字加单 6.45亿 · 6连板" },
+    { idx: 318, time: "14:25:12", mkt: "BJ", code: "832982", name: "锦波生物", type: "大笔买入", dir: "bull", price: 242.50, chg: 5.90, detail: "主动扫货 680手 · 1,649万" },
+    { idx: 2912, time: "14:24:58", mkt: "SZ", code: "300476", name: "胜宏科技", type: "大单托压切换", dir: "neu", price: 58.30, chg: 13.40, detail: "涨停打开后买二/卖二巨单对倒" },
+    { idx: 1840, time: "14:24:41", mkt: "SH", code: "601899", name: "紫金矿业", type: "大笔卖出", dir: "bear", price: 17.64, chg: -1.89, detail: "单笔主动砸盘 3.8万手" },
+    { idx: 2911, time: "14:24:15", mkt: "SZ", code: "002371", name: "北方华创", type: "大笔买入", dir: "bull", price: 441.80, chg: 10.00, detail: "主力封板扫货 2,400手" },
+    { idx: 1839, time: "14:23:52", mkt: "SH", code: "688017", name: "绿的谐波", type: "有大买盘", dir: "bull", price: 124.80, chg: 8.34, detail: "买一挂单增至 4,200手" },
+    { idx: 2910, time: "14:23:18", mkt: "SZ", code: "002281", name: "光迅科技", type: "封涨停", dir: "bull", price: 54.60, chg: 10.00, detail: "3连板稳固封单 4.88亿" }
+  ];
+
+  const TDX_TOAST_EVENTS = [
+    { time: "14:26:10", mkt: "SH", code: "688256", name: "寒武纪-U", type: "封涨停", dir: "bull", price: 518.40, chg: 20.00, note: "封单 4.10亿" },
+    { time: "14:26:05", mkt: "SZ", code: "300308", name: "中际旭创", type: "急速拉升", dir: "bull", price: 162.40, chg: 7.82, note: "1m +2.35%" },
+    { time: "14:25:49", mkt: "SH", code: "603019", name: "中科曙光", type: "猛烈打压", dir: "bear", price: 69.80, chg: -1.42, note: "大单砸盘" },
+    { time: "14:25:33", mkt: "SZ", code: "002896", name: "中大力德", type: "封涨停", dir: "bull", price: 48.20, chg: 10.00, note: "6连板加单" },
+    { time: "14:25:12", mkt: "BJ", code: "832982", name: "锦波生物", type: "大笔买入", dir: "bull", price: 242.50, chg: 5.90, note: "1,649万" },
+    { time: "14:24:58", mkt: "SZ", code: "300476", name: "胜宏科技", type: "大单托压切换", dir: "neu", price: 58.30, chg: 13.40, note: "炸板换手" },
+    { time: "14:24:41", mkt: "SH", code: "601899", name: "紫金矿业", type: "大笔卖出", dir: "bear", price: 17.64, chg: -1.89, note: "3.8万手" },
+    { time: "14:24:15", mkt: "SZ", code: "002371", name: "北方华创", type: "大笔买入", dir: "bull", price: 441.80, chg: 10.00, note: "首板扫货" },
+    { time: "14:23:52", mkt: "SH", code: "688017", name: "绿的谐波", type: "有大买盘", dir: "bull", price: 124.80, chg: 8.34, note: "托单4,200手" }
+  ];
+
+  const state = {
+    mode: "news",
+    simState: "live",
+    activeTab: "wire",
+    wire: { source: "split", urgentOnly: false, keyword: "", expanded: {} },
+    policy: { dept: "all", keyDepts: DEFAULT_KEY_DEPTS.slice(), query: "", activeQuery: "" },
+    notice: { sub: "notice", severity: "all", watchOnly: false, keyword: "", industry: "全部行业" },
+    lhb: { sub: "lhb", date: "2026-11-27", reason: "全部原因", hmMode: "hotmoney", ladderView: "height", collapsed: {} },
+    unusual: {
+      source: "em", emSub: "live", watchOnly: false, market: "ALL", showTypePanel: false,
+      selectedTypes: EM_TYPES.map(t => t.code), histKeyword: "", histDir: "all", histPage: 1,
+      statsKind: "stocks", statsKey: "300308",
+      tdxEnabled: true, tdxDays: 10, tdxDir: "all", tdxKeyword: "", tdxPage: 1
+    },
+    hmCatalog: HOTMONEY_CATALOG.map(x => Object.assign({}, x)),
+    hmDraft: { name: "", seat: "", type: "hotmoney", tier: "自定义", style: "" },
+    stockJump: { code: "300308", name: "中际旭创", mkt: "SZ", price: 162.40, chg: 7.82, fromLabel: "", prevTab: "wire" },
+    drawer: { type: null, payload: null },
+    modalOpen: false,
+    toastOpen: false
+  };
+
+  function esc(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  function clsPct(v) { return v > 0 ? "up" : v < 0 ? "down" : "flat"; }
+  function fmtPct(v) { return (v > 0 ? "+" : "") + Number(v).toFixed(2) + "%"; }
+  function fmtYi(v) { return (v > 0 ? "+" : "") + Number(v).toFixed(2) + "亿"; }
+  function mktBadge(m) {
+    const map = { SH: "tag-sh", SZ: "tag-sz", BJ: "tag-bj" };
+    return `<span class="tag ${map[m] || "tag-gray"}">${esc(m)}</span>`;
+  }
+  function seatTag(seat) {
+    const map = {
+      hotmoney: ["tag-hotmoney", seat.hm ? `游资 · ${seat.hm}` : "游资"],
+      inst: ["tag-inst", "机构专用"],
+      north: ["tag-north", "北向资金"],
+      quant: ["tag-quant", seat.hm ? `量化 · ${seat.hm}` : "量化席位"],
+      retail: ["tag-retail", seat.hm ? `散户 · ${seat.hm}` : "散户"],
+      normal: ["tag-gray", "普通营业部"]
+    };
+    const [cls, txt] = map[seat.type] || map.normal;
+    return `<span class="tag ${cls}">${esc(txt)}</span>`;
+  }
+  function stockLinkHtml(code, name, mkt, price, chg, ctx) {
+    return `<button type="button" class="stock-link" data-act="jump-stock" data-code="${esc(code)}" data-name="${esc(name)}" data-mkt="${esc(mkt || "SZ")}" data-price="${price || 0}" data-chg="${chg || 0}" data-ctx="${esc(ctx || "")}">${esc(name)} <span class="mono" style="font-size:11px;color:var(--text-muted);font-weight:500">${esc(code)}</span></button>`;
+  }
+  function renderSkeleton(rows) {
+    return `
+      <div class="mb-body">
+        <div class="skeleton-grid">
+          <div class="skel-row">${"<div class='skel-box'></div>".repeat(4)}</div>
+          <div class="skel-list">${Array.from({ length: rows || 6 }, (_, i) => `<div class="skel-line" style="width:${92 - (i % 3) * 14}%"></div>`).join("")}</div>
+        </div>
+      </div>`;
+  }
+  function renderEmpty(icon, title, desc, actionsHtml) {
+    return `
+      <div class="mb-body">
+        <div class="state-empty-card">
+          <div class="state-empty-icon">${icon}</div>
+          <h3>${esc(title)}</h3>
+          <p>${desc}</p>
+          ${actionsHtml ? `<div class="state-empty-actions">${actionsHtml}</div>` : ""}
+        </div>
+      </div>`;
+  }
+
+  /* ================= INLINE SVG CHARTS ================= */
+  function svgEmDailyTrend(item) {
+    const days = ["11-24", "11-25", "11-26", "11-27", "11-30"];
+    const maxV = Math.max(10, ...item.trend.map(x => Math.max(x[0], x[1])));
+    const W = 440, H = 158, padL = 32, padR = 14, padT = 14, padB = 24;
+    const cw = (W - padL - padR) / days.length;
+    const ch = H - padT - padB;
+    const bars = item.trend.map((pair, i) => {
+      const x = padL + i * cw + cw * 0.16;
+      const bw = cw * 0.28;
+      const bh1 = (pair[0] / maxV) * ch;
+      const bh2 = (pair[1] / maxV) * ch;
+      const cx = padL + i * cw + cw * 0.5;
+      return `
+        <rect x="${x.toFixed(1)}" y="${(padT + ch - bh1).toFixed(1)}" width="${bw.toFixed(1)}" height="${bh1.toFixed(1)}" rx="2" fill="#c82534" opacity="0.88"><title>${days[i]} 看多 ${pair[0]} 次</title></rect>
+        <rect x="${(x + bw + 4).toFixed(1)}" y="${(padT + ch - bh2).toFixed(1)}" width="${bw.toFixed(1)}" height="${bh2.toFixed(1)}" rx="2" fill="#077b52" opacity="0.82"><title>${days[i]} 看空 ${pair[1]} 次</title></rect>
+        <text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="10" fill="#64748b">${days[i]}</text>`;
+    }).join("");
+    const grid = [0, 0.5, 1].map(r => {
+      const y = padT + ch * (1 - r);
+      return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#e6edf5" stroke-dasharray="3 3"/><text x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="9.5" fill="#8296ab">${Math.round(maxV * r)}</text>`;
+    }).join("");
+    return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:158px;display:block">${grid}${bars}</svg>`;
+  }
+
+  function svgHorizontalBars(items) {
+    const maxV = Math.max(1, ...items.map(x => x.cnt));
+    return items.map(it => {
+      const pct = Math.max(4, Math.round((it.cnt / maxV) * 100));
+      const color = it.dir === "bull" ? "#c82534" : it.dir === "bear" ? "#077b52" : "#64748b";
+      return `
+        <div style="display:grid;grid-template-columns:86px 1fr 40px;align-items:center;gap:8px;margin-bottom:6px;font-size:11.5px">
+          <span style="color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.name)}</span>
+          <div style="height:9px;background:#edf2f8;border-radius:4px;overflow:hidden">
+            <div style="width:${pct}%;height:100%;background:${color};border-radius:4px"></div>
+          </div>
+          <span class="num" style="text-align:right;font-weight:600;color:${color}">${it.cnt}</span>
+        </div>`;
+    }).join("");
+  }
+
+  function svgTdxDailyTrend(daysCount) {
+    const slice = TDX_DAILY.slice(-daysCount);
+    const maxT = Math.max(100, ...slice.map(x => x.bull + x.bear + x.neu));
+    const W = 380, H = 152, padL = 34, padR = 8, padT = 10, padB = 24;
+    const ch = H - padT - padB;
+    const step = (W - padL - padR) / slice.length;
+    const bw = Math.min(22, step * 0.58);
+    const grid = [0, 0.5, 1].map(r => {
+      const y = padT + ch * (1 - r);
+      return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#e6edf5" stroke-dasharray="2 3"/><text x="${padL - 4}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="9" fill="#8296ab">${Math.round(maxT * r)}</text>`;
+    }).join("");
+    const bars = slice.map((d, i) => {
+      const x = padL + i * step + (step - bw) / 2;
+      const hBull = (d.bull / maxT) * ch;
+      const hBear = (d.bear / maxT) * ch;
+      const hNeu = (d.neu / maxT) * ch;
+      const yBull = padT + ch - hBull;
+      const yBear = yBull - hBear;
+      const yNeu = yBear - hNeu;
+      return `
+        <g><title>${d.d}：看多 ${d.bull} / 看空 ${d.bear} / 中性 ${d.neu}</title>
+          <rect x="${x.toFixed(1)}" y="${yBull.toFixed(1)}" width="${bw.toFixed(1)}" height="${hBull.toFixed(1)}" fill="#c82534"/>
+          <rect x="${x.toFixed(1)}" y="${yBear.toFixed(1)}" width="${bw.toFixed(1)}" height="${hBear.toFixed(1)}" fill="#077b52"/>
+          <rect x="${x.toFixed(1)}" y="${yNeu.toFixed(1)}" width="${bw.toFixed(1)}" height="${hNeu.toFixed(1)}" rx="2" fill="#94a3b8"/>
+        </g>
+        <text x="${(x + bw / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="9" fill="#64748b">${d.d.slice(3)}</text>`;
+    }).join("");
+    return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:152px;display:block">${grid}${bars}</svg>`;
+  }
+
+  function svgTdxIntradayHeat() {
+    const W = 320, H = 152, padL = 28, padR = 8, padT = 12, padB = 24;
+    const ch = H - padT - padB;
+    const maxV = Math.max(...TDX_INTRADAY.map(x => x.v));
+    const step = (W - padL - padR) / (TDX_INTRADAY.length - 1);
+    const pts = TDX_INTRADAY.map((p, i) => [padL + i * step, padT + ch - (p.v / maxV) * ch]);
+    const poly = pts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+    const area = `${padL},${padT + ch} ${poly} ${(padL + (TDX_INTRADAY.length - 1) * step).toFixed(1)},${padT + ch}`;
+    const labels = [0, 4, 8, 12, 14].map(i => `<text x="${pts[i][0].toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="9" fill="#64748b">${TDX_INTRADAY[i].t}</text>`).join("");
+    const lunchX = (pts[7][0] + pts[8][0]) / 2;
+    return `
+      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:152px;display:block">
+        <defs><linearGradient id="heatGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1756a5" stop-opacity="0.32"/><stop offset="100%" stop-color="#1756a5" stop-opacity="0.02"/></linearGradient></defs>
+        <line x1="${lunchX.toFixed(1)}" y1="${padT}" x2="${lunchX.toFixed(1)}" y2="${padT + ch}" stroke="#cbd5e1" stroke-dasharray="3 3"/>
+        <text x="${lunchX.toFixed(1)}" y="${padT + 9}" text-anchor="middle" font-size="8.5" fill="#94a3b8">午间休市</text>
+        <polygon points="${area}" fill="url(#heatGrad)"/>
+        <polyline points="${poly}" fill="none" stroke="#1756a5" stroke-width="2" stroke-linejoin="round"/>
+        ${pts.map((p, i) => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="2.6" fill="#1756a5"><title>${TDX_INTRADAY[i].t}：${TDX_INTRADAY[i].v} 条</title></circle>`).join("")}
+        ${labels}
+      </svg>`;
+  }
+
+  function svgMiniKline(stock) {
+    const candles = [
+      [142, 146, 140, 145], [145, 149, 143, 144], [144, 151, 143, 150], [150, 153, 148, 149],
+      [149, 155, 148, 154], [154, 157, 151, 152], [152, 158, 151, 157], [157, 164, 155, 162.4]
+    ];
+    const scale = stock.price ? stock.price / 162.4 : 1;
+    const minP = 138 * scale, maxP = 166 * scale;
+    const W = 620, H = 220, padL = 46, padR = 16, padT = 16, padB = 26;
+    const ch = H - padT - padB;
+    const yOf = v => padT + ch - ((v - minP) / (maxP - minP)) * ch;
+    const step = (W - padL - padR) / candles.length;
+    const items = candles.map((c, i) => {
+      const [o, h, l, cl] = c.map(v => v * scale);
+      const cx = padL + i * step + step * 0.5;
+      const isUp = cl >= o;
+      const col = isUp ? "#c82534" : "#077b52";
+      const top = yOf(Math.max(o, cl)), bot = yOf(Math.min(o, cl));
+      return `
+        <line x1="${cx.toFixed(1)}" y1="${yOf(h).toFixed(1)}" x2="${cx.toFixed(1)}" y2="${yOf(l).toFixed(1)}" stroke="${col}" stroke-width="1.5"/>
+        <rect x="${(cx - 12).toFixed(1)}" y="${top.toFixed(1)}" width="24" height="${Math.max(3, bot - top).toFixed(1)}" fill="${col}" rx="1.5"/>
+        <text x="${cx.toFixed(1)}" y="${H - 7}" text-anchor="middle" font-size="10" fill="#64748b">11-${20 + i}</text>`;
+    }).join("");
+    const maPts = candles.map((c, i) => `${(padL + i * step + step * 0.5).toFixed(1)},${yOf(((c[0] + c[3]) / 2 - 2) * scale).toFixed(1)}`).join(" ");
+    return `
+      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:220px;display:block;background:#fff">
+        ${[0, 0.5, 1].map(r => {
+          const val = minP + (maxP - minP) * r;
+          const y = yOf(val);
+          return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#edf2f7"/><text x="${padL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="10" fill="#728599">${val.toFixed(2)}</text>`;
+        }).join("")}
+        <polyline points="${maPts}" fill="none" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4 2"/>
+        ${items}
+      </svg>`;
+  }
+
+  /* ================= SECONDARY TABS BAR ================= */
+  function renderNewsTabs() {
+    const t = state.activeTab;
+    return `
+      <div class="mb-tabs" role="tablist">
+        <button type="button" data-act="news-tab" data-tab="wire" aria-pressed="${t === "wire"}">快讯 · 彭博 <span class="tab-count">${WIRE_ITEMS.length + BB_ITEMS.length}</span></button>
+        <button type="button" data-act="news-tab" data-tab="policy" aria-pressed="${t === "policy"}">部委政策 <span class="tab-count">${POLICY_ITEMS.length}</span></button>
+        <button type="button" data-act="news-tab" data-tab="notice" aria-pressed="${t === "notice"}">公告 · 研报 <span class="tab-count">${NOTICES.length + STOCK_REPORTS.length}</span></button>
+        <span class="mb-tab-sep" aria-hidden="true"></span>
+        <button type="button" data-act="news-tab" data-tab="lhb" aria-pressed="${t === "lhb"}">龙虎榜 · 涨停 <span class="tab-count">${UPLIMIT_STOCKS.length}</span></button>
+        <span class="mb-tab-sep" aria-hidden="true"></span>
+        <button type="button" data-act="news-tab" data-tab="unusual" aria-pressed="${t === "unusual"}">盘中异动 <span class="tab-count">${state.simState === "empty" ? 0 : 142}</span></button>
+      </div>`;
+  }
+
+  /* ================= VIEW 1: WIRE & BLOOMBERG ================= */
+  function renderWireView() {
+    const w = state.wire;
+    const toolbar = `
+      <div class="mb-toolbar">
+        <div class="mb-buttons">
+          <button type="button" data-act="wire-src" data-val="split" aria-pressed="${w.source === "split"}">双栏全景</button>
+          <button type="button" data-act="wire-src" data-val="cls" aria-pressed="${w.source === "cls"}">财联社电报</button>
+          <button type="button" data-act="wire-src" data-val="sina" aria-pressed="${w.source === "sina"}">新浪财经</button>
+          <button type="button" data-act="wire-src" data-val="bb" aria-pressed="${w.source === "bb"}">彭博 RSS</button>
+        </div>
+        <button type="button" class="mb-action ${w.urgentOnly ? "active" : ""}" data-act="wire-urgent">🔴 仅看标红加急</button>
+        <input type="text" class="mb-input" style="width:190px" placeholder="过滤标题 / 关联股…" value="${esc(w.keyword)}" data-input="wire-kw" />
+        <div class="mb-toolbar-right">
+          <span class="mb-provenance ${state.simState === "degraded" ? "warning" : "live"}"><i></i> ${state.simState === "degraded" ? "彭博 RSS 代理超时 · 保留 14:15 缓存" : "实时轮询 60s · 14:26:12 更新"}</span>
+          <button type="button" class="mb-action" data-act="noop-refresh">↻ 刷新</button>
+        </div>
+      </div>`;
+    if (state.simState === "loading") return toolbar + renderSkeleton(7);
+    if (state.simState === "empty") {
+      return toolbar + renderEmpty("📰", "当前筛选条件下暂无快讯", "暂无匹配的新闻电报或尚未拉取到当日快讯，可清空过滤条件后立即刷新。", `<button type="button" class="mb-action primary" data-act="reset-sim-live">恢复正常盘中数据</button>`);
+    }
+
+    const kw = w.keyword.trim().toLowerCase();
+    const wires = WIRE_ITEMS.filter(it => {
+      if (w.source === "cls" && it.src !== "财联社") return false;
+      if (w.source === "sina" && it.src !== "新浪财经") return false;
+      if (w.urgentOnly && !it.urgent) return false;
+      if (kw && !(`${it.title} ${it.body} ${it.tags.join(" ")} ${it.stocks.map(s => s.name + s.code).join(" ")}`).toLowerCase().includes(kw)) return false;
+      return true;
+    });
+    const bbs = BB_ITEMS.filter(it => !kw || (`${it.title} ${it.desc} ${it.cat}`).toLowerCase().includes(kw));
+
+    let lastDate = "";
+    const wireHtml = wires.length ? wires.map(it => {
+      const divider = it.date !== lastDate ? `<div class="wire-date-divider">${esc(it.date)}${it.date === "2026-11-30" ? " · 今日" : " · 上一交易日"}</div>` : "";
+      lastDate = it.date;
+      const exp = !!w.expanded[it.id];
+      return `${divider}
+        <div class="wire-item ${it.urgent ? "urgent" : ""}">
+          <div class="wire-time mono">${esc(it.time)}</div>
+          <div class="wire-content">
+            <div class="wire-headline" data-act="wire-toggle" data-id="${it.id}">
+              ${it.urgent ? `<span class="tag tag-up">加急</span>` : ""}
+              <span>${esc(it.title)}</span>
+            </div>
+            <div class="wire-body ${exp ? "" : "clamped"}">${esc(it.body)}</div>
+            <div class="wire-meta">
+              <span class="tag ${it.src === "财联社" ? "tag-info" : "tag-warn"}">${esc(it.src)}</span>
+              ${it.tags.map(tg => `<span class="tag tag-gray">${esc(tg)}</span>`).join("")}
+              ${it.stocks.map(s => `<button type="button" class="wire-chip-stock" data-act="jump-stock" data-code="${s.code}" data-name="${esc(s.name)}" data-mkt="${s.mkt}" data-price="${s.price}" data-chg="${s.chg}" data-ctx="快讯 · 彭博">${esc(s.name)} <span class="${clsPct(s.chg)} num">${fmtPct(s.chg)}</span></button>`).join("")}
+              <button type="button" class="inline-act" style="margin-left:auto" data-act="wire-toggle" data-id="${it.id}">${exp ? "收起" : "展开全文"}</button>
+            </div>
+          </div>
+        </div>`;
+    }).join("") : `<div style="padding:28px;text-align:center;color:var(--text-muted)">无匹配中文快讯</div>`;
+
+    const bbWarn = state.simState === "degraded" ? `
+      <div class="mb-warning-bar" style="margin:8px 10px 4px;padding:6px 10px">
+        <span><strong>彭博 RSS 刷新失败</strong> · 已保留 14:15 缓存（5条）· 如国内网络直连受限，请检查系统 HTTP 代理</span>
+        <button type="button" class="mb-action" data-act="reset-sim-live">重试</button>
+      </div>` : "";
+    const bbHtml = bbs.map(b => `
+      <div class="bb-item">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+          <span class="tag tag-gray">${esc(b.cat)}</span>
+          <span class="mono" style="font-size:11px;color:var(--text-muted)">${esc(b.date)} ${esc(b.time)} 北京时间</span>
+        </div>
+        <a class="bb-title" href="${esc(b.url)}" target="_blank" rel="noopener">${esc(b.title)} ↗</a>
+        <div class="bb-desc">${esc(b.desc)}</div>
+      </div>`).join("");
+
+    const showWire = w.source !== "bb";
+    const showBb = w.source === "split" || w.source === "bb";
+    return `${toolbar}
+      <div class="mb-body" style="overflow:hidden">
+        <div class="wire-split ${showWire && showBb ? "" : "single"}">
+          ${showWire ? `
+            <section class="mb-card wire-col">
+              <div class="mb-card-head">
+                <h3>中文7×24电报 <span class="tab-count">${wires.length}</span></h3>
+                <span class="mb-card-meta">点击关联个股胶囊直达看盘 · 点击标题展开</span>
+              </div>
+              <div class="wire-scroll">${wireHtml}</div>
+            </section>` : ""}
+          ${showBb ? `
+            <section class="mb-card wire-col">
+              <div class="mb-card-head">
+                <h3>Bloomberg Markets RSS <span class="tab-count">${bbs.length}</span></h3>
+                <span class="mb-card-meta">北京时间 · 原文可能需要订阅</span>
+              </div>
+              ${bbWarn}
+              <div class="wire-scroll">${bbHtml}</div>
+            </section>` : ""}
+        </div>
+      </div>`;
+  }
+
+  /* ================= VIEW 2: POLICY NEWS ================= */
+  function renderPolicyView() {
+    const p = state.policy;
+    const toolbar = `
+      <div class="mb-toolbar">
+        <input type="text" class="mb-input" style="width:240px" placeholder="检索已入库部委历史政策关键词…" value="${esc(p.query)}" data-input="policy-kw" />
+        <button type="button" class="mb-action primary" data-act="policy-search">搜索历史库</button>
+        ${p.activeQuery ? `<button type="button" class="mb-action" data-act="policy-clear-search">清除检索</button>` : ""}
+        <div class="mb-toolbar-right">
+          <span class="mb-provenance info"><i></i> SQLite 本地已入库 · 覆盖 82 个中央部委</span>
+          <button type="button" class="mb-action" data-act="open-dept-modal">⚙ 自定义重点部门</button>
+        </div>
+      </div>`;
+    if (state.simState === "loading") return toolbar + renderSkeleton(6);
+
+    const activeDeptMeta = ALL_DEPTS.find(d => d.name === p.dept);
+    const filtered = POLICY_ITEMS.filter(it => {
+      if (p.dept !== "all" && it.dept !== p.dept) return false;
+      if (p.activeQuery && !(`${it.title} ${it.summary} ${it.dept}`).toLowerCase().includes(p.activeQuery.toLowerCase())) return false;
+      return true;
+    });
+
+    let rightBody = "";
+    if (activeDeptMeta && activeDeptMeta.restricted) {
+      rightBody = `
+        <div class="state-empty-card" style="margin:36px auto">
+          <div class="state-empty-icon">🔒</div>
+          <h3>${esc(activeDeptMeta.name)} · 站点启用反爬 / 动态渲染限制</h3>
+          <p>该部委官网采用动态 JS 校验或访问频率限制，自动抓取暂无法直接提取正文列表。已诚实保留空态，您可直接前往官网原文栏目浏览。</p>
+          <div class="state-empty-actions">
+            <a class="mb-action primary" href="${esc(activeDeptMeta.url)}" target="_blank" rel="noopener">前往 ${esc(activeDeptMeta.name)} 官网 ↗</a>
+            <button type="button" class="mb-action" data-act="policy-dept" data-dept="all">返回全部部门</button>
+          </div>
+        </div>`;
+    } else if (state.simState === "empty" || !filtered.length) {
+      rightBody = `
+        <div class="state-empty-card" style="margin:36px auto">
+          <div class="state-empty-icon">🏛</div>
+          <h3>暂无匹配的部委政策</h3>
+          <p>当前部门或关键词在本地政策库中无匹配结果，可切换「全部部门」或清空搜索条件。</p>
+          <div class="state-empty-actions">
+            <button type="button" class="mb-action primary" data-act="policy-reset">查看全部入库政策</button>
+          </div>
+        </div>`;
+    } else {
+      rightBody = filtered.map(it => {
+        const isKey = p.keyDepts.includes(it.dept);
+        return `
+          <div class="policy-row">
+            <span class="tag tag-info">${esc(it.dept)}</span>
+            <button type="button" class="inline-act" style="padding:1px 5px" data-act="toggle-key-dept" data-dept="${esc(it.dept)}" title="${isKey ? "移出重点部门" : "加入重点部门"}">${isKey ? "★ 已重点" : "☆ 加重点"}</button>
+            <div style="flex:1;min-width:0">
+              <div class="policy-title" title="${esc(it.title)}">${esc(it.title)}</div>
+              <div class="cell-sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.summary)}</div>
+            </div>
+            <span class="mono" style="font-size:11.5px;color:var(--text-muted);flex:none">${esc(it.date)}</span>
+            <button type="button" class="mb-action" data-act="open-policy-drawer" data-id="${it.id}">站内阅读</button>
+            <a class="inline-act" href="${esc(it.url)}" target="_blank" rel="noopener">官网 ↗</a>
+          </div>`;
+      }).join("");
+    }
+
+    return `${toolbar}
+      <div class="mb-body" style="overflow:hidden">
+        ${p.activeQuery ? `<div class="mb-info-bar"><span>正在检索本地历史库关键词：<strong>「${esc(p.activeQuery)}」</strong> · 命中 ${filtered.length} 条</span><button type="button" class="inline-act" data-act="policy-clear-search">退出检索</button></div>` : ""}
+        <div class="policy-grid">
+          <aside class="dept-sidebar">
+            <div class="dept-section-label"><span>部委快捷筛选</span><span class="tab-count">${p.keyDepts.length} 重点</span></div>
+            <div class="dept-list">
+              <button type="button" class="dept-btn ${p.dept === "all" ? "active" : ""}" data-act="policy-dept" data-dept="all">
+                <span>全部入库部门</span><span class="tab-count">${POLICY_ITEMS.length}</span>
+              </button>
+              ${p.keyDepts.map(name => `
+                <div class="dept-btn ${p.dept === name ? "active" : ""}" data-act="policy-dept" data-dept="${esc(name)}" style="cursor:pointer">
+                  <span>${esc(name)}</span>
+                  <button type="button" class="dept-rm" data-act="remove-key-dept" data-dept="${esc(name)}" title="从重点栏移除">×</button>
+                </div>`).join("")}
+            </div>
+            <div class="dept-footer">
+              <label style="font-size:11px;color:var(--text-muted);font-weight:600">检索全部 82 部门（含受限站演示）</label>
+              <select class="mb-input" style="width:100%" data-change="policy-all-select">
+                <option value="">选择任意部委直达…</option>
+                ${ALL_DEPTS.map(d => `<option value="${esc(d.name)}" ${p.dept === d.name ? "selected" : ""}>${esc(d.name)}${d.restricted ? "（反爬受限演示）" : ""}</option>`).join("")}
+              </select>
+            </div>
+          </aside>
+          <section class="mb-card" style="min-height:0;flex:1">
+            <div class="mb-card-head">
+              <h3>${p.dept === "all" ? "全部部委最新政策" : esc(p.dept) + " · 政策发布列表"}</h3>
+              <span class="mb-card-meta">点击「站内阅读」在右侧抽屉展开原文摘要</span>
+            </div>
+            <div class="wire-scroll">${rightBody}</div>
+          </section>
+        </div>
+      </div>`;
+  }
+
+  /* ================= VIEW 3: NOTICE & RESEARCH REPORTS ================= */
+  function renderNoticeView() {
+    const n = state.notice;
+    const kw = n.keyword.trim().toLowerCase();
+    const toolbar = `
+      <div class="mb-toolbar">
+        <div class="mb-buttons">
+          <button type="button" data-act="notice-sub" data-val="notice" aria-pressed="${n.sub === "notice"}">公司公告</button>
+          <button type="button" data-act="notice-sub" data-val="stock" aria-pressed="${n.sub === "stock"}">个股研报</button>
+          <button type="button" data-act="notice-sub" data-val="industry" aria-pressed="${n.sub === "industry"}">行业研报</button>
+        </div>
+        ${n.sub === "notice" ? `
+          <div class="mb-buttons">
+            <button type="button" data-act="notice-sev" data-val="all" aria-pressed="${n.severity === "all"}">全部</button>
+            <button type="button" data-act="notice-sev" data-val="risk" aria-pressed="${n.severity === "risk"}">高关注</button>
+            <button type="button" data-act="notice-sev" data-val="corp" aria-pressed="${n.severity === "corp"}">资本运作</button>
+          </div>
+          <button type="button" class="mb-action ${n.watchOnly ? "active" : ""}" data-act="notice-watch">★ 仅看自选股</button>` : ""}
+        ${n.sub === "industry" ? `
+          <select class="mb-input" data-change="notice-ind">
+            ${["全部行业", "通信设备", "人形机器人", "半导体", "电力设备"].map(ind => `<option value="${ind}" ${n.industry === ind ? "selected" : ""}>${ind}</option>`).join("")}
+          </select>` : ""}
+        <input type="text" class="mb-input" style="width:190px" placeholder="过滤股票 / 标题 / 机构…" value="${esc(n.keyword)}" data-input="notice-kw" />
+        <div class="mb-toolbar-right">
+          <span class="mb-provenance live"><i></i> 东方财富公告 · 研报中心</span>
+        </div>
+      </div>`;
+    if (state.simState === "loading") return toolbar + renderSkeleton(6);
+    if (state.simState === "empty") return toolbar + renderEmpty("📄", "暂无公告或研报记录", "当前筛选条件下未找到公司公告或机构研报。", `<button type="button" class="mb-action primary" data-act="reset-sim-live">恢复示例数据</button>`);
+
+    if (n.sub === "notice") {
+      const rows = NOTICES.filter(it => {
+        if (n.severity !== "all" && it.sev !== n.severity) return false;
+        if (n.watchOnly && !it.watch) return false;
+        if (kw && !(`${it.name} ${it.code} ${it.title} ${it.col}`).toLowerCase().includes(kw)) return false;
+        return true;
+      });
+      return `${toolbar}
+        <div class="mb-body">
+          <section class="mb-card">
+            <div class="mb-card-head">
+              <h3>上市公司公告 <span class="tab-count">${rows.length}</span></h3>
+              <span class="mb-card-meta">风险/减持/业绩修正标红 · 回购/重大合同/分红标琥珀</span>
+            </div>
+            <div class="mb-table-wrap">
+              <table class="mb-table">
+                <thead><tr><th class="left">公告日期</th><th class="left">证券</th><th class="left">分类</th><th class="left">公告标题</th><th>操作</th></tr></thead>
+                <tbody>
+                  ${rows.map(it => {
+                    const sevTag = it.sev === "risk" ? `<span class="tag tag-risk">高关注 · ${esc(it.col)}</span>` : it.sev === "corp" ? `<span class="tag tag-corp">资本运作 · ${esc(it.col)}</span>` : `<span class="tag tag-gray">${esc(it.col)}</span>`;
+                    return `<tr>
+                      <td class="left mono" style="color:var(--text-muted)">${esc(it.date)}</td>
+                      <td class="left">${mktBadge(it.mkt)} ${stockLinkHtml(it.code, it.name, it.mkt, it.price, it.chg, "公告 · 研报")} ${it.watch ? `<span class="tag tag-warn">自选</span>` : ""}</td>
+                      <td class="left">${sevTag}</td>
+                      <td class="left" style="font-weight:${it.sev === "risk" ? "650" : "500"};color:${it.sev === "risk" ? "var(--up)" : "var(--text)"}">${esc(it.title)}</td>
+                      <td><button type="button" class="inline-act" data-act="open-report-drawer" data-kind="notice" data-id="${it.id}">摘要</button> <button type="button" class="inline-act" data-act="jump-stock" data-code="${it.code}" data-name="${esc(it.name)}" data-mkt="${it.mkt}" data-price="${it.price}" data-chg="${it.chg}" data-ctx="公司公告">看盘 ↗</button></td>
+                    </tr>`;
+                  }).join("")}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>`;
+    }
+
+    if (n.sub === "stock") {
+      const rows = STOCK_REPORTS.filter(it => !kw || (`${it.name} ${it.code} ${it.title} ${it.org} ${it.ind}`).toLowerCase().includes(kw));
+      return `${toolbar}
+        <div class="mb-body">
+          <section class="mb-card">
+            <div class="mb-card-head"><h3>个股深度研报 <span class="tab-count">${rows.length}</span></h3><span class="mb-card-meta">按评级变动突出显示调高/首次覆盖</span></div>
+            <div class="mb-table-wrap">
+              <table class="mb-table">
+                <thead><tr><th class="left">日期</th><th class="left">证券</th><th class="left">行业</th><th class="left">研报标题</th><th class="left">机构</th><th class="left">评级 / 变动</th><th>操作</th></tr></thead>
+                <tbody>
+                  ${rows.map(it => {
+                    const chgCls = it.change === "调高" ? "tag-bull" : it.change === "首次" ? "tag-info" : it.change === "调低" ? "tag-bear" : "tag-gray";
+                    return `<tr>
+                      <td class="left mono" style="color:var(--text-muted)">${esc(it.date)}</td>
+                      <td class="left">${mktBadge(it.mkt)} ${stockLinkHtml(it.code, it.name, it.mkt, it.price, it.chg, "个股研报")}</td>
+                      <td class="left"><span class="tag tag-gray">${esc(it.ind)}</span></td>
+                      <td class="left" style="font-weight:500">${esc(it.title)}</td>
+                      <td class="left">${esc(it.org)}</td>
+                      <td class="left"><span class="tag tag-info">${esc(it.rating)}</span> <span class="tag ${chgCls}">${esc(it.change)}</span></td>
+                      <td><button type="button" class="inline-act" data-act="jump-stock" data-code="${it.code}" data-name="${esc(it.name)}" data-mkt="${it.mkt}" data-price="${it.price}" data-chg="${it.chg}" data-ctx="个股研报">看盘 ↗</button></td>
+                    </tr>`;
+                  }).join("")}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>`;
+    }
+
+    const rows = IND_REPORTS.filter(it => (n.industry === "全部行业" || it.ind === n.industry) && (!kw || (`${it.ind} ${it.title} ${it.org} ${it.summary}`).toLowerCase().includes(kw)));
+    return `${toolbar}
+      <div class="mb-body">
+        <section class="mb-card">
+          <div class="mb-card-head"><h3>行业专题研报 <span class="tab-count">${rows.length}</span></h3><span class="mb-card-meta">点击「正文预览」打开右侧阅读抽屉</span></div>
+          <div class="mb-table-wrap">
+            <table class="mb-table">
+              <thead><tr><th class="left">日期</th><th class="left">行业</th><th class="left">标题与核心观点</th><th class="left">研究机构</th><th class="left">行业评级</th><th>操作</th></tr></thead>
+              <tbody>
+                ${rows.map(it => `<tr>
+                  <td class="left mono" style="color:var(--text-muted)">${esc(it.date)}</td>
+                  <td class="left"><span class="tag tag-info">${esc(it.ind)}</span></td>
+                  <td class="left"><div style="font-weight:600">${esc(it.title)}</div><div class="cell-sub">${esc(it.summary)}</div></td>
+                  <td class="left">${esc(it.org)}</td>
+                  <td class="left"><span class="tag tag-bull">${esc(it.rating)}</span></td>
+                  <td><button type="button" class="mb-action" data-act="open-report-drawer" data-kind="industry" data-id="${it.id}">正文预览</button></td>
+                </tr>`).join("")}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>`;
+  }
+
+  /* ================= VIEW 4: LHB & UPLIMIT LADDER ================= */
+  function renderLhbView() {
+    const l = state.lhb;
+    const isFallback = state.simState !== "empty";
+    const toolbar = `
+      <div class="mb-toolbar">
+        <div class="mb-buttons">
+          <button type="button" data-act="lhb-sub" data-val="lhb" aria-pressed="${l.sub === "lhb"}">龙虎榜明细</button>
+          <button type="button" data-act="lhb-sub" data-val="hm" aria-pressed="${l.sub === "hm"}">游资 · 机构动向</button>
+          <button type="button" data-act="lhb-sub" data-val="ladder" aria-pressed="${l.sub === "ladder"}">涨停梯队</button>
+        </div>
+        <input type="date" class="mb-input mono" value="${esc(l.date)}" data-change="lhb-date" />
+        ${l.sub === "lhb" ? `
+          <select class="mb-input" data-change="lhb-reason">
+            ${["全部原因", "日涨幅偏离值达7%的证券", "日换手率达到30%的证券", "有价格涨跌幅限制的日收盘价格涨幅达到15%", "当日换手率达到20%的证券"].map(r => `<option value="${esc(r)}" ${l.reason === r ? "selected" : ""}>${esc(r)}</option>`).join("")}
+          </select>` : ""}
+        <div class="mb-toolbar-right">
+          ${isFallback ? `<span class="mb-provenance warning"><i></i> 盘中尚未发布 · 自动回退至最近交易日 2026-11-27</span>` : `<span class="mb-provenance info"><i></i> 指定日期 2026-11-29（非交易日）</span>`}
+          <button type="button" class="mb-action" data-act="open-hm-manager">📋 游资名录维护 (${state.hmCatalog.length})</button>
+        </div>
+      </div>`;
+    if (state.simState === "loading") return toolbar + renderSkeleton(6);
+    if (state.simState === "empty") {
+      return toolbar + renderEmpty("📅", "2026-11-29（休市日 / 当日龙虎榜 17:00 后发布）暂无数据", "您显式选择了历史日期，界面遵循「不静默串日」原则，不会自动替换为其他交易日数据。", `<button type="button" class="mb-action primary" data-act="reset-sim-live">查看最近交易日 2026-11-27</button>`);
+    }
+
+    if (l.sub === "lhb") {
+      const rows = LHB_LIST.filter(it => l.reason === "全部原因" || it.reasons.includes(l.reason));
+      return `${toolbar}
+        <div class="mb-body">
+          <section class="mb-card">
+            <div class="mb-card-head">
+              <h3>龙虎榜上榜明细 · 2026-11-27 <span class="tab-count">${rows.length}</span></h3>
+              <span class="mb-card-meta">点击任意行或「席位明细」展开买5 / 卖5游资机构抽屉</span>
+            </div>
+            <div class="mb-table-wrap">
+              <table class="mb-table">
+                <thead><tr><th class="left">证券</th><th>收盘价</th><th>涨跌幅</th><th>龙虎净买</th><th>龙虎买入</th><th>龙虎卖出</th><th>占总成交</th><th class="left">上榜原因</th><th>操作</th></tr></thead>
+                <tbody>
+                  ${rows.map(it => `<tr class="clickable" data-act="open-lhb-seats" data-code="${it.code}">
+                    <td class="left">${mktBadge(it.mkt)} <strong>${esc(it.name)}</strong> <span class="mono" style="font-size:11px;color:var(--text-muted)">${it.code}</span></td>
+                    <td class="num">${it.price.toFixed(2)}</td>
+                    <td class="num ${clsPct(it.chg)}" style="font-weight:650">${fmtPct(it.chg)}</td>
+                    <td class="num ${clsPct(it.netBuy)}" style="font-weight:700">${fmtYi(it.netBuy)}</td>
+                    <td class="num up">${it.buyTotal.toFixed(2)}亿</td>
+                    <td class="num down">${it.sellTotal.toFixed(2)}亿</td>
+                    <td class="num">${it.ratio.toFixed(1)}%</td>
+                    <td class="left"><span class="cell-ellipsis" style="max-width:250px">${esc(it.reasons.join("；"))}</span></td>
+                    <td><button type="button" class="mb-action" data-act="open-lhb-seats" data-code="${it.code}">席位明细</button></td>
+                  </tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>`;
+    }
+
+    if (l.sub === "hm") {
+      return `${toolbar}
+        <div class="mb-body">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <div class="mb-buttons">
+              <button type="button" data-act="lhb-hm-mode" data-val="hotmoney" aria-pressed="${l.hmMode === "hotmoney"}">游资日汇总 (${HOTMONEY_DAILY.length})</button>
+              <button type="button" data-act="lhb-hm-mode" data-val="inst" aria-pressed="${l.hmMode === "inst"}">机构专用日汇总 (${INST_DAILY.length})</button>
+            </div>
+            <span style="font-size:11.5px;color:var(--text-muted)">注：游资席位归属基于市场公开社区共识整理，仅供参考</span>
+          </div>
+          ${l.hmMode === "hotmoney" ? `
+            <section class="mb-card">
+              <div class="mb-table-wrap">
+                <table class="mb-table">
+                  <thead><tr><th class="left">游资名称 / 风格</th><th>涉及股数</th><th>净买入</th><th>买入额</th><th>卖出额</th><th class="left">当日操作个股（点击看盘）</th></tr></thead>
+                  <tbody>
+                    ${HOTMONEY_DAILY.map(h => `<tr>
+                      <td class="left"><span class="tag tag-hotmoney">${esc(h.name)}</span> <span class="tag tag-gray">${esc(h.tier)}</span><div class="cell-sub">${esc(h.style)}</div></td>
+                      <td class="num">${h.count}</td>
+                      <td class="num ${clsPct(h.netBuy)}" style="font-weight:700">${fmtYi(h.netBuy)}</td>
+                      <td class="num up">${h.buyTotal.toFixed(2)}亿</td>
+                      <td class="num down">${h.sellTotal.toFixed(2)}亿</td>
+                      <td class="left">${h.actions.map(a => `<button type="button" class="hm-stock-chip" data-act="jump-stock" data-code="${a.code}" data-name="${esc(a.name)}" data-mkt="${a.mkt}" data-price="${a.price}" data-chg="${a.chg}" data-ctx="游资动向 · ${h.name}"><strong>${esc(a.name)}</strong><span class="num ${a.dir === "buy" ? "up" : "down"}">${a.dir === "buy" ? "买" : "卖"} ${Math.abs(a.amt).toFixed(2)}亿</span></button>`).join("")}</td>
+                    </tr>`).join("")}
+                  </tbody>
+                </table>
+              </div>
+            </section>` : `
+            <section class="mb-card">
+              <div class="mb-table-wrap">
+                <table class="mb-table">
+                  <thead><tr><th class="left">证券</th><th>涨跌幅</th><th>买席数 / 卖席数</th><th>机构买入</th><th>机构卖出</th><th>机构净买</th><th>操作</th></tr></thead>
+                  <tbody>
+                    ${INST_DAILY.map(it => `<tr>
+                      <td class="left">${mktBadge(it.mkt)} ${stockLinkHtml(it.code, it.name, it.mkt, it.price, it.chg, "机构动向")}</td>
+                      <td class="num ${clsPct(it.chg)}">${fmtPct(it.chg)}</td>
+                      <td class="num"><span class="up">${it.buyCnt}买</span> / <span class="down">${it.sellCnt}卖</span></td>
+                      <td class="num up">${it.buyAmt.toFixed(2)}亿</td>
+                      <td class="num down">${it.sellAmt.toFixed(2)}亿</td>
+                      <td class="num ${clsPct(it.net)}" style="font-weight:700">${fmtYi(it.net)}</td>
+                      <td><button type="button" class="inline-act" data-act="open-lhb-seats" data-code="${it.code}">看席位</button></td>
+                    </tr>`).join("")}
+                  </tbody>
+                </table>
+              </div>
+            </section>`}
+        </div>`;
+    }
+
+    // Uplimit Ladder (4 sub-views)
+    const lv = l.ladderView;
+    const kpiHtml = `
+      <div class="kpi-strip">
+        <div class="kpi-tile"><span class="kpi-label">今日涨停数 <span class="tag tag-up">强情绪</span></span><span class="kpi-val up num">68</span><span class="kpi-sub">较昨日 +14 只 · 20cm 9只</span></div>
+        <div class="kpi-tile"><span class="kpi-label">最高连板高度</span><span class="kpi-val num" style="color:var(--accent)">6 连板</span><span class="kpi-sub">中大力德（一字 · 人形机器人）</span></div>
+        <div class="kpi-tile"><span class="kpi-label">封板率 / 炸板</span><span class="kpi-val num">77.3%</span><span class="kpi-sub">炸板 20 只 · 承接良好</span></div>
+        <div class="kpi-tile"><span class="kpi-label">领涨主线板块</span><span class="kpi-val num" style="font-size:17px">人形机器人</span><span class="kpi-sub">16 涨停 · CPO光模块 12 涨停</span></div>
+      </div>`;
+    const subSwitch = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div class="mb-buttons">
+          <button type="button" data-act="ladder-view" data-val="height" aria-pressed="${lv === "height"}">涨停高度阶梯</button>
+          <button type="button" data-act="ladder-view" data-val="plate" aria-pressed="${lv === "plate"}">板块热度</button>
+          <button type="button" data-act="ladder-view" data-val="hot" aria-pressed="${lv === "hot"}">个股热度</button>
+          <button type="button" data-act="ladder-view" data-val="broken" aria-pressed="${lv === "broken"}">炸板股 (${BROKEN_STOCKS.length})</button>
+        </div>
+        <span style="font-size:11.5px;color:var(--text-muted)">左色条编码：红=一字 · 琥珀=T字 · 蓝=自然 · 橙=烂板 · 点击题材胶囊展开成分抽屉</span>
+      </div>`;
+
+    let ladderBody = "";
+    if (lv === "height") {
+      const heights = [6, 4, 3, 2, 1];
+      ladderBody = heights.map(h => {
+        const list = UPLIMIT_STOCKS.filter(s => s.height === h);
+        const col = !!l.collapsed[h];
+        return `
+          <div class="ladder-group">
+            <div class="ladder-head" data-act="toggle-ladder-group" data-h="${h}">
+              <div style="display:flex;align-items:center;gap:8px">
+                <span class="tag ${h >= 4 ? "tag-up" : h >= 2 ? "tag-info" : "tag-gray"}">${h === 1 ? "首板" : h + "连板"}</span>
+                <strong>${list.length} 只</strong>
+              </div>
+              <span style="font-size:11.5px;color:var(--text-muted)">${col ? "展开 ▾" : "收起 ▴"}</span>
+            </div>
+            ${col ? "" : `<div class="ladder-cards">${list.map(s => `
+              <div class="ladder-card b-${s.boardType}">
+                <div class="ladder-top">
+                  <div>${mktBadge(s.mkt)} ${stockLinkHtml(s.code, s.name, s.mkt, s.price, s.chg, "涨停梯队 · " + s.heightLabel)}</div>
+                  <span class="tag tag-board-${s.boardType}">${esc(s.boardLabel)}</span>
+                </div>
+                <div class="ladder-metrics num">
+                  <span>首封 <strong class="mono">${s.firstTime}</strong></span>
+                  <span>封单 <strong class="up">${s.sealAmt.toFixed(2)}亿</strong></span>
+                  <span>换手 <strong>${s.turnoverRate.toFixed(1)}%</strong></span>
+                  <span>开板 <strong>${s.openCnt}次</strong></span>
+                </div>
+                <div class="ladder-plates">${s.plates.map(pl => `<button type="button" class="plate-chip" data-act="open-plate-drawer" data-plate="${esc(pl)}">${esc(pl)}</button>`).join("")}</div>
+              </div>`).join("")}</div>`}
+          </div>`;
+      }).join("");
+    } else if (lv === "plate") {
+      ladderBody = `
+        <section class="mb-card"><div class="mb-table-wrap"><table class="mb-table">
+          <thead><tr><th class="left">概念 / 行业板块</th><th>涨停数</th><th>炸板数</th><th>平均涨幅</th><th class="left">最高标</th><th>成分抽屉</th></tr></thead>
+          <tbody>${UPLIMIT_PLATES.map(pl => `<tr class="clickable" data-act="open-plate-drawer" data-plate="${esc(pl.name)}">
+            <td class="left" style="font-weight:650">${esc(pl.name)}</td>
+            <td class="num up" style="font-weight:700">${pl.upCount}</td>
+            <td class="num flat">${pl.brokenCount}</td>
+            <td class="num up">${fmtPct(pl.avgChg)}</td>
+            <td class="left"><span class="tag tag-up">${esc(pl.topHeight)}</span></td>
+            <td><button type="button" class="mb-action" data-act="open-plate-drawer" data-plate="${esc(pl.name)}">查看成分</button></td>
+          </tr>`).join("")}</tbody>
+        </table></div></section>`;
+    } else if (lv === "hot") {
+      const sorted = UPLIMIT_STOCKS.slice().sort((a, b) => b.hotScore - a.hotScore);
+      ladderBody = `
+        <section class="mb-card"><div class="mb-table-wrap"><table class="mb-table">
+          <thead><tr><th class="left">证券</th><th>连板 / 板型</th><th>封单额</th><th class="left">人气热度分</th><th class="left">所属主线</th></tr></thead>
+          <tbody>${sorted.map(s => `<tr>
+            <td class="left">${mktBadge(s.mkt)} ${stockLinkHtml(s.code, s.name, s.mkt, s.price, s.chg, "个股热度")}</td>
+            <td><span class="tag tag-up">${esc(s.heightLabel)}</span> <span class="tag tag-board-${s.boardType}">${esc(s.boardLabel)}</span></td>
+            <td class="num up">${s.sealAmt.toFixed(2)}亿</td>
+            <td class="left" style="width:180px"><div style="display:flex;align-items:center;gap:8px"><div style="flex:1;height:7px;background:#edf2f8;border-radius:4px;overflow:hidden"><div style="width:${s.hotScore}%;height:100%;background:var(--up)"></div></div><strong class="num">${s.hotScore}</strong></div></td>
+            <td class="left">${s.plates.map(pl => `<button type="button" class="plate-chip" data-act="open-plate-drawer" data-plate="${esc(pl)}">${esc(pl)}</button>`).join(" ")}</td>
+          </tr>`).join("")}</tbody>
+        </table></div></section>`;
+    } else {
+      ladderBody = `
+        <section class="mb-card"><div class="mb-table-wrap"><table class="mb-table">
+          <thead><tr><th class="left">证券</th><th>现价</th><th>最新涨幅</th><th>触及涨停</th><th>开板时间</th><th>开板次数</th><th>换手率</th><th class="left">题材板块</th></tr></thead>
+          <tbody>${BROKEN_STOCKS.map(s => `<tr>
+            <td class="left">${mktBadge(s.mkt)} ${stockLinkHtml(s.code, s.name, s.mkt, s.price, s.chg, "炸板股")}</td>
+            <td class="num">${s.price.toFixed(2)}</td>
+            <td class="num ${clsPct(s.chg)}" style="font-weight:650">${fmtPct(s.chg)}</td>
+            <td class="num up">${fmtPct(s.maxChg)}</td>
+            <td class="mono">${s.breakTime}</td>
+            <td class="num">${s.openCnt}次</td>
+            <td class="num">${s.turnoverRate.toFixed(1)}%</td>
+            <td class="left">${s.plates.map(pl => `<button type="button" class="plate-chip" data-act="open-plate-drawer" data-plate="${esc(pl)}">${esc(pl)}</button>`).join(" ")}</td>
+          </tr>`).join("")}</tbody>
+        </table></div></section>`;
+    }
+    return `${toolbar}<div class="mb-body">${kpiHtml}${subSwitch}${ladderBody}</div>`;
+  }
+
+  /* ================= VIEW 5: UNUSUAL (EASTMONEY & TDX) ================= */
+  function renderUnusualView() {
+    const u = state.unusual;
+    const topBar = `
+      <div class="mb-toolbar">
+        <div class="mb-buttons">
+          <button type="button" data-act="unusual-src" data-val="em" aria-pressed="${u.source === "em"}">东方财富异动</button>
+          <button type="button" data-act="unusual-src" data-val="tdx" aria-pressed="${u.source === "tdx"}">通达信异动 · 统计</button>
+        </div>
+        ${u.source === "em" ? `
+          <div class="mb-buttons">
+            <button type="button" data-act="em-sub" data-val="live" aria-pressed="${u.emSub === "live"}">实时监控</button>
+            <button type="button" data-act="em-sub" data-val="hist" aria-pressed="${u.emSub === "hist"}">历史明细</button>
+            <button type="button" data-act="em-sub" data-val="stats" aria-pressed="${u.emSub === "stats"}">异动统计</button>
+          </div>
+          ${u.emSub === "live" ? `
+            <button type="button" class="mb-action ${u.watchOnly ? "active" : ""}" data-act="em-watch">★ 仅看自选</button>
+            <div class="mb-buttons">
+              ${[["ALL", "全市场"], ["SH", "沪"], ["SZ", "深"], ["BJ", "北"]].map(([k, lb]) => `<button type="button" data-act="em-mkt" data-val="${k}" aria-pressed="${u.market === k}">${lb}</button>`).join("")}
+            </div>
+            <button type="button" class="mb-action ${u.showTypePanel ? "active" : ""}" data-act="em-type-panel">⚙ 22类异动 (${u.selectedTypes.length}/22)</button>` : ""}
+          <div class="mb-toolbar-right">
+            <span class="mb-provenance ${state.simState === "degraded" ? "warning" : "live"}"><i></i> ${state.simState === "degraded" ? "单轮刷新超时 · 保留 14:24 快照" : "东方财富 push2ex · 实时监控"}</span>
+          </div>` : `
+          <button type="button" class="switch-btn ${u.tdxEnabled && state.simState !== "empty" ? "on" : ""}" data-act="tdx-toggle">
+            <span class="switch-track"></span>
+            <span>盘中 30s 采集：${u.tdxEnabled && state.simState !== "empty" ? "运行中" : "已关闭"}</span>
+          </button>
+          <div class="mb-buttons">
+            ${[5, 10, 20].map(d => `<button type="button" data-act="tdx-days" data-val="${d}" aria-pressed="${u.tdxDays === d}">近${d}日</button>`).join("")}
+          </div>
+          <div class="mb-toolbar-right">
+            <button type="button" class="mb-action primary" data-act="show-tdx-toast">🔔 触发合并浮窗</button>
+          </div>`}
+      </div>`;
+
+    if (state.simState === "loading") return topBar + renderSkeleton(7);
+
+    // EASTMONEY BRANCH
+    if (u.source === "em") {
+      const typePanel = u.emSub === "live" && u.showTypePanel ? `
+        <div class="type-panel">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:12px">东方财富 22 类异动精细勾选（12看多 + 10看空）</strong>
+            <div style="display:flex;gap:6px">
+              <button type="button" class="mb-action" data-act="em-types-preset" data-val="all">全选</button>
+              <button type="button" class="mb-action" data-act="em-types-preset" data-val="bull">仅看多 (12)</button>
+              <button type="button" class="mb-action" data-act="em-types-preset" data-val="bear">仅看空 (10)</button>
+              <button type="button" class="mb-action" data-act="em-types-preset" data-val="none">清空</button>
+            </div>
+          </div>
+          <div class="type-row"><span class="type-row-label up">看多 (12)</span>${EM_TYPES.filter(t => t.dir === "bull").map(t => `<button type="button" class="type-chip bull ${u.selectedTypes.includes(t.code) ? "selected" : ""}" data-act="em-type-toggle" data-code="${t.code}">${esc(t.name)}</button>`).join("")}</div>
+          <div class="type-row"><span class="type-row-label down">看空 (10)</span>${EM_TYPES.filter(t => t.dir === "bear").map(t => `<button type="button" class="type-chip bear ${u.selectedTypes.includes(t.code) ? "selected" : ""}" data-act="em-type-toggle" data-code="${t.code}">${esc(t.name)}</button>`).join("")}</div>
+        </div>` : "";
+      if (state.simState === "empty") return topBar + typePanel + renderEmpty("⚡", "东方财富异动暂无匹配记录", "当前勾选类型、市场或自选过滤条件下暂无异动数据。", `<button type="button" class="mb-action primary" data-act="reset-sim-live">恢复全部异动</button>`);
+
+      if (u.emSub === "live") {
+        const rows = EM_LIVE_ROWS.filter(r => {
+          if (u.watchOnly && !r.watch) return false;
+          if (u.market !== "ALL" && r.mkt !== u.market) return false;
+          if (!u.selectedTypes.includes(r.typeCode)) return false;
+          return true;
+        });
+        return `${topBar}${typePanel}
+          <div class="mb-body">
+            ${state.simState === "degraded" ? `<div class="mb-warning-bar"><span><strong>拉取超时</strong> · 已保留上一轮异动列表，不影响继续看盘与历史查询</span><button type="button" class="mb-action" data-act="reset-sim-live">立即重试</button></div>` : ""}
+            <section class="mb-card">
+              <div class="mb-card-head"><h3>实时盘中异动流 <span class="tab-count">${rows.length}</span></h3><span class="mb-card-meta">红=看多异动 · 绿=看空异动 · 点击证券直达 K 线</span></div>
+              <div class="mb-table-wrap"><table class="mb-table">
+                <thead><tr><th class="left">时间</th><th class="left">证券</th><th class="left">异动类型</th><th>现价</th><th>涨跌幅</th><th class="left">盘口触发说明</th><th class="left">所属行业</th></tr></thead>
+                <tbody>${rows.length ? rows.map(r => `<tr>
+                  <td class="left mono" style="color:var(--text-muted)">${r.time}</td>
+                  <td class="left">${mktBadge(r.mkt)} ${stockLinkHtml(r.code, r.name, r.mkt, r.price, r.chg, "东财实时异动")} ${r.watch ? `<span class="tag tag-warn">自选</span>` : ""}</td>
+                  <td class="left"><span class="tag ${r.dir === "bull" ? "tag-bull" : "tag-bear"}">${esc(r.typeName)}</span></td>
+                  <td class="num">${r.price.toFixed(2)}</td>
+                  <td class="num ${clsPct(r.chg)}" style="font-weight:650">${fmtPct(r.chg)}</td>
+                  <td class="left">${esc(r.info)}</td>
+                  <td class="left"><span class="tag tag-gray">${esc(r.ind)}</span></td>
+                </tr>`).join("") : `<tr><td colspan="7" style="text-align:center;padding:24px;color:var(--text-muted)">当前勾选条件下无匹配异动</td></tr>`}</tbody>
+              </table></div>
+            </section>
+          </div>`;
+      }
+
+      if (u.emSub === "hist") {
+        const kw = u.histKeyword.trim().toLowerCase();
+        const rows = EM_LIVE_ROWS.filter(r => (u.histDir === "all" || r.dir === u.histDir) && (!kw || (`${r.code} ${r.name} ${r.typeName} ${r.ind}`).toLowerCase().includes(kw)));
+        return `${topBar}
+          <div class="mb-body">
+            <div class="mb-card" style="padding:8px 12px;flex-direction:row;align-items:center;gap:8px;flex-wrap:wrap">
+              <input type="text" class="mb-input" style="width:190px" placeholder="代码 / 名称 / 行业…" value="${esc(u.histKeyword)}" data-input="em-hist-kw" />
+              <div class="mb-buttons">
+                <button type="button" data-act="em-hist-dir" data-val="all" aria-pressed="${u.histDir === "all"}">全部方向</button>
+                <button type="button" data-act="em-hist-dir" data-val="bull" aria-pressed="${u.histDir === "bull"}">仅看多</button>
+                <button type="button" data-act="em-hist-dir" data-val="bear" aria-pressed="${u.histDir === "bear"}">仅看空</button>
+              </div>
+              <span class="mb-card-meta" style="margin-left:auto">SQLite 归档库 · 共 1,248 条 · 第 ${u.histPage} / 25 页</span>
+              <button type="button" class="mb-action" data-act="em-hist-page" data-delta="-1" ${u.histPage <= 1 ? "disabled" : ""}>上一页</button>
+              <button type="button" class="mb-action" data-act="em-hist-page" data-delta="1" ${u.histPage >= 25 ? "disabled" : ""}>下一页</button>
+            </div>
+            <section class="mb-card">
+              <div class="mb-table-wrap"><table class="mb-table">
+                <thead><tr><th class="left">归档时间</th><th class="left">证券</th><th class="left">异动类型</th><th>涨跌幅</th><th class="left">行业</th><th class="left">异动详情</th></tr></thead>
+                <tbody>${rows.map(r => `<tr>
+                  <td class="left mono" style="color:var(--text-muted)">2026-11-30 ${r.time}</td>
+                  <td class="left">${mktBadge(r.mkt)} ${stockLinkHtml(r.code, r.name, r.mkt, r.price, r.chg, "东财历史异动")}</td>
+                  <td class="left"><span class="tag ${r.dir === "bull" ? "tag-bull" : "tag-bear"}">${esc(r.typeName)}</span></td>
+                  <td class="num ${clsPct(r.chg)}">${fmtPct(r.chg)}</td>
+                  <td class="left"><span class="tag tag-gray">${esc(r.ind)}</span></td>
+                  <td class="left">${esc(r.info)}</td>
+                </tr>`).join("")}</tbody>
+              </table></div>
+            </section>
+          </div>`;
+      }
+
+      // EM Stats
+      const curList = EM_STATS[u.statsKind] || EM_STATS.stocks;
+      const selObj = curList.find(x => x.key === u.statsKey) || curList[0];
+      const rankCol = (title, kind, items) => `
+        <section class="mb-card">
+          <div class="mb-card-head"><h3>${title}</h3><span class="mb-card-meta">点击联动趋势图</span></div>
+          <div>${items.map((it, idx) => {
+            const tot = it.bull + it.bear;
+            const bp = Math.round((it.bull / tot) * 100);
+            const active = u.statsKind === kind && selObj.key === it.key;
+            return `<div class="rank-item ${active ? "selected" : ""}" data-act="em-stats-sel" data-kind="${kind}" data-key="${esc(it.key)}">
+              <span class="rank-num">${idx + 1}</span>
+              <span class="rank-name">${esc(it.name)}</span>
+              <div class="rank-mini-bar"><div class="b-bull" style="width:${bp}%"></div><div class="b-bear" style="width:${100 - bp}%"></div></div>
+              <span class="num" style="font-size:11.5px"><strong class="up">${it.bull}</strong>/<span class="down">${it.bear}</span></span>
+            </div>`;
+          }).join("")}</div>
+        </section>`;
+      return `${topBar}
+        <div class="mb-body">
+          <div class="ranks-3col">
+            ${rankCol("活跃个股 Top", "stocks", EM_STATS.stocks)}
+            ${rankCol("活跃行业 Top", "industries", EM_STATS.industries)}
+            ${rankCol("活跃概念 Top", "concepts", EM_STATS.concepts)}
+          </div>
+          <div class="charts-2col">
+            <section class="mb-card">
+              <div class="mb-card-head"><h3>逐日多空异动趋势 · ${esc(selObj.name)}</h3><span class="mb-card-meta"><span class="up">■ 看多</span> <span class="down" style="margin-left:6px">■ 看空</span></span></div>
+              <div class="chart-box">${svgEmDailyTrend(selObj)}</div>
+            </section>
+            <section class="mb-card">
+              <div class="mb-card-head"><h3>当日异动类型分布 Top</h3><span class="mb-card-meta">共 631 条归档异动</span></div>
+              <div class="chart-box">${svgHorizontalBars(EM_STATS.todayTypes)}</div>
+            </section>
+          </div>
+        </div>`;
+    }
+
+    // TDX BRANCH
+    const isOff = !u.tdxEnabled || state.simState === "empty";
+    const isDeg = state.simState === "degraded";
+    const cursorBar = `
+      <div class="cursor-strip">
+        <span style="font-size:11.5px;font-weight:650;color:var(--text-secondary)">三市独立游标：</span>
+        ${isOff ? `
+          <span class="cursor-pill off"><i class="cursor-dot"></i> 沪市 SH · 采集未开启</span>
+          <span class="cursor-pill off"><i class="cursor-dot"></i> 深市 SZ · 采集未开启</span>
+          <span class="cursor-pill off"><i class="cursor-dot"></i> 北交所 BJ · 采集未开启</span>` : `
+          <span class="cursor-pill ok"><i class="cursor-dot"></i> 沪市 SH · 基线就绪 · 游标 #1,842</span>
+          <span class="cursor-pill ${isDeg ? "warn" : "ok"}"><i class="cursor-dot"></i> ${isDeg ? "深市 SZ · 分页中断 · 保留游标 #2,600 下轮续读" : "深市 SZ · 基线就绪 · 游标 #2,914"}</span>
+          <span class="cursor-pill ${isDeg ? "baseline" : "ok"}"><i class="cursor-dot"></i> ${isDeg ? "北交所 BJ · 首轮建立基线中（不补发历史通知）" : "北交所 BJ · 基线就绪 · 游标 #318"}</span>`}
+      </div>`;
+    if (isOff) {
+      return topBar + cursorBar + renderEmpty("📡", "通达信盘中 30s 异动采集未开启", "开启后将对沪市 / 深市 / 北交所独立维护当日游标；首轮仅建立基线不补发历史通知，后续增量入库并支持合并浮窗提醒。", `<button type="button" class="mb-action primary" data-act="tdx-enable-now">开启盘中 30s 采集</button>`);
+    }
+
+    const kw = u.tdxKeyword.trim().toLowerCase();
+    const details = TDX_DETAILS.filter(r => (u.tdxDir === "all" || r.dir === u.tdxDir) && (!kw || (`${r.code} ${r.name} ${r.type} ${r.detail}`).toLowerCase().includes(kw)));
+    return `${topBar}${cursorBar}
+      <div class="mb-body">
+        ${isDeg ? `<div class="mb-warning-bar"><span><strong>深市 SZ 第 5 页拉取中断</strong> · 已安全保留已完成游标 #2,600，下轮 30s 自动续读且不丢失数据；北交所首轮建基线不补发弹窗</span><button type="button" class="mb-action" data-act="reset-sim-live">恢复正常游标</button></div>` : ""}
+        <div class="kpi-strip cols-5">
+          <div class="kpi-tile"><span class="kpi-label">今日总异动</span><span class="kpi-val num">954</span><span class="kpi-sub">沪 342 · 深 538 · 北 74</span></div>
+          <div class="kpi-tile"><span class="kpi-label">利好 / 看多</span><span class="kpi-val up num">648</span><span class="kpi-sub">占比 67.9%</span></div>
+          <div class="kpi-tile"><span class="kpi-label">利空 / 看空</span><span class="kpi-val down num">214</span><span class="kpi-sub">占比 22.4%</span></div>
+          <div class="kpi-tile"><span class="kpi-label">中性异动</span><span class="kpi-val flat num">92</span><span class="kpi-sub">占比 9.6%</span></div>
+          <div class="kpi-tile"><span class="kpi-label">覆盖个股 / 首次</span><span class="kpi-val num" style="color:var(--accent)">312 <span style="font-size:13px;color:var(--text-muted)">/ 46首</span></span><span class="kpi-sub">多空比 3.03</span></div>
+        </div>
+        <div class="charts-3col">
+          <section class="mb-card">
+            <div class="mb-card-head"><h3>近${u.tdxDays}日逐日趋势</h3><span class="mb-card-meta"><span class="up">■多</span> <span class="down">■空</span> <span class="flat">■中</span></span></div>
+            <div class="chart-box">${svgTdxDailyTrend(u.tdxDays)}</div>
+          </section>
+          <section class="mb-card">
+            <div class="mb-card-head"><h3>异动类型分布</h3><span class="mb-card-meta">按多空着色</span></div>
+            <div class="chart-box">${svgHorizontalBars(TDX_TYPE_DIST)}</div>
+          </section>
+          <section class="mb-card">
+            <div class="mb-card-head"><h3>今日分时热度</h3><span class="mb-card-meta">15m 窗口频次</span></div>
+            <div class="chart-box">${svgTdxIntradayHeat()}</div>
+          </section>
+        </div>
+        <div class="charts-2col">
+          <section class="mb-card">
+            <div class="mb-card-head"><h3>活跃股排行 Top <span class="tab-count">${TDX_ACTIVE_STOCKS.length}</span></h3><span class="mb-card-meta">含连续异动天数与多空构成</span></div>
+            <div class="mb-table-wrap"><table class="mb-table">
+              <thead><tr><th class="left">证券</th><th>涨跌幅</th><th>总次数</th><th>多/空/中</th><th>连续天数</th></tr></thead>
+              <tbody>${TDX_ACTIVE_STOCKS.map(s => `<tr>
+                <td class="left">${mktBadge(s.mkt)} ${stockLinkHtml(s.code, s.name, s.mkt, s.price, s.chg, "通达信活跃股")} ${s.firstToday ? `<span class="tag tag-info">今日首次</span>` : ""}</td>
+                <td class="num ${clsPct(s.chg)}">${fmtPct(s.chg)}</td>
+                <td class="num" style="font-weight:700">${s.total}</td>
+                <td class="num"><span class="up">${s.bull}</span>/<span class="down">${s.bear}</span>/<span class="flat">${s.neu}</span></td>
+                <td><span class="tag ${s.streak >= 3 ? "tag-up" : "tag-gray"}">连 ${s.streak} 日</span></td>
+              </tr>`).join("")}</tbody>
+            </table></div>
+          </section>
+          <section class="mb-card">
+            <div class="mb-card-head"><h3>今日首次异动股</h3><span class="mb-card-meta">沪 36% · 深 56% · 北 8%</span></div>
+            <div style="padding:8px 12px 2px"><div class="ratio-bar"><div style="width:36%;background:#6b349a"></div><div style="width:56%;background:#1756a5"></div><div style="width:8%;background:#d97706"></div></div></div>
+            <div class="mb-table-wrap"><table class="mb-table">
+              <thead><tr><th class="left">证券</th><th class="left">首现类型</th><th>首现时间</th><th>今日次数</th></tr></thead>
+              <tbody>${TDX_FIRST_TODAY.map(s => `<tr>
+                <td class="left">${mktBadge(s.mkt)} ${stockLinkHtml(s.code, s.name, s.mkt, s.price, s.chg, "今日首次异动")}</td>
+                <td class="left"><span class="tag tag-bull">${esc(s.firstType)}</span></td>
+                <td class="mono">${s.time}</td>
+                <td class="num" style="font-weight:650">${s.cnt}</td>
+              </tr>`).join("")}</tbody>
+            </table></div>
+          </section>
+        </div>
+        <section class="mb-card">
+          <div class="mb-card-head">
+            <h3>通达信异动明细（服务端分页）</h3>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <div class="mb-buttons">
+                <button type="button" data-act="tdx-dir" data-val="all" aria-pressed="${u.tdxDir === "all"}">全部</button>
+                <button type="button" data-act="tdx-dir" data-val="bull" aria-pressed="${u.tdxDir === "bull"}">利好</button>
+                <button type="button" data-act="tdx-dir" data-val="bear" aria-pressed="${u.tdxDir === "bear"}">利空</button>
+                <button type="button" data-act="tdx-dir" data-val="neu" aria-pressed="${u.tdxDir === "neu"}">中性</button>
+              </div>
+              <input type="text" class="mb-input" style="width:150px" placeholder="过滤代码/类型…" value="${esc(u.tdxKeyword)}" data-input="tdx-kw" />
+              <span class="mb-card-meta">第 ${u.tdxPage} / 19 页</span>
+              <button type="button" class="mb-action" data-act="tdx-page" data-delta="-1" ${u.tdxPage <= 1 ? "disabled" : ""}>上一页</button>
+              <button type="button" class="mb-action" data-act="tdx-page" data-delta="1" ${u.tdxPage >= 19 ? "disabled" : ""}>下一页</button>
+            </div>
+          </div>
+          <div class="mb-table-wrap"><table class="mb-table">
+            <thead><tr><th>游标序号</th><th class="left">时间</th><th class="left">证券</th><th class="left">异动类型</th><th>现价</th><th>涨跌幅</th><th class="left">明细说明</th></tr></thead>
+            <tbody>${details.map(r => `<tr>
+              <td class="mono" style="color:var(--text-muted)">#${r.idx}</td>
+              <td class="left mono">${r.time}</td>
+              <td class="left">${mktBadge(r.mkt)} ${stockLinkHtml(r.code, r.name, r.mkt, r.price, r.chg, "通达信异动明细")}</td>
+              <td class="left"><span class="tag ${r.dir === "bull" ? "tag-bull" : r.dir === "bear" ? "tag-bear" : "tag-neutral"}">${esc(r.type)}</span></td>
+              <td class="num">${r.price.toFixed(2)}</td>
+              <td class="num ${clsPct(r.chg)}" style="font-weight:650">${fmtPct(r.chg)}</td>
+              <td class="left">${esc(r.detail)}</td>
+            </tr>`).join("")}</tbody>
+          </table></div>
+        </section>
+      </div>`;
+  }
+
+  /* ================= CROSS-WORKBENCH TARGET VIEWS ================= */
+  function renderStockJumpView() {
+    const s = state.stockJump;
+    const watch = [
+      { code: "300308", name: "中际旭创", mkt: "SZ", price: 162.40, chg: 7.82 },
+      { code: "002896", name: "中大力德", mkt: "SZ", price: 48.20, chg: 10.00 },
+      { code: "688256", name: "寒武纪-U", mkt: "SH", price: 518.40, chg: 20.00 },
+      { code: "688017", name: "绿的谐波", mkt: "SH", price: 124.80, chg: 8.34 },
+      { code: "300502", name: "新易盛", mkt: "SZ", price: 118.60, chg: 6.45 },
+      { code: "603019", name: "中科曙光", mkt: "SH", price: 69.80, chg: -1.42 }
+    ];
+    return `
+      ${s.fromLabel ? `
+        <div class="board-return">
+          <button type="button" data-act="return-news">← 返回 资讯 · 异动（${esc(s.fromLabel)}）</button>
+          <span style="font-size:11.5px;color:var(--text-secondary)">跨工作台无损跳转 · 返回后保留原二级页签、筛选与滚动上下文</span>
+        </div>` : ""}
+      <div class="stock-mock-wrap">
+        <aside class="stock-watch-col">
+          <div class="mb-card-head"><h3>自选行情</h3><span class="tab-count">${watch.length}</span></div>
+          <div style="overflow:auto;flex:1">
+            ${watch.map(w => `
+              <div class="rank-item ${w.code === s.code ? "selected" : ""}" data-act="jump-stock" data-code="${w.code}" data-name="${esc(w.name)}" data-mkt="${w.mkt}" data-price="${w.price}" data-chg="${w.chg}" data-ctx="${esc(s.fromLabel)}">
+                <div style="flex:1;min-width:0">
+                  <div style="font-weight:650;font-size:12.5px">${esc(w.name)}</div>
+                  <div class="mono" style="font-size:11px;color:var(--text-muted)">${w.mkt}${w.code}</div>
+                </div>
+                <div style="text-align:right">
+                  <div class="num" style="font-weight:650">${w.price.toFixed(2)}</div>
+                  <div class="num ${clsPct(w.chg)}" style="font-size:11.5px">${fmtPct(w.chg)}</div>
+                </div>
+              </div>`).join("")}
+          </div>
+        </aside>
+        <section class="stock-detail-col">
+          <div class="stock-quote-card">
+            <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap">
+              ${mktBadge(s.mkt)}
+              <strong style="font-size:18px">${esc(s.name)}</strong>
+              <span class="mono" style="color:var(--text-muted)">${esc(s.code)}</span>
+              <span class="num ${clsPct(s.chg)}" style="font-size:22px;font-weight:700;margin-left:8px">${Number(s.price).toFixed(2)}</span>
+              <span class="tag ${s.chg >= 0 ? "tag-up" : "tag-down"}">${fmtPct(s.chg)}</span>
+            </div>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="mb-action" data-act="show-tdx-toast">⚡ 测试全局异动浮窗</button>
+              <button type="button" class="mb-action primary" data-act="return-news">返回资讯 · 异动</button>
+            </div>
+          </div>
+          <div class="mb-body">
+            <section class="mb-card">
+              <div class="mb-card-head"><h3>日 K 线走势预览（Phase 2/3 股票看盘工作台示意）</h3><span class="mb-card-meta">MA5 均线 · 模拟跳转目标视图</span></div>
+              <div class="chart-box">${svgMiniKline(s)}</div>
+            </section>
+          </div>
+        </section>
+      </div>`;
+  }
+
+  function renderOtherModeView(mode) {
+    const info = mode === "fund"
+      ? ["基金工作台（Phase 3 已上线）", "此处为 Phase 3 基金实时估值与持仓页占位，顶栏保留全局通达信异动状态与合并提醒浮窗能力。"]
+      : ["市场看板（Phase 4A 已设计）", "此处为 Phase 4A 指数、涨跌停/资金流向、行业/概念板块与宏观数据页占位，与 Phase 4B「资讯 · 异动」并列为一级顶栏模式。"];
+    return renderEmpty(mode === "fund" ? "💼" : "📊", info[0], info[1],
+      `<button type="button" class="mb-action primary" data-act="back-to-news-mode">回到 Phase 4B · 资讯 · 异动</button>
+       <button type="button" class="mb-action" data-act="show-tdx-toast">演示跨模式全局异动浮窗</button>`);
+  }
+
+  /* ================= DRAWERS (SEATS / HM MANAGER / POLICY / REPORT / PLATE) ================= */
+  function renderDrawer() {
+    const backdrop = document.getElementById("drawerBackdrop");
+    const panel = document.getElementById("drawerPanel");
+    if (!state.drawer.type) {
+      backdrop.classList.remove("open");
+      panel.innerHTML = "";
+      return;
+    }
+    backdrop.classList.add("open");
+
+    if (state.drawer.type === "lhb-seats") {
+      const item = LHB_LIST.find(x => x.code === state.drawer.payload) || LHB_LIST[0];
+      const total = item.buyTotal + item.sellTotal;
+      const buyPct = Math.round((item.buyTotal / total) * 100);
+      const renderSeatTable = (title, seats, isBuy) => `
+        <section class="mb-card">
+          <div class="mb-card-head">
+            <h3>${title}</h3>
+            <span class="num ${isBuy ? "up" : "down"}" style="font-weight:700">合计 ${isBuy ? item.buyTotal.toFixed(2) : item.sellTotal.toFixed(2)} 亿</span>
+          </div>
+          <div class="mb-table-wrap"><table class="mb-table">
+            <thead><tr><th class="left">席位营业部 / 归属</th><th>买入(亿)</th><th>卖出(亿)</th><th>净额(亿)</th></tr></thead>
+            <tbody>${seats.map(st => {
+              const net = st.buy - st.sell;
+              return `<tr>
+                <td class="left">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${seatTag(st)} <strong style="font-size:12px">${esc(st.name)}</strong></div>
+                  <div class="cell-sub">${esc(st.style)}${st.risk ? ` · <span style="color:var(--warn-text)">⚠ ${esc(st.risk)}</span>` : ""}</div>
+                </td>
+                <td class="num up">${st.buy.toFixed(2)}</td>
+                <td class="num down">${st.sell.toFixed(2)}</td>
+                <td class="num ${clsPct(net)}" style="font-weight:650">${fmtYi(net)}</td>
+              </tr>`;
+            }).join("")}</tbody>
+          </table></div>
+        </section>`;
+      panel.innerHTML = `
+        <div class="drawer-head">
+          <div>
+            <h3>${mktBadge(item.mkt)} ${esc(item.name)} <span class="mono" style="font-size:13px;color:var(--text-muted)">${item.code}</span> <span class="tag ${item.chg >= 0 ? "tag-up" : "tag-down"}">${fmtPct(item.chg)}</span></h3>
+            <div class="drawer-sub">2026-11-27 龙虎榜席位明细 · 净买 <strong class="${clsPct(item.netBuy)}">${fmtYi(item.netBuy)}</strong> · 占总成交 ${item.ratio.toFixed(1)}%</div>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button type="button" class="mb-action primary" data-act="jump-stock" data-code="${item.code}" data-name="${esc(item.name)}" data-mkt="${item.mkt}" data-price="${item.price}" data-chg="${item.chg}" data-ctx="龙虎榜席位明细">看盘 ↗</button>
+            <button type="button" class="mb-action" data-act="close-drawer">关闭</button>
+          </div>
+        </div>
+        <div class="drawer-body">
+          <div class="mb-info-bar"><span><strong>多原因按营业部去重：</strong>${esc(item.explanations)}</span></div>
+          <div style="display:flex;flex-direction:column;gap:5px">
+            <div style="display:flex;justify-content:space-between;font-size:12px">
+              <span class="up">买五力量 ${buyPct}%（${item.buyTotal.toFixed(2)}亿）</span>
+              <span class="down">卖五力量 ${100 - buyPct}%（${item.sellTotal.toFixed(2)}亿）</span>
+            </div>
+            <div class="ratio-bar" style="height:9px"><div class="b-bull" style="width:${buyPct}%"></div><div class="b-bear" style="width:${100 - buyPct}%"></div></div>
+          </div>
+          ${renderSeatTable("买入前五席位（买 5）", item.buySeats, true)}
+          ${renderSeatTable("卖出前五席位（卖 5）", item.sellSeats, false)}
+        </div>
+        <div class="drawer-foot">
+          <span>免责提示：游资名录映射基于市场公开社区共识整理，存在席位切换或马甲可能，仅供复盘参考。</span>
+          <button type="button" class="inline-act" data-act="open-hm-manager">维护游资名录 →</button>
+        </div>`;
+      return;
+    }
+
+    if (state.drawer.type === "hm-manager") {
+      const d = state.hmDraft;
+      panel.innerHTML = `
+        <div class="drawer-head">
+          <div>
+            <h3>游资席位名录维护 <span class="tab-count">${state.hmCatalog.length}</span></h3>
+            <div class="drawer-sub">内置游资/量化/散户席位只读保留，支持添加或删除个人观察席位</div>
+          </div>
+          <button type="button" class="mb-action" data-act="close-drawer">关闭</button>
+        </div>
+        <div class="drawer-body">
+          <section class="mb-card" style="padding:11px 12px;gap:8px">
+            <strong style="font-size:12.5px">新增自定义观察席位</strong>
+            <div style="display:grid;grid-template-columns:1fr 1fr 120px;gap:7px">
+              <input type="text" class="mb-input" placeholder="游资 / 标签名（如：某席位）" value="${esc(d.name)}" data-input="hm-draft-name" />
+              <input type="text" class="mb-input" placeholder="营业部关键字" value="${esc(d.seat)}" data-input="hm-draft-seat" />
+              <select class="mb-input" data-change="hm-draft-type">
+                <option value="hotmoney" ${d.type === "hotmoney" ? "selected" : ""}>游资</option>
+                <option value="quant" ${d.type === "quant" ? "selected" : ""}>量化</option>
+                <option value="retail" ${d.type === "retail" ? "selected" : ""}>散户</option>
+              </select>
+            </div>
+            <div style="display:flex;gap:7px">
+              <input type="text" class="mb-input" style="flex:1" placeholder="操作风格与风险备注（可选）" value="${esc(d.style)}" data-input="hm-draft-style" />
+              <button type="button" class="mb-action primary" data-act="hm-add-submit">+ 添加到名录</button>
+            </div>
+          </section>
+          <section class="mb-card">
+            <div class="mb-table-wrap"><table class="mb-table">
+              <thead><tr><th class="left">名称 / 类型</th><th class="left">营业部名称</th><th class="left">来源</th><th>操作</th></tr></thead>
+              <tbody>${state.hmCatalog.map(h => `<tr>
+                <td class="left">${seatTag({ type: h.type, hm: h.name })}<div class="cell-sub">${esc(h.style || h.tier)}</div></td>
+                <td class="left" style="font-size:12px">${esc(h.seat)}</td>
+                <td class="left"><span class="tag ${h.builtin ? "tag-gray" : "tag-ok"}">${h.builtin ? "内置" : "自定义"}</span></td>
+                <td>${h.builtin ? `<span style="color:var(--text-muted);font-size:11px">内置只读</span>` : `<button type="button" class="inline-act" style="color:var(--up)" data-act="hm-del-custom" data-id="${h.id}">删除</button>`}</td>
+              </tr>`).join("")}</tbody>
+            </table></div>
+          </section>
+        </div>
+        <div class="drawer-foot"><span>自定义席位即时生效于龙虎榜席位识别与游资日汇总</span><span>Esc 关闭</span></div>`;
+      return;
+    }
+
+    if (state.drawer.type === "policy-reader") {
+      const p = POLICY_ITEMS.find(x => x.id === state.drawer.payload) || POLICY_ITEMS[0];
+      panel.innerHTML = `
+        <div class="drawer-head">
+          <div>
+            <h3><span class="tag tag-info">${esc(p.dept)}</span> 政策原文站内阅读</h3>
+            <div class="drawer-sub">发布日期：${esc(p.date)} · 已归档至 SQLite 本地政策库</div>
+          </div>
+          <div style="display:flex;gap:6px">
+            <a class="mb-action primary" href="${esc(p.url)}" target="_blank" rel="noopener">官网原文 ↗</a>
+            <button type="button" class="mb-action" data-act="close-drawer">关闭</button>
+          </div>
+        </div>
+        <div class="drawer-body" style="line-height:1.72;font-size:13.5px">
+          <h4 style="font-size:16px;line-height:1.45">${esc(p.title)}</h4>
+          <div class="mb-info-bar"><span><strong>核心提要：</strong>${esc(p.summary)}</span></div>
+          ${p.paragraphs.map(pg => `<p style="color:var(--text)">${esc(pg)}</p>`).join("")}
+        </div>
+        <div class="drawer-foot"><span>来源：${esc(p.dept)} 官方网站</span><span>Esc 关闭</span></div>`;
+      return;
+    }
+
+    if (state.drawer.type === "report-reader") {
+      const { kind, id } = state.drawer.payload;
+      const item = kind === "notice" ? NOTICES.find(x => x.id === id) : IND_REPORTS.find(x => x.id === id);
+      if (!item) return;
+      panel.innerHTML = `
+        <div class="drawer-head">
+          <div>
+            <h3>${kind === "notice" ? `${mktBadge(item.mkt)} ${esc(item.name)} · 公告摘要` : `<span class="tag tag-info">${esc(item.ind)}</span> 行业研报正文预览`}</h3>
+            <div class="drawer-sub">${esc(item.date)} · ${kind === "notice" ? esc(item.col) : `${esc(item.org)} · 行业评级 ${esc(item.rating)}`}</div>
+          </div>
+          <button type="button" class="mb-action" data-act="close-drawer">关闭</button>
+        </div>
+        <div class="drawer-body" style="line-height:1.7">
+          <h4 style="font-size:15.5px">${esc(item.title)}</h4>
+          <p style="color:var(--text-secondary)">${esc(item.summary || "该公告已同步东方财富 PDF 原文链接与关键条款摘录。风险/减持/业绩修正类公告在列表中以红字高亮，回购与重大合同以琥珀徽标提示。")}</p>
+          <div class="mb-info-bar"><span>可在正式实现中点击直接打开 PDF 公告附件或跳转东财研报全文。</span></div>
+        </div>
+        <div class="drawer-foot"><span>来源：东方财富公告/研报</span><span>Esc 关闭</span></div>`;
+      return;
+    }
+
+    if (state.drawer.type === "plate-stocks") {
+      const plate = state.drawer.payload;
+      const ups = UPLIMIT_STOCKS.filter(s => s.plates.includes(plate));
+      const brks = BROKEN_STOCKS.filter(s => s.plates.includes(plate));
+      panel.innerHTML = `
+        <div class="drawer-head">
+          <div>
+            <h3>板块成分 · ${esc(plate)} <span class="tag tag-up">涨停 ${ups.length}</span> <span class="tag tag-gray">炸板 ${brks.length}</span></h3>
+            <div class="drawer-sub">按连板高度与封板强度排序 · 点击证券直达看盘</div>
+          </div>
+          <button type="button" class="mb-action" data-act="close-drawer">关闭</button>
+        </div>
+        <div class="drawer-body">
+          <section class="mb-card">
+            <div class="mb-card-head"><h3>板块涨停股</h3></div>
+            <div class="mb-table-wrap"><table class="mb-table">
+              <thead><tr><th class="left">证券</th><th>连板</th><th>板型</th><th>首封</th><th>封单额</th></tr></thead>
+              <tbody>${ups.length ? ups.map(s => `<tr>
+                <td class="left">${mktBadge(s.mkt)} ${stockLinkHtml(s.code, s.name, s.mkt, s.price, s.chg, "板块成分 · " + plate)}</td>
+                <td><span class="tag tag-up">${esc(s.heightLabel)}</span></td>
+                <td><span class="tag tag-board-${s.boardType}">${esc(s.boardLabel)}</span></td>
+                <td class="mono">${s.firstTime}</td>
+                <td class="num up">${s.sealAmt.toFixed(2)}亿</td>
+              </tr>`).join("") : `<tr><td colspan="5" style="text-align:center;padding:18px;color:var(--text-muted)">示例样本中暂无该板块涨停股</td></tr>`}</tbody>
+            </table></div>
+          </section>
+          <section class="mb-card">
+            <div class="mb-card-head"><h3>板块炸板股</h3></div>
+            <div class="mb-table-wrap"><table class="mb-table">
+              <thead><tr><th class="left">证券</th><th>最新涨幅</th><th>开板时间</th><th>开板次数</th></tr></thead>
+              <tbody>${brks.length ? brks.map(s => `<tr>
+                <td class="left">${mktBadge(s.mkt)} ${stockLinkHtml(s.code, s.name, s.mkt, s.price, s.chg, "板块炸板 · " + plate)}</td>
+                <td class="num ${clsPct(s.chg)}">${fmtPct(s.chg)}</td>
+                <td class="mono">${s.breakTime}</td>
+                <td class="num">${s.openCnt}次</td>
+              </tr>`).join("") : `<tr><td colspan="4" style="text-align:center;padding:18px;color:var(--text-muted)">暂无炸板成分股</td></tr>`}</tbody>
+            </table></div>
+          </section>
+        </div>
+        <div class="drawer-foot"><span>源自涨停梯队板块热度联动</span><span>Esc 关闭</span></div>`;
+    }
+  }
+
+  /* ================= MODAL & GLOBAL TDX TOAST ================= */
+  function renderModal() {
+    const bd = document.getElementById("modalBackdrop");
+    const box = document.getElementById("modalBox");
+    if (!state.modalOpen) {
+      bd.classList.remove("open");
+      box.innerHTML = "";
+      return;
+    }
+    bd.classList.add("open");
+    box.innerHTML = `
+      <div class="drawer-head">
+        <div>
+          <h3>自定义重点跟踪部委（${state.policy.keyDepts.length} 个已选）</h3>
+          <div class="drawer-sub">选中部委将常驻左侧快捷筛选栏；标注「受限」的站点支持一键直达官网</div>
+        </div>
+        <button type="button" class="mb-action" data-act="close-modal">关闭</button>
+      </div>
+      <div style="padding:14px 16px;display:flex;flex-wrap:wrap;gap:7px;max-height:320px;overflow:auto">
+        ${ALL_DEPTS.map(d => {
+          const on = state.policy.keyDepts.includes(d.name);
+          return `<button type="button" class="mb-action ${on ? "active" : ""}" data-act="modal-toggle-dept" data-dept="${esc(d.name)}">${on ? "✓ " : "+ "}${esc(d.name)}${d.restricted ? " 🔒" : ""}</button>`;
+        }).join("")}
+      </div>
+      <div class="drawer-foot">
+        <button type="button" class="mb-action" data-act="modal-reset-depts">恢复默认 (12)</button>
+        <button type="button" class="mb-action primary" data-act="close-modal">完成</button>
+      </div>`;
+  }
+
+  function renderTdxToast() {
+    const toast = document.getElementById("tdxToast");
+    const body = document.getElementById("tdxToastBody");
+    toast.classList.toggle("open", state.toastOpen);
+    if (!state.toastOpen) return;
+    body.innerHTML = TDX_TOAST_EVENTS.map(ev => `
+      <div class="tdx-toast-line ${ev.dir}" data-act="jump-stock" data-code="${ev.code}" data-name="${esc(ev.name)}" data-mkt="${ev.mkt}" data-price="${ev.price}" data-chg="${ev.chg}" data-ctx="通达信合并提醒">
+        <span style="color:var(--text-muted)">${ev.time}</span>
+        ${mktBadge(ev.mkt)}
+        <strong style="min-width:66px">${esc(ev.name)}</strong>
+        <span style="min-width:74px">[${esc(ev.type)}]</span>
+        <span class="num" style="min-width:54px;text-align:right">${fmtPct(ev.chg)}</span>
+        <span style="color:var(--text-secondary);font-family:var(--font-sans);font-size:11.5px;margin-left:auto">${esc(ev.note)}</span>
+      </div>`).join("");
+  }
+
+  /* ================= MASTER RENDER & HEADER SYNC ================= */
+  function updateHeaderState() {
+    document.querySelectorAll("#appModeSwitch button").forEach(btn => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.mode === state.mode));
+    });
+    document.getElementById("headerSearchWrap").style.display = state.mode === "stock" ? "flex" : "none";
+    const dot = document.getElementById("headerTdxDot");
+    const cnt = document.getElementById("headerTdxCount");
+    const isOff = !state.unusual.tdxEnabled || state.simState === "empty";
+    dot.className = "nav-live-dot" + (isOff ? " off" : state.simState === "degraded" ? " warn" : "");
+    cnt.textContent = isOff ? "OFF" : "954";
+  }
+
+  function render() {
+    updateHeaderState();
+    const main = document.getElementById("appMain");
+    if (state.mode === "stock") {
+      main.innerHTML = renderStockJumpView();
+    } else if (state.mode !== "news") {
+      main.innerHTML = renderOtherModeView(state.mode);
+    } else {
+      const views = {
+        wire: renderWireView,
+        policy: renderPolicyView,
+        notice: renderNoticeView,
+        lhb: renderLhbView,
+        unusual: renderUnusualView
+      };
+      main.innerHTML = renderNewsTabs() + (views[state.activeTab] || renderWireView)();
+    }
+    renderDrawer();
+    renderModal();
+    renderTdxToast();
+  }
+
+  function renderKeepFocus(inputKey, selStart) {
+    render();
+    const el = document.querySelector(`[data-input="${inputKey}"]`);
+    if (el) {
+      el.focus();
+      if (typeof selStart === "number" && el.setSelectionRange) el.setSelectionRange(selStart, selStart);
+    }
+  }
+
+  /* ================= EVENT WIRING ================= */
+  document.getElementById("designTabs").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-tab]");
+    if (!btn) return;
+    document.querySelectorAll("#designTabs .design-tab").forEach(b => b.classList.toggle("active", b === btn));
+    document.getElementById("tab-proto").classList.toggle("active", btn.dataset.tab === "proto");
+    document.getElementById("tab-spec").classList.toggle("active", btn.dataset.tab === "spec");
+  });
+
+  document.getElementById("vpControl").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-vp]");
+    if (!btn) return;
+    document.querySelectorAll("#vpControl button").forEach(b => b.classList.toggle("active", b === btn));
+    const win = document.getElementById("appWindow");
+    win.classList.remove("vp-1280", "vp-fluid");
+    if (btn.dataset.vp === "1280") win.classList.add("vp-1280");
+    if (btn.dataset.vp === "fluid") win.classList.add("vp-fluid");
+  });
+
+  document.getElementById("stateControl").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-state]");
+    if (!btn) return;
+    state.simState = btn.dataset.state;
+    document.querySelectorAll("#stateControl button").forEach(b => {
+      b.classList.remove("active", "warn-active", "muted-active");
+      if (b === btn) {
+        b.classList.add(state.simState === "degraded" ? "warn-active" : state.simState === "empty" ? "muted-active" : "active");
+      }
+    });
+    render();
+  });
+
+  document.getElementById("appModeSwitch").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-mode]");
+    if (!btn) return;
+    state.mode = btn.dataset.mode;
+    if (state.mode !== "stock") state.stockJump.fromLabel = "";
+    render();
+  });
+
+  document.getElementById("triggerTdxToastBtn").addEventListener("click", () => {
+    state.toastOpen = true;
+    renderTdxToast();
+  });
+  document.getElementById("headerTdxQuickBtn").addEventListener("click", () => {
+    state.mode = "news";
+    state.activeTab = "unusual";
+    state.unusual.source = "tdx";
+    state.toastOpen = true;
+    render();
+  });
+  document.getElementById("toastCloseBtn").addEventListener("click", () => {
+    state.toastOpen = false;
+    renderTdxToast();
+  });
+  document.getElementById("toastJumpStatsBtn").addEventListener("click", () => {
+    state.mode = "news";
+    state.activeTab = "unusual";
+    state.unusual.source = "tdx";
+    state.toastOpen = false;
+    render();
+  });
+
+  function handleAction(el, e) {
+    const act = el.dataset.act;
+    if (!act) return;
+    if (act === "news-tab") { state.activeTab = el.dataset.tab; render(); return; }
+    if (act === "wire-src") { state.wire.source = el.dataset.val; render(); return; }
+    if (act === "wire-urgent") { state.wire.urgentOnly = !state.wire.urgentOnly; render(); return; }
+    if (act === "wire-toggle") { state.wire.expanded[el.dataset.id] = !state.wire.expanded[el.dataset.id]; render(); return; }
+    if (act === "noop-refresh" || act === "reset-sim-live") {
+      state.simState = "live";
+      document.querySelectorAll("#stateControl button").forEach(b => {
+        b.classList.remove("active", "warn-active", "muted-active");
+        if (b.dataset.state === "live") b.classList.add("active");
+      });
+      render(); return;
+    }
+    if (act === "policy-dept") { state.policy.dept = el.dataset.dept; render(); return; }
+    if (act === "policy-search") { state.policy.activeQuery = state.policy.query.trim(); render(); return; }
+    if (act === "policy-clear-search") { state.policy.query = ""; state.policy.activeQuery = ""; render(); return; }
+    if (act === "policy-reset") { state.policy.dept = "all"; state.policy.query = ""; state.policy.activeQuery = ""; state.simState = "live"; render(); return; }
+    if (act === "remove-key-dept") {
+      e.stopPropagation();
+      const d = el.dataset.dept;
+      state.policy.keyDepts = state.policy.keyDepts.filter(x => x !== d);
+      if (state.policy.dept === d) state.policy.dept = "all";
+      render(); return;
+    }
+    if (act === "toggle-key-dept") {
+      const d = el.dataset.dept;
+      state.policy.keyDepts = state.policy.keyDepts.includes(d)
+        ? state.policy.keyDepts.filter(x => x !== d) : state.policy.keyDepts.concat(d);
+      render(); return;
+    }
+    if (act === "open-dept-modal") { state.modalOpen = true; renderModal(); return; }
+    if (act === "close-modal") { state.modalOpen = false; renderModal(); return; }
+    if (act === "modal-toggle-dept") {
+      const d = el.dataset.dept;
+      state.policy.keyDepts = state.policy.keyDepts.includes(d)
+        ? state.policy.keyDepts.filter(x => x !== d) : state.policy.keyDepts.concat(d);
+      render(); return;
+    }
+    if (act === "modal-reset-depts") { state.policy.keyDepts = DEFAULT_KEY_DEPTS.slice(); render(); return; }
+    if (act === "open-policy-drawer") { state.drawer = { type: "policy-reader", payload: el.dataset.id }; renderDrawer(); return; }
+    if (act === "notice-sub") { state.notice.sub = el.dataset.val; render(); return; }
+    if (act === "notice-sev") { state.notice.severity = el.dataset.val; render(); return; }
+    if (act === "notice-watch") { state.notice.watchOnly = !state.notice.watchOnly; render(); return; }
+    if (act === "open-report-drawer") { state.drawer = { type: "report-reader", payload: { kind: el.dataset.kind, id: el.dataset.id } }; renderDrawer(); return; }
+    if (act === "lhb-sub") { state.lhb.sub = el.dataset.val; render(); return; }
+    if (act === "lhb-hm-mode") { state.lhb.hmMode = el.dataset.val; render(); return; }
+    if (act === "ladder-view") { state.lhb.ladderView = el.dataset.val; render(); return; }
+    if (act === "toggle-ladder-group") { state.lhb.collapsed[el.dataset.h] = !state.lhb.collapsed[el.dataset.h]; render(); return; }
+    if (act === "open-lhb-seats") { state.drawer = { type: "lhb-seats", payload: el.dataset.code }; renderDrawer(); return; }
+    if (act === "open-hm-manager") { state.drawer = { type: "hm-manager", payload: null }; renderDrawer(); return; }
+    if (act === "open-plate-drawer") { state.drawer = { type: "plate-stocks", payload: el.dataset.plate }; renderDrawer(); return; }
+    if (act === "hm-add-submit") {
+      const nm = state.hmDraft.name.trim(), st = state.hmDraft.seat.trim();
+      if (!nm || !st) return;
+      state.hmCatalog.unshift({ id: "hm_" + Date.now(), name: nm, seat: st, type: state.hmDraft.type, tier: "自定义", style: state.hmDraft.style.trim(), builtin: false });
+      state.hmDraft = { name: "", seat: "", type: "hotmoney", tier: "自定义", style: "" };
+      render(); return;
+    }
+    if (act === "hm-del-custom") { state.hmCatalog = state.hmCatalog.filter(x => x.id !== el.dataset.id); render(); return; }
+    if (act === "close-drawer") { state.drawer = { type: null, payload: null }; renderDrawer(); return; }
+    if (act === "unusual-src") { state.unusual.source = el.dataset.val; render(); return; }
+    if (act === "em-sub") { state.unusual.emSub = el.dataset.val; render(); return; }
+    if (act === "em-watch") { state.unusual.watchOnly = !state.unusual.watchOnly; render(); return; }
+    if (act === "em-mkt") { state.unusual.market = el.dataset.val; render(); return; }
+    if (act === "em-type-panel") { state.unusual.showTypePanel = !state.unusual.showTypePanel; render(); return; }
+    if (act === "em-type-toggle") {
+      const c = el.dataset.code;
+      state.unusual.selectedTypes = state.unusual.selectedTypes.includes(c)
+        ? state.unusual.selectedTypes.filter(x => x !== c) : state.unusual.selectedTypes.concat(c);
+      render(); return;
+    }
+    if (act === "em-types-preset") {
+      const v = el.dataset.val;
+      state.unusual.selectedTypes = v === "all" ? EM_TYPES.map(t => t.code)
+        : v === "bull" ? EM_TYPES.filter(t => t.dir === "bull").map(t => t.code)
+        : v === "bear" ? EM_TYPES.filter(t => t.dir === "bear").map(t => t.code) : [];
+      render(); return;
+    }
+    if (act === "em-hist-dir") { state.unusual.histDir = el.dataset.val; state.unusual.histPage = 1; render(); return; }
+    if (act === "em-hist-page") { state.unusual.histPage = Math.max(1, Math.min(25, state.unusual.histPage + Number(el.dataset.delta))); render(); return; }
+    if (act === "em-stats-sel") { state.unusual.statsKind = el.dataset.kind; state.unusual.statsKey = el.dataset.key; render(); return; }
+    if (act === "tdx-toggle") { state.unusual.tdxEnabled = !state.unusual.tdxEnabled; if (state.unusual.tdxEnabled && state.simState === "empty") state.simState = "live"; render(); return; }
+    if (act === "tdx-enable-now") { state.unusual.tdxEnabled = true; state.simState = "live"; render(); return; }
+    if (act === "tdx-days") { state.unusual.tdxDays = Number(el.dataset.val); render(); return; }
+    if (act === "tdx-dir") { state.unusual.tdxDir = el.dataset.val; state.unusual.tdxPage = 1; render(); return; }
+    if (act === "tdx-page") { state.unusual.tdxPage = Math.max(1, Math.min(19, state.unusual.tdxPage + Number(el.dataset.delta))); render(); return; }
+    if (act === "show-tdx-toast") { state.toastOpen = true; renderTdxToast(); return; }
+    if (act === "jump-stock") {
+      state.drawer = { type: null, payload: null };
+      state.stockJump = {
+        code: el.dataset.code, name: el.dataset.name, mkt: el.dataset.mkt || "SZ",
+        price: Number(el.dataset.price) || 100, chg: Number(el.dataset.chg) || 0,
+        fromLabel: el.dataset.ctx || "资讯 · 异动", prevTab: state.activeTab
+      };
+      state.mode = "stock";
+      render(); return;
+    }
+    if (act === "return-news" || act === "back-to-news-mode") {
+      state.mode = "news";
+      if (state.stockJump.prevTab) state.activeTab = state.stockJump.prevTab;
+      render(); return;
+    }
+  }
+
+  ["appMain", "drawerPanel", "modalBox", "tdxToastBody"].forEach(id => {
+    document.getElementById(id).addEventListener("click", e => {
+      const target = e.target.closest("[data-act]");
+      if (target) handleAction(target, e);
+    });
+  });
+
+  document.getElementById("drawerBackdrop").addEventListener("click", e => {
+    if (e.target.id === "drawerBackdrop") { state.drawer = { type: null, payload: null }; renderDrawer(); }
+  });
+  document.getElementById("modalBackdrop").addEventListener("click", e => {
+    if (e.target.id === "modalBackdrop") { state.modalOpen = false; renderModal(); }
+  });
+
+  document.getElementById("appWindow").addEventListener("input", e => {
+    const key = e.target.dataset.input;
+    if (!key) return;
+    const pos = e.target.selectionStart;
+    if (key === "wire-kw") { state.wire.keyword = e.target.value; renderKeepFocus(key, pos); }
+    else if (key === "policy-kw") { state.policy.query = e.target.value; }
+    else if (key === "notice-kw") { state.notice.keyword = e.target.value; renderKeepFocus(key, pos); }
+    else if (key === "em-hist-kw") { state.unusual.histKeyword = e.target.value; renderKeepFocus(key, pos); }
+    else if (key === "tdx-kw") { state.unusual.tdxKeyword = e.target.value; renderKeepFocus(key, pos); }
+    else if (key === "hm-draft-name") { state.hmDraft.name = e.target.value; }
+    else if (key === "hm-draft-seat") { state.hmDraft.seat = e.target.value; }
+    else if (key === "hm-draft-style") { state.hmDraft.style = e.target.value; }
+  });
+
+  document.getElementById("appWindow").addEventListener("change", e => {
+    const key = e.target.dataset.change;
+    if (!key) return;
+    if (key === "policy-all-select" && e.target.value) { state.policy.dept = e.target.value; render(); }
+    else if (key === "notice-ind") { state.notice.industry = e.target.value; render(); }
+    else if (key === "lhb-date") { state.lhb.date = e.target.value; render(); }
+    else if (key === "lhb-reason") { state.lhb.reason = e.target.value; render(); }
+    else if (key === "hm-draft-type") { state.hmDraft.type = e.target.value; }
+  });
+
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape") {
+      if (state.modalOpen) { state.modalOpen = false; renderModal(); }
+      else if (state.drawer.type) { state.drawer = { type: null, payload: null }; renderDrawer(); }
+      else if (state.toastOpen) { state.toastOpen = false; renderTdxToast(); }
+    }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>
