@@ -1,0 +1,102 @@
+[
+  {
+    "OPERATEDEPT_NAME": "国信证券股份有限公司浙江互联网分公司",
+    "OPERATEDEPT_CODE": "10000213448",
+    "BUY": 36914990.37,
+    "SELL": 27443686.4,
+    "NET": 9471303.97,
+    "TOTAL_BUYRIO": 0.014024559476,
+    "TOTAL_SELLRIO": 0.010426268795,
+    "EXPLANATION": "日振幅值达到15%的前5只证券"
+  },
+  {
+    "OPERATEDEPT_NAME": "国信证券股份有限公司浙江互联网分公司",
+    "OPERATEDEPT_CODE": "10000213448",
+    "BUY": 36914990.37,
+    "SELL": 27443686.4,
+    "NET": 9471303.97,
+    "TOTAL_BUYRIO": 0.014024559476,
+    "TOTAL_SELLRIO": 0.010426268795,
+    "EXPLANATION": "日换手率达到20%的前5只证券"
+  },
+  {
+    "OPERATEDEPT_NAME": "平安证券股份有限公司深圳香蜜湖证券营业部",
+    "OPERATEDEPT_CODE": "10512175",
+    "BUY": 32737790.71,
+    "SELL": 22723316.46,
+    "NET": 10014474.25,
+    "TOTAL_BUYRIO": 0.012437578564,
+    "TOTAL_SELLRIO": 0.008632929333,
+    "EXPLANATION": "日振幅值达到15%的前5只证券"
+  },
+  {
+    "OPERATEDEPT_NAME": "平安证券股份有限公司深圳香蜜湖证券营业部",
+    "OPERATEDEPT_CODE": "10512175",
+    "BUY": 32737790.71,
+    "SELL": 22723316.46,
+    "NET": 10014474.25,
+    "TOTAL_BUYRIO": 0.012437578564,
+    "TOTAL_SELLRIO": 0.008632929333,
+    "EXPLANATION": "日换手率达到20%的前5只证券"
+  },
+  {
+    "OPERATEDEPT_NAME": "东方财富证券股份有限公司山南香曲东路证券营业部",
+    "OPERATEDEPT_CODE": "10281327",
+    "BUY": 27801378.23,
+    "SELL": 18995316.8,
+    "NET": 8806061.43,
+    "TOTAL_BUYRIO": 0.010562161295,
+    "TOTAL_SELLRIO": 0.00721660625,
+    "EXPLANATION": "日振幅值达到15%的前5只证券"
+  },
+  {
+    "OPERATEDEPT_NAME": "东方财富证券股份有限公司山南香曲东路证券营业部",
+    "OPERATEDEPT_CODE": "10281327",
+    "BUY": 27801378.23,
+    "SELL": 18995316.8,
+    "NET": 8806061.43,
+    "TOTAL_BUYRIO": 0.010562161295,
+    "TOTAL_SELLRIO": 0.00721660625,
+    "EXPLANATION": "日换手率达到20%的前5只证券"
+  },
+  {
+    "OPERATEDEPT_NAME": "广发证券股份有限公司广州寺右新马路证券营业部",
+    "OPERATEDEPT_CODE": "10467464",
+    "BUY": 27138657.3,
+    "SELL": 17264285.8,
+    "NET": 9874371.5,
+    "TOTAL_BUYRIO": 0.010310383657,
+    "TOTAL_SELLRIO": 0.006558961565,
+    "EXPLANATION": "日振幅值达到15%的前5只证券"
+  },
+  {
+    "OPERATEDEPT_NAME": "广发证券股份有限公司广州寺右新马路证券营业部",
+    "OPERATEDEPT_CODE": "10467464",
+    "BUY": 27138657.3,
+    "SELL": 17264285.8,
+    "NET": 9874371.5,
+    "TOTAL_BUYRIO": 0.010310383657,
+    "TOTAL_SELLRIO": 0.006558961565,
+    "EXPLANATION": "日换手率达到20%的前5只证券"
+  },
+  {
+    "OPERATEDEPT_NAME": "东方财富证券股份有限公司昌都两江大道证券营业部",
+    "OPERATEDEPT_CODE": "10342919",
+    "BUY": 24420337,
+    "SELL": 12606091.75,
+    "NET": 11814245.25,
+    "TOTAL_BUYRIO": 0.009277652933,
+    "TOTAL_SELLRIO": 0.004789243658,
+    "EXPLANATION": "日振幅值达到15%的前5只证券"
+  },
+  {
+    "OPERATEDEPT_NAME": "东方财富证券股份有限公司昌都两江大道证券营业部",
+    "OPERATEDEPT_CODE": "10342919",
+    "BUY": 24420337,
+    "SELL": 12606091.75,
+    "NET": 11814245.25,
+    "TOTAL_BUYRIO": 0.009277652933,
+    "TOTAL_SELLRIO": 0.004789243658,
+    "EXPLANATION": "日换手率达到20%的前5只证券"
+  }
+]

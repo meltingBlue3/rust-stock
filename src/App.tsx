@@ -1,6 +1,7 @@
 import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { eventKey, tone, type EventRow, type ResearchTab, type TdxStatus } from "./research.ts";
 
 import {
   AlertModal,
@@ -87,9 +88,11 @@ import {
   type TimeshareViewState,
 } from "./timeshare.ts";
 import "./App.css";
+import "./components/ResearchWorkbench.css";
 
 const FundWorkbench = lazy(() => import("./components/FundWorkbench.tsx"));
 const MarketBoard = lazy(() => import("./components/MarketBoard.tsx"));
+const ResearchWorkbench = lazy(() => import("./components/ResearchWorkbench.tsx"));
 
 const quantityFormat = new Intl.NumberFormat("zh-CN");
 const levelNames = ["一", "二", "三", "四", "五"];
@@ -215,10 +218,20 @@ function OrderBookPopover({
 }
 
 function App() {
-  const [mode, setMode] = useState<"stock" | "fund" | "board">("stock");
+  const [mode, setMode] = useState<"stock" | "fund" | "board" | "research">("stock");
   const [fundOpened, setFundOpened] = useState(false);
   const [boardOpened, setBoardOpened] = useState(false);
   const [boardContext, setBoardContext] = useState<string | null>(null);
+  const [researchOpened, setResearchOpened] = useState(false);
+  const [researchTab, setResearchTab] = useState<ResearchTab>("news");
+  const [researchContext, setResearchContext] = useState<string | null>(null);
+  const [researchNavigationError, setResearchNavigationError] = useState("");
+  const researchNavigationSeq = useRef(0);
+  const [tdxStatus, setTdxStatus] = useState<TdxStatus>();
+  const [tdxStatusError, setTdxStatusError] = useState("");
+  const [tdxToggleBusy, setTdxToggleBusy] = useState(false);
+  const [tdxEvents, setTdxEvents] = useState<EventRow[]>([]);
+  const [showTdx, setShowTdx] = useState(0);
   const fundSearchInputRef = useRef<HTMLInputElement>(null);
   const [workspaceReady, setWorkspaceReady] = useState(false);
   const [startupError, setStartupError] = useState("");
@@ -548,6 +561,7 @@ function App() {
         : instrumentDefaultAdjust(target);
 
       setBoardContext(null);
+      setResearchContext(null);
       setQuickIndexOverride(null);
       setActiveInstrument(target);
       setOrderbookOpen(false);
@@ -590,6 +604,62 @@ function App() {
     },
     [loadQuote, loadInitialKline, loadTimeshareAndTicks],
   );
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let receivedStatus = false;
+    const errors = (error: unknown) => { if (active) setTdxStatusError(String(error)); };
+    const status = listen<TdxStatus>("tdx-unusual-status", ({ payload }) => {
+      if (active) { receivedStatus = true; setTdxStatus(payload); }
+    });
+    const events = listen<EventRow[]>("tdx-unusual-events", ({ payload }) => {
+      if (active && payload.length) setTdxEvents((previous) => previous[0]?.date === payload[0].date ? [...payload, ...previous] : payload);
+    });
+    void status.then(() => invoke<TdxStatus>("research_tdx_status")).then((value) => {
+      if (active && !receivedStatus) setTdxStatus(value);
+    }).catch(errors);
+    void events.catch(errors);
+    return () => { active = false; void status.then((unlisten) => unlisten()).catch(() => {}); void events.then((unlisten) => unlisten()).catch(() => {}); };
+  }, []);
+
+  function openResearch() {
+    setResearchOpened(true);
+    setMode("research");
+  }
+
+  function openTdxStats() {
+    setResearchTab("unusual");
+    setShowTdx((value) => value + 1);
+    openResearch();
+  }
+
+  function openResearchStock(market: string, code: string, context: string, timeshare = false) {
+    setResearchNavigationError("");
+    const seq = ++researchNavigationSeq.current;
+    void invoke<Instrument>("research_stock", { market, code }).then((instrument) => {
+      if (seq !== researchNavigationSeq.current) return;
+      if (timeshare) { chartViewRef.current = "timeshare"; setChartView("timeshare"); }
+      selectInstrument(instrument);
+      setResearchContext(context);
+      setMode("stock");
+    }).catch((error: unknown) => { if (seq === researchNavigationSeq.current) setResearchNavigationError(String(error)); });
+  }
+
+  async function followResearchStock(market: string, code: string) {
+    const startedAt = Date.now();
+    const result = await invoke<{ quote: Quote; watchlist: Instrument[] }>("follow_stock", { input: `${market}:stock:${code}` });
+    setQuotesStore((previous) => mergeQuoteSingle(previous, result.quote, nowTimeString(), startedAt));
+    setWatchlist(result.watchlist);
+  }
+
+  function toggleTdx(enabled: boolean) {
+    if (tdxToggleBusy) return;
+    setTdxToggleBusy(true);
+    setTdxStatusError("");
+    void invoke<TdxStatus>("research_tdx_enable", { enabled }).then(setTdxStatus)
+      .catch((error: unknown) => setTdxStatusError(String(error))).finally(() => setTdxToggleBusy(false));
+  }
 
   const loadEarlierKline = useCallback(async (origin: "drag" | "button") => {
     const current = klineStateRef.current;
@@ -1556,7 +1626,7 @@ function App() {
 
   const staleErrorText = activeQuoteEntry?.staleError ?? (quote ? quoteError : "");
 
-  const headerSession = mode === "board" ? marketSessions?.cn : activeSession;
+  const headerSession = mode === "board" || mode === "research" ? marketSessions?.cn : activeSession;
   const headerStatusText =
     chartView === "timeshare"
       ? timeshare.bundle
@@ -1593,6 +1663,9 @@ function App() {
             setBoardOpened(true);
             setMode("board");
           }}>市场看板</button>
+          <button type="button" aria-pressed={mode === "research"} onClick={openResearch}>资讯 · 异动
+            {tdxStatus?.enabled ? <span className={`research-status-dot ${tdxStatus.markets.some((market) => market.error) ? "warning" : tdxStatus.trading ? "running" : ""}`} aria-label="通达信采集状态" /> : null}
+          </button>
         </div>
         {mode === "stock" ? <div className="search-wrap" ref={searchWrapRef}>
           <form
@@ -1722,7 +1795,7 @@ function App() {
         </div> : null}
 
         <div className={`header-meta ${mode !== "stock" ? "fund-header-meta" : ""}`}>
-          {(activeInstrument && mode === "stock") || mode === "board" ? (
+          {(activeInstrument && mode === "stock") || mode === "board" || mode === "research" ? (
             <span
               className={`header-session-pill ${headerSession?.phase ?? "closed"}`}
               title={headerSession
@@ -1999,6 +2072,7 @@ function App() {
 
         {/* Right Detail Area: Quote on Top + Max-Space K-Line Chart */}
         <section className="detail-area" aria-label="行情与 K 线主区">
+          {researchContext ? <div className="board-return"><button type="button" onClick={openResearch}>← 返回 资讯 · 异动 · {researchContext}</button></div> : null}
           {boardContext ? (
             <div className="board-return">
               <button type="button" onClick={() => setMode("board")}>← 返回 市场看板 · {boardContext}</button>
@@ -2502,6 +2576,25 @@ function App() {
           </Suspense>
         </Activity>
       ) : null}
+
+      {researchOpened ? <Activity mode={mode === "research" ? "visible" : "hidden"}>
+        <Suspense fallback={<main className="workbench" role="status">正在打开资讯与异动工作台…</main>}>
+          <ResearchWorkbench tab={researchTab} setTab={setResearchTab} open={openResearchStock} follow={followResearchStock}
+            followed={followedKeySet} trading={marketSessions?.cn.phase === "open"} status={tdxStatus} toggle={toggleTdx}
+            statusError={tdxStatusError} showTdx={showTdx} navigationError={researchNavigationError} />
+        </Suspense>
+      </Activity> : null}
+
+      {tdxEvents.length ? <aside className="research-toast" aria-label="通达信异动提醒">
+        <header><strong>通达信异动（{tdxEvents.length} 条）</strong><span className="research-tag">通达信</span>
+          <button type="button" className="research-toast-link" onClick={openTdxStats}>查看统计</button>
+          <button type="button" className="research-toast-link" onClick={() => setTdxEvents([])}>关闭</button>
+        </header>
+        <div className="research-toast-rows">{tdxEvents.map((row) => <button type="button" className={tone(row.direction)} onClick={() => {
+          setResearchOpened(true); setResearchTab("unusual"); setShowTdx((value) => value + 1);
+          openResearchStock(row.market, row.code, "通达信异动 · 统计");
+        }} key={eventKey(row)}>{row.time}　{row.code}　{row.name}　{row.typeName}　{row.value}</button>)}</div>
+      </aside> : null}
 
       {displayInstrument ? (
         <AlertModal

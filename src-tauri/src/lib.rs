@@ -9,6 +9,7 @@ pub mod kline;
 pub mod kline_router;
 mod market_board;
 mod monitor;
+mod research;
 pub mod sina_kline;
 pub mod sina_quote;
 pub mod tdx_mac;
@@ -34,6 +35,7 @@ use tokio::sync::{Notify, watch};
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let database_path = app.path().app_local_data_dir()?.join("stock.sqlite3");
             let quote_client = tencent::client()?;
@@ -61,7 +63,7 @@ pub fn run() {
                 yahoo_client,
             ));
             let tick_router = Arc::new(ticks::TickRouter::live(
-                tdx_std_cfg,
+                tdx_std_cfg.clone(),
                 tdx_mac_cfg,
                 tdx_mac_ex_cfg,
             ));
@@ -80,6 +82,15 @@ pub fn run() {
                 .unwrap_or((0, None));
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let research_client = research::client()?;
+            let unusual = Arc::new(research::unusual::Collector::new(
+                database_path.clone(),
+                tdx_std_cfg,
+            ));
+            app.manage(research_client.clone());
+            app.manage(research::leaderboard::SeatCache::default());
+            app.manage(unusual.clone());
+            unusual.spawn(app.handle().clone(), research_client, shutdown_rx.clone());
             let board = Arc::new(market_board::MarketBoard::new(
                 database_path.clone(),
                 fund_flow::client()?,
@@ -154,6 +165,22 @@ pub fn run() {
             commands::sector_constituents,
             commands::stock_money_rank,
             commands::stock_money_trend,
+            research::research_open_url,
+            research::research_stock,
+            research::news::research_news,
+            research::news::research_policy_directory,
+            research::news::research_policies,
+            research::news::research_documents,
+            research::news::research_article,
+            research::leaderboard::research_board,
+            research::leaderboard::research_seats,
+            research::leaderboard::research_motions,
+            research::leaderboard::research_seat_directory,
+            research::unusual::research_tdx_status,
+            research::unusual::research_tdx_enable,
+            research::unusual::research_eastmoney_unusual,
+            research::unusual::research_unusual_history,
+            research::unusual::research_unusual_stats,
             commands::search_funds,
             commands::fund_ranking,
             commands::fund_estimated_nav,

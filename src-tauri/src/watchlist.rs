@@ -31,11 +31,12 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version =
         transaction.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
-    const MIGRATIONS: [&str; 4] = [
+    const MIGRATIONS: [&str; 5] = [
         include_str!("../migrations/001_watchlist.sql"),
         include_str!("../migrations/002_alerts.sql"),
         include_str!("../migrations/003_phase3_market_expansion.sql"),
         include_str!("../migrations/004_phase4a_market_board.sql"),
+        include_str!("../migrations/005_phase4b_news_unusual.sql"),
     ];
     if version as usize > MIGRATIONS.len() {
         bail!("当前应用无法读取版本为 {version} 的本地数据库");
@@ -130,7 +131,7 @@ mod tests {
             let version: u32 = connection
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 4);
+            assert_eq!(version, 5);
             assert!(list(&connection).unwrap().is_empty());
             update(&mut connection, |tx| add(tx, &SAMPLE, SAMPLE.name.as_ref())).unwrap();
             update(&mut connection, |tx| add(tx, &SAMPLE, SAMPLE.name.as_ref())).unwrap();
@@ -161,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_phase1_v1_and_phase2_v2_databases_to_v4_and_stores_multimarket_keys() {
+    fn upgrades_phase1_v1_and_phase2_v2_databases_to_v5_and_stores_multimarket_keys() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("stock.sqlite3");
         {
@@ -179,7 +180,7 @@ mod tests {
         let version: u32 = upgraded
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let items = list(&upgraded).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].symbol, "002241");

@@ -1,0 +1,207 @@
+{
+  "code": 20000,
+  "data": {
+    "plate": [
+      [
+        "芯片",
+        "801001",
+        165619
+      ]
+    ],
+    "max_count": 7,
+    "stock_info": {
+      "603030": {
+        "plates": [
+          "芯片",
+          "算力",
+          "机器人概念",
+          "超跌",
+          "人工智能"
+        ]
+      },
+      "002298": {
+        "plates": [
+          "芯片",
+          "算力",
+          "机器人概念",
+          "光通信",
+          "三季报增长",
+          "AI应用",
+          "华为概念",
+          "通信",
+          "中报增长",
+          "军工",
+          "锂电池",
+          "人工智能"
+        ]
+      },
+      "600520": {
+        "plates": [
+          "芯片",
+          "机器人概念",
+          "三季报增长",
+          "中报增长"
+        ]
+      },
+      "003040": {
+        "plates": [
+          "芯片",
+          "算力",
+          "机器人概念",
+          "AI应用",
+          "华为概念",
+          "金融概念",
+          "人工智能"
+        ]
+      },
+      "603687": {
+        "plates": [
+          "芯片",
+          "算力",
+          "机器人概念",
+          "中报增长",
+          "锂电池",
+          "人工智能"
+        ]
+      }
+    },
+    "stocks": "603030,002298,600520,003040,603687",
+    "stocks_hot": {
+      "603030": 5,
+      "002298": 12,
+      "600520": 4,
+      "003040": 7,
+      "603687": 6
+    },
+    "plate_stocks": {
+      "801001": [
+        {
+          "stock_code": "603030",
+          "stock_name": "全筑股份",
+          "up_limit_type": "自",
+          "up_limit_time": "09:31",
+          "up_limit_desc": "9天7板",
+          "up_limit_keep_times": 7,
+          "auction_turnover": 0.0,
+          "checked": null,
+          "plate_code": "801001",
+          "market_c": 41.62,
+          "market_c_c": 41.62,
+          "fd_max": 2.28,
+          "fd_close": 0.88,
+          "amount": 4.04,
+          "next_day": null,
+          "next_open_pct": null,
+          "next_close_pct": null
+        },
+        {
+          "stock_code": "002298",
+          "stock_name": "中电鑫龙",
+          "up_limit_type": "烂2",
+          "up_limit_time": "09:31",
+          "up_limit_desc": "2连板",
+          "up_limit_keep_times": 2,
+          "auction_turnover": 0.0,
+          "checked": null,
+          "plate_code": "801001",
+          "market_c": 57.43,
+          "market_c_c": 51.63,
+          "fd_max": 1.71,
+          "fd_close": 0.34,
+          "amount": 4.44,
+          "next_day": null,
+          "next_open_pct": null,
+          "next_close_pct": null
+        },
+        {
+          "stock_code": "600520",
+          "stock_name": "三佳科技",
+          "up_limit_type": "自",
+          "up_limit_time": "09:35",
+          "up_limit_desc": "2连板",
+          "up_limit_keep_times": 2,
+          "auction_turnover": 0.0,
+          "checked": null,
+          "plate_code": "801001",
+          "market_c": 35.27,
+          "market_c_c": 34.97,
+          "fd_max": 1.99,
+          "fd_close": 0.58,
+          "amount": 2.41,
+          "next_day": null,
+          "next_open_pct": null,
+          "next_close_pct": null
+        },
+        {
+          "stock_code": "003040",
+          "stock_name": "楚天龙",
+          "up_limit_type": "自",
+          "up_limit_time": "09:44",
+          "up_limit_desc": "2连板",
+          "up_limit_keep_times": 2,
+          "auction_turnover": 0.0,
+          "checked": null,
+          "plate_code": "801001",
+          "market_c": 56.17,
+          "market_c_c": 55.64,
+          "fd_max": 2.17,
+          "fd_close": 1.25,
+          "amount": 4.31,
+          "next_day": null,
+          "next_open_pct": null,
+          "next_close_pct": null
+        },
+        {
+          "stock_code": "603687",
+          "stock_name": "大胜达",
+          "up_limit_type": "烂3",
+          "up_limit_time": "10:06",
+          "up_limit_desc": "2连板",
+          "up_limit_keep_times": 2,
+          "auction_turnover": 0.0,
+          "checked": null,
+          "plate_code": "801001",
+          "market_c": 75.13,
+          "market_c_c": 75.13,
+          "fd_max": 1.32,
+          "fd_close": 0.32,
+          "amount": 4.73,
+          "next_day": null,
+          "next_open_pct": null,
+          "next_close_pct": null
+        }
+      ]
+    },
+    "plate_stocks_zb": {
+      "801001": [
+        {
+          "stock_code": "000818",
+          "stock_name": "航锦科技",
+          "up_limit_type": "炸",
+          "up_limit_time": "09:34",
+          "up_limit_desc": "",
+          "up_limit_keep_times": 0,
+          "plate_code": "801001"
+        },
+        {
+          "stock_code": "603322",
+          "stock_name": "超讯科技",
+          "up_limit_type": "炸",
+          "up_limit_time": "09:34",
+          "up_limit_desc": "",
+          "up_limit_keep_times": 0,
+          "plate_code": "801001"
+        },
+        {
+          "stock_code": "300706",
+          "stock_name": "阿石创",
+          "up_limit_type": "炸",
+          "up_limit_time": "14:42",
+          "up_limit_desc": "首板",
+          "up_limit_keep_times": 0,
+          "plate_code": "801001"
+        }
+      ]
+    }
+  }
+}

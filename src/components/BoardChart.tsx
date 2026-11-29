@@ -8,6 +8,7 @@ export type TrendSeries = {
   axis?: "right";
   muted?: boolean;
   dash?: boolean;
+  bars?: boolean;
 };
 
 const TOP = 17;
@@ -34,7 +35,7 @@ function plotRange(series: TrendSeries[], axis: TrendSeries["axis"], signed: boo
   return { min, max: max > min ? max : min + 1 };
 }
 
-export function BoardChart({ labels, lines, title, unit, cursor, onSelect, signed = false }: {
+export function BoardChart({ labels, lines, title, unit, cursor, onSelect, signed = false, dividerBefore }: {
   labels: string[];
   lines: TrendSeries[];
   title: string;
@@ -42,11 +43,13 @@ export function BoardChart({ labels, lines, title, unit, cursor, onSelect, signe
   cursor?: number;
   onSelect?: (index: number) => void;
   signed?: boolean;
+  dividerBefore?: number;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [hover, setHover] = useState<number | null>(null);
   const rightPadding = lines.some((line) => line.axis === "right") ? DUAL_RIGHT : RIGHT;
   const last = labels.length - 1;
+  const hasBars = lines.some((line) => line.bars);
   const point = hover !== null && hover <= last ? hover : cursor;
 
   useEffect(() => {
@@ -66,7 +69,7 @@ export function BoardChart({ labels, lines, title, unit, cursor, onSelect, signe
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       const right = width - rightPadding;
       const bottom = height - BOTTOM;
-      const x = (i: number) => last > 0 ? LEFT + (right - LEFT) * i / last : (LEFT + right) / 2;
+      const x = (i: number) => hasBars ? LEFT + (right - LEFT) * (i + .5) / labels.length : last > 0 ? LEFT + (right - LEFT) * i / last : (LEFT + right) / 2;
       const y = (value: number, bounds = range) => bottom - (value - bounds.min) / (bounds.max - bounds.min) * (bottom - TOP);
       const ticks = new Set(Array.from({ length: Math.min(5, labels.length) }, (_, i) =>
         Math.round(i * last / Math.max(1, Math.min(4, last)))));
@@ -90,8 +93,15 @@ export function BoardChart({ labels, lines, title, unit, cursor, onSelect, signe
         }
       }
       for (const i of ticks) {
-        ctx.textAlign = last === 0 ? "center" : i === 0 ? "left" : i === last ? "right" : "center";
+        ctx.textAlign = hasBars || last === 0 ? "center" : i === 0 ? "left" : i === last ? "right" : "center";
         ctx.fillText(labels[i], x(i), bottom + 17);
+      }
+      if (dividerBefore && dividerBefore <= last) {
+        const center = (x(dividerBefore - 1) + x(dividerBefore)) / 2;
+        ctx.strokeStyle = "#a6b5c6";
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(center, TOP); ctx.lineTo(center, bottom); ctx.stroke();
+        ctx.setLineDash([]);
       }
 
       for (const line of lines) {
@@ -100,6 +110,17 @@ export function BoardChart({ labels, lines, title, unit, cursor, onSelect, signe
         ctx.lineWidth = line.muted ? 1.2 : 2;
         ctx.setLineDash(line.dash ? [5, 3] : []);
         const bounds = line.axis === "right" ? rightRange : range;
+        if (line.bars) {
+          const barWidth = Math.min(28, (right - LEFT) / Math.max(1, labels.length) * 0.58);
+          ctx.globalAlpha = 0.34;
+          line.values.forEach((value, i) => {
+            if (value === null) return;
+            const base = y(0, bounds);
+            const top = y(value, bounds);
+            ctx.fillRect(x(i) - barWidth / 2, Math.min(top, base), barWidth, Math.abs(top - base));
+          });
+          continue;
+        }
         ctx.beginPath();
         let contiguous = false;
         const dots: [number, number][] = [];
@@ -137,10 +158,11 @@ export function BoardChart({ labels, lines, title, unit, cursor, onSelect, signe
     const observer = new ResizeObserver(draw);
     observer.observe(canvas);
     return () => observer.disconnect();
-  }, [labels, lines, last, point, rightPadding, signed]);
+  }, [dividerBefore, hasBars, labels, lines, last, point, rightPadding, signed]);
 
   function pointAt(x: number, width: number) {
-    return Math.max(0, Math.min(last, Math.round((x - LEFT) * last / Math.max(1, width - LEFT - rightPadding))));
+    const fraction = (x - LEFT) / Math.max(1, width - LEFT - rightPadding);
+    return Math.max(0, Math.min(last, hasBars ? Math.floor(fraction * labels.length) : Math.round(fraction * last)));
   }
 
   if (!labels.length) return null;

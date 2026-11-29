@@ -1,0 +1,428 @@
+{
+  "defaultFocus": [
+    "国家发展和改革委员会",
+    "中国人民银行",
+    "中国证券监督管理委员会",
+    "财政部",
+    "国家统计局",
+    "国家外汇管理局",
+    "商务部",
+    "工业和信息化部",
+    "住房和城乡建设部",
+    "交通运输部",
+    "国家数据局",
+    "国家能源局"
+  ],
+  "departments": [
+    {
+      "name": "外交部",
+      "url": "https://www.fmprc.gov.cn/web/",
+      "listing": "https://www.fmprc.gov.cn/web/"
+    },
+    {
+      "name": "国防部",
+      "url": "http://www.mod.gov.cn/",
+      "listing": "http://www.mod.gov.cn/"
+    },
+    {
+      "name": "国家发展和改革委员会",
+      "url": "https://www.ndrc.gov.cn/",
+      "listing": "https://www.ndrc.gov.cn/"
+    },
+    {
+      "name": "教育部",
+      "url": "http://www.moe.gov.cn/",
+      "listing": "http://www.moe.gov.cn/"
+    },
+    {
+      "name": "科学技术部",
+      "url": "https://www.most.gov.cn/index.html",
+      "listing": "https://www.most.gov.cn/index.html"
+    },
+    {
+      "name": "工业和信息化部",
+      "url": "https://www.miit.gov.cn/",
+      "listing": "https://www.miit.gov.cn/"
+    },
+    {
+      "name": "国家民族事务委员会",
+      "url": "https://www.neac.gov.cn/",
+      "listing": "https://www.neac.gov.cn/"
+    },
+    {
+      "name": "公安部",
+      "url": "https://www.mps.gov.cn/",
+      "listing": "https://www.mps.gov.cn/n2253534/n2253535/index.html"
+    },
+    {
+      "name": "国家安全部",
+      "url": "",
+      "listing": ""
+    },
+    {
+      "name": "民政部",
+      "url": "https://www.mca.gov.cn/",
+      "listing": "https://www.mca.gov.cn/"
+    },
+    {
+      "name": "司法部",
+      "url": "http://www.moj.gov.cn/",
+      "listing": "http://www.moj.gov.cn/"
+    },
+    {
+      "name": "财政部",
+      "url": "http://www.mof.gov.cn/index.htm",
+      "listing": "https://www.mof.gov.cn/zhengwuxinxi/caizhengxinwen/"
+    },
+    {
+      "name": "人力资源和社会保障部",
+      "url": "http://www.mohrss.gov.cn/",
+      "listing": "https://www.mohrss.gov.cn/SYrlzyhshbzb/dongtaixinwen/buneiyaowen/"
+    },
+    {
+      "name": "自然资源部",
+      "url": "https://www.mnr.gov.cn/",
+      "listing": "https://www.mnr.gov.cn/"
+    },
+    {
+      "name": "生态环境部",
+      "url": "https://www.mee.gov.cn/",
+      "listing": "https://www.mee.gov.cn/"
+    },
+    {
+      "name": "住房和城乡建设部",
+      "url": "https://www.mohurd.gov.cn/",
+      "listing": "https://www.mohurd.gov.cn/"
+    },
+    {
+      "name": "交通运输部",
+      "url": "https://www.mot.gov.cn/",
+      "listing": "https://www.mot.gov.cn/"
+    },
+    {
+      "name": "水利部",
+      "url": "http://www.mwr.gov.cn/",
+      "listing": "http://www.mwr.gov.cn/"
+    },
+    {
+      "name": "农业农村部",
+      "url": "http://www.moa.gov.cn/",
+      "listing": "http://www.moa.gov.cn/"
+    },
+    {
+      "name": "商务部",
+      "url": "http://www.mofcom.gov.cn/",
+      "listing": "http://www.mofcom.gov.cn/"
+    },
+    {
+      "name": "文化和旅游部",
+      "url": "https://www.mct.gov.cn/",
+      "listing": "https://www.mct.gov.cn/"
+    },
+    {
+      "name": "国家卫生健康委员会",
+      "url": "http://www.nhc.gov.cn/",
+      "listing": "https://www.nhc.gov.cn/wjw/wnsj/list.shtml"
+    },
+    {
+      "name": "退役军人事务部",
+      "url": "http://www.mva.gov.cn/",
+      "listing": "http://www.mva.gov.cn/"
+    },
+    {
+      "name": "应急管理部",
+      "url": "https://www.mem.gov.cn/",
+      "listing": "https://www.mem.gov.cn/"
+    },
+    {
+      "name": "中国人民银行",
+      "url": "http://www.pbc.gov.cn/",
+      "listing": "http://www.pbc.gov.cn/goutongjiaoliu/113456/113469/index.html"
+    },
+    {
+      "name": "审计署",
+      "url": "https://www.audit.gov.cn/",
+      "listing": "https://www.audit.gov.cn/"
+    },
+    {
+      "name": "国家语言文字工作委员会",
+      "url": "http://www.moe.gov.cn/jyb_sy/China_Language/",
+      "listing": "http://www.moe.gov.cn/jyb_sy/China_Language/"
+    },
+    {
+      "name": "国家航天局",
+      "url": "http://www.cnsa.gov.cn/",
+      "listing": "https://www.cnsa.gov.cn/n6758823/n6758838/index.html"
+    },
+    {
+      "name": "国家原子能机构",
+      "url": "http://www.caea.gov.cn/",
+      "listing": "https://www.caea.gov.cn/n6760338/n6760342/index.html"
+    },
+    {
+      "name": "国家核安全局",
+      "url": "https://nnsa.mee.gov.cn/",
+      "listing": "https://nnsa.mee.gov.cn/"
+    },
+    {
+      "name": "国务院国有资产监督管理委员会",
+      "url": "http://www.sasac.gov.cn/",
+      "listing": "http://www.sasac.gov.cn/"
+    },
+    {
+      "name": "海关总署",
+      "url": "http://www.customs.gov.cn/",
+      "listing": "http://www.customs.gov.cn/customs/xwfb34/index.html"
+    },
+    {
+      "name": "国家税务总局",
+      "url": "http://www.chinatax.gov.cn/",
+      "listing": "http://www.chinatax.gov.cn/"
+    },
+    {
+      "name": "国家市场监督管理总局",
+      "url": "https://www.samr.gov.cn/",
+      "listing": "https://www.samr.gov.cn/"
+    },
+    {
+      "name": "国家金融监督管理总局",
+      "url": "https://www.nfra.gov.cn/",
+      "listing": "https://www.nfra.gov.cn/"
+    },
+    {
+      "name": "中国证券监督管理委员会",
+      "url": "http://www.csrc.gov.cn/",
+      "listing": "http://www.csrc.gov.cn/csrc/c100028/common_xq_list.shtml"
+    },
+    {
+      "name": "国家广播电视总局",
+      "url": "http://www.nrta.gov.cn/",
+      "listing": "http://www.nrta.gov.cn/"
+    },
+    {
+      "name": "国家体育总局",
+      "url": "https://www.sport.gov.cn/",
+      "listing": "https://www.sport.gov.cn/"
+    },
+    {
+      "name": "国家信访局",
+      "url": "https://www.gjxfj.gov.cn/gjxfj/index.htm",
+      "listing": "https://www.gjxfj.gov.cn/gjxfj/index.htm"
+    },
+    {
+      "name": "国家统计局",
+      "url": "http://www.stats.gov.cn/",
+      "listing": "https://www.stats.gov.cn/sj/zxfb/"
+    },
+    {
+      "name": "国家知识产权局",
+      "url": "https://www.cnipa.gov.cn/",
+      "listing": "https://www.cnipa.gov.cn/"
+    },
+    {
+      "name": "国家国际发展合作署",
+      "url": "http://www.cidca.gov.cn/",
+      "listing": "http://www.cidca.gov.cn/hzdt2.htm"
+    },
+    {
+      "name": "国家医疗保障局",
+      "url": "http://www.nhsa.gov.cn/",
+      "listing": "http://www.nhsa.gov.cn/"
+    },
+    {
+      "name": "国务院参事室",
+      "url": "http://www.counsellor.gov.cn/",
+      "listing": "http://www.counsellor.gov.cn/"
+    },
+    {
+      "name": "国家机关事务管理局",
+      "url": "http://www.ggj.gov.cn/",
+      "listing": "http://www.ggj.gov.cn/"
+    },
+    {
+      "name": "国家认证认可监督管理委员会",
+      "url": "http://www.cnca.gov.cn/",
+      "listing": "http://www.cnca.gov.cn/"
+    },
+    {
+      "name": "国家标准化管理委员会",
+      "url": "http://www.sac.gov.cn/",
+      "listing": "http://www.sac.gov.cn/"
+    },
+    {
+      "name": "国家新闻出版署",
+      "url": "https://www.nppa.gov.cn/",
+      "listing": "https://www.nppa.gov.cn/"
+    },
+    {
+      "name": "（国家版权局）",
+      "url": "https://www.ncac.gov.cn/",
+      "listing": "https://www.ncac.gov.cn/"
+    },
+    {
+      "name": "国家宗教事务局",
+      "url": "https://www.sara.gov.cn/",
+      "listing": "https://www.sara.gov.cn/"
+    },
+    {
+      "name": "国务院研究室",
+      "url": "https://www.gov.cn/guoqing/2018-06/22/content_5300522.htm",
+      "listing": "https://www.gov.cn/guoqing/2018-06/22/content_5300522.htm"
+    },
+    {
+      "name": "国务院侨务办公室",
+      "url": "https://www.gqb.gov.cn/",
+      "listing": "https://www.gqb.gov.cn/"
+    },
+    {
+      "name": "国务院港澳事务办公室",
+      "url": "https://www.hmo.gov.cn/",
+      "listing": "https://www.hmo.gov.cn/"
+    },
+    {
+      "name": "国务院台湾事务办公室",
+      "url": "http://www.gwytb.gov.cn/",
+      "listing": "http://www.gwytb.gov.cn/"
+    },
+    {
+      "name": "国家互联网信息办公室",
+      "url": "http://www.cac.gov.cn/",
+      "listing": "http://www.cac.gov.cn/"
+    },
+    {
+      "name": "国务院新闻办公室",
+      "url": "http://www.scio.gov.cn/index.htm",
+      "listing": "http://www.scio.gov.cn/index.htm"
+    },
+    {
+      "name": "新华通讯社",
+      "url": "http://www.news.cn/xinhuashe/",
+      "listing": "http://www.news.cn/xinhuashe/"
+    },
+    {
+      "name": "中国科学院",
+      "url": "https://www.cas.cn/",
+      "listing": "https://www.cas.cn/"
+    },
+    {
+      "name": "中国社会科学院",
+      "url": "http://www.cass.cn/",
+      "listing": "http://www.cass.cn/yaowen/"
+    },
+    {
+      "name": "中国工程院",
+      "url": "https://www.cae.cn/",
+      "listing": "https://www.cae.cn/"
+    },
+    {
+      "name": "国务院发展研究中心",
+      "url": "https://www.drc.gov.cn/default.aspx",
+      "listing": "https://www.drc.gov.cn/default.aspx"
+    },
+    {
+      "name": "中国气象局",
+      "url": "https://www.cma.gov.cn/",
+      "listing": "https://www.cma.gov.cn/2011xwzx/2011xqxxw/2011xqxyw/"
+    },
+    {
+      "name": "国家行政学院",
+      "url": "https://www.ccps.gov.cn/",
+      "listing": "https://www.ccps.gov.cn/"
+    },
+    {
+      "name": "国家粮食和物资储备局",
+      "url": "http://www.lswz.gov.cn/",
+      "listing": "http://www.lswz.gov.cn/"
+    },
+    {
+      "name": "国家能源局",
+      "url": "http://www.nea.gov.cn/",
+      "listing": "https://www.nea.gov.cn/policy/zxwj.htm"
+    },
+    {
+      "name": "国家数据局",
+      "url": "https://www.nda.gov.cn/",
+      "listing": "https://www.nda.gov.cn/sjj/swdt/list/index_pc_1.html"
+    },
+    {
+      "name": "国家国防科技工业局",
+      "url": "http://www.sastind.gov.cn/",
+      "listing": "http://www.sastind.gov.cn/n10086200/n10086319/index.html"
+    },
+    {
+      "name": "国家烟草专卖局",
+      "url": "http://www.tobacco.gov.cn/gjyc/index.shtml",
+      "listing": "http://www.tobacco.gov.cn/gjyc/index.shtml"
+    },
+    {
+      "name": "国家移民管理局",
+      "url": "https://www.nia.gov.cn/",
+      "listing": "https://www.nia.gov.cn/"
+    },
+    {
+      "name": "国家林业和草原局",
+      "url": "http://www.forestry.gov.cn/",
+      "listing": "http://www.forestry.gov.cn/"
+    },
+    {
+      "name": "国家铁路局",
+      "url": "https://www.nra.gov.cn/",
+      "listing": "https://www.nra.gov.cn/"
+    },
+    {
+      "name": "中国民用航空局",
+      "url": "http://www.caac.gov.cn/index.html",
+      "listing": "http://www.caac.gov.cn/index.html"
+    },
+    {
+      "name": "国家邮政局",
+      "url": "https://www.spb.gov.cn/",
+      "listing": "https://www.spb.gov.cn/"
+    },
+    {
+      "name": "国家文物局",
+      "url": "http://www.ncha.gov.cn/",
+      "listing": "http://www.ncha.gov.cn/"
+    },
+    {
+      "name": "国家中医药管理局",
+      "url": "http://www.natcm.gov.cn/",
+      "listing": "http://www.natcm.gov.cn/"
+    },
+    {
+      "name": "国家疾病预防控制局",
+      "url": "https://www.ndcpa.gov.cn/",
+      "listing": "https://www.ndcpa.gov.cn/jbkzzx/c100014/common/list.html"
+    },
+    {
+      "name": "国家矿山安全监察局",
+      "url": "https://www.chinamine-safety.gov.cn/",
+      "listing": "https://www.chinamine-safety.gov.cn/zfxxgk/fdzdgknr/tzgg/"
+    },
+    {
+      "name": "国家消防救援局",
+      "url": "https://www.119.gov.cn/",
+      "listing": "https://www.119.gov.cn/"
+    },
+    {
+      "name": "国家外汇管理局",
+      "url": "http://www.safe.gov.cn/",
+      "listing": "https://www.safe.gov.cn/safe/whxw/index.html"
+    },
+    {
+      "name": "国家药品监督管理局",
+      "url": "https://www.nmpa.gov.cn/",
+      "listing": "https://www.nmpa.gov.cn/"
+    },
+    {
+      "name": "全国人大",
+      "url": "http://www.npc.gov.cn/c2/c10134/",
+      "listing": "http://www.npc.gov.cn/c2/c10134/"
+    },
+    {
+      "name": "全国政协",
+      "url": "http://www.cppcc.gov.cn/zxxw/yw/",
+      "listing": "http://www.cppcc.gov.cn/zxxw/yw/"
+    }
+  ]
+}

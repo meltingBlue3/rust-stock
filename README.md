@@ -1,6 +1,6 @@
 # Rust Stock
 
-go-stock 重写 Spec 的 Phase 0、1、2、3A–3D 与 4A 已实现。Windows 桌面应用基于 Tauri 2 + React + TypeScript + Lightweight Charts v5 构建，现已支持：
+go-stock 重写 Spec 的 Phase 0、1、2、3A–3D 与 4A–4B 已实现。Windows 桌面应用基于 Tauri 2 + React + TypeScript + Lightweight Charts v5 构建。
 
 - **全量多市场基础资料与复合主键检索**：内嵌自旧版基线提取的 **24,423** 条静态种子（沪深 A 股 5,151 + 北交所 267 + 港股 4,420 + 美股 14,500 + 沪深北/中证/海外指数与场内 ETF 85）并支持有效前缀动态兜底，采用 `(market, kind, symbol)` 复合主键彻底隔离同号碰撞（如 `000001.SZ` 平安银行 vs `000001.SH` 上证指数、`02202.HK` 万科企业 vs `002202.SZ` 金风科技），支持跨市场代码、别名（`bj830799` / `r_hk00700` / `gb_aapl` / `100.NDX`）、中文名称与拼音首字母联想搜索（`search_instruments`）。
 - **多市场并发批量实时报价与 5 秒定时推送**：
@@ -17,6 +17,7 @@ go-stock 重写 Spec 的 Phase 0、1、2、3A–3D 与 4A 已实现。Windows �
   - 前端在 K 线周期栏最左侧集成「分时」切换按钮（不销毁已加载的 K 线状态），主区采用高分屏 Canvas 绘制「股价线 + VWAP 均价 + 昨收基准 + 午休/跨日分隔 + 成交量 + 4 档累计净流入」三联图，右侧提供可折叠分笔明细与大单筛选/倒序分页表，并支持当日模式盘中 10 秒增量自动刷新。
 - **基金工作台**：顶部可切换股票与基金模式。基金模式提供代码、名称和拼音搜索、开放式与场内基金排行、独立基金关注、带日期游标的历史净值和日/周/月趋势。公布净值、盘中估值与场内成交价各自显示实际来源与时间。场内基金 K 线依次查询新浪、东方财富和腾讯，全部失败后直读东方财富公布净值。
 - **市场看板**。顶部「市场看板」提供财联社市场快照、东方财富行业与概念资金流，以及新浪个股资金流。应用运行期间按北京时间盘中每分钟采集快照，SQLite v4 支持按交易日回放。可从指数、成分股及个股资金流跳到对应标的看盘，再返回原日期和详情。
+- **资讯与异动**。顶部「资讯 · 异动」提供财联社、新浪和彭博快讯、部委政策、东方财富公告与研报、龙虎榜与席位动向、自在复盘涨停梯队。东方财富异动可筛选、存入历史及统计，通达信在盘中独立追踪沪、深、北三市并发送应用内合并提醒。看盘后可回到原筛选和详情。
 - **多市场价位预警、SQLite v3 迁移与系统托盘运行**：SQLite 自动从 v1/v2 无损升级至 **v3**（`003_phase3_market_expansion.sql`：预建 `tick_cache_meta`、`tick_cache_rows`、`followed_funds`、`market_calendar_cache`），预警引擎基于 `chrono-tz` 分别判定沪深北（含午休 11:30–13:00 拦截）、港股（09:00–12:00 / 13:00–16:10 HKT，午休拦截）与美股（美东 04:00–20:00 含盘前盘后与夏令时自动切换）交易时段并按交易所本地日期重置「当日仅一次」额度，支持多币种（`¥` / `HK$` / `$` / `点`）通知与点击回跳定位。美股盘前盘后预警使用相应时段的有效报价和行情时间。缺少来源时间的行情显示「行情时间未知」，未覆盖的交易所显示「交易时段未知」，两类数据均跳过常规预警。
 
 ## 项目文档
@@ -26,6 +27,7 @@ go-stock 重写 Spec 的 Phase 0、1、2、3A–3D 与 4A 已实现。Windows �
 - [Phase 2 状态与切源设计](docs/design/PHASE2-DESIGN.md) 包含多股状态分层、降级切源规则与托盘预警设计
 - [Phase 3 多市场扩展设计](docs/design/PHASE3-DESIGN.md) 包含 3A–3D 编码规则、多市场路由矩阵、时区与节假日缓存设计（[交互原型](docs/design/phase3-market-expansion.html)）
 - [Phase 4A 市场看板设计](docs/design/PHASE4A-DESIGN.md) 包含来源、采集时段和回放细则（[交互原型](docs/design/phase4a-market-board.html)）
+- [Phase 4B 资讯与异动设计](docs/design/PHASE4B-DESIGN.md) 包含资讯来源、龙虎榜和双路异动交互（[交互原型](docs/design/phase4b-news-unusual.html)）
 
 ## 开发和打包
 
@@ -37,7 +39,7 @@ npm run tauri dev
 npm run tauri build
 ```
 
-x64 NSIS 安装包输出到 `src-tauri/target/release/bundle/nsis`。应用首次启动会在 `%LOCALAPPDATA%\com.ruststock.desktop\stock.sqlite3` 初始化数据库，已有 v1–v3 数据库逐级升级至 v4。重启后可恢复自选、预警规则、设置和已采集快照。移除自选和删除预警均保留软删除时间 `removed_at`。
+x64 NSIS 安装包输出到 `src-tauri/target/release/bundle/nsis`。应用首次启动会在 `%LOCALAPPDATA%\com.ruststock.desktop\stock.sqlite3` 初始化数据库，已有 v1–v4 数据库逐级升级至 v5。重启后可恢复自选、预警、设置、市场快照和异动历史。移除自选和删除预警均保留软删除时间 `removed_at`。
 
 ## 旧版回放和上游检查
 
@@ -165,8 +167,16 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --no-fail-fast --
 - **新浪**。九档排序在线均返回 20 条，贵州茅台日级趋势在线检查通过。离线样本核对万元、百分比、换手率和排序结果中的 ETF、B 股、北交所及新上市标的。
 - **界面与回归**。使用模拟 Tauri IPC 在 1280×720 和 1440×900 验证时间轴、精确日期空态、首屏失败重试、刷新失败保留快照、资金流趋势、成分股降级来源和看盘后返回。`cargo test --locked --all-targets` 通过 92 项离线测试，`cargo test --locked live_phase4a -- --ignored --nocapture` 通过 2 项在线检查，`npm test` 通过 21 项测试。Clippy 和前端构建通过。采集时段以固定北京时间回放验证，在线抽查在周末运行。
 
+### 9. Phase 4B 资讯与异动验收（2026-11-30）
+
+- 财联社、新浪和彭博在线回放核对发布时间与原文链接。浏览器模拟 IPC 验证跨源去重、彭博刷新失败后继续显示上次结果、政策正文、公告 PDF、看盘后返回原席位抽屉，以及两种桌面尺寸的工作台滚动。政策历史检索覆盖本机已收录条目及本次能够读取的官网列表。
+- 使用 `2026-11-27` 固定样本核对东方财富 `002148.SZ` 龙虎榜净额 ¥21,859,823.72、买卖席位去重与自在复盘 `603030.SH` 的 7 连板。在线核对榜单和席位，指定 `2026-11-29` 返回对应空态。涨停梯队的榜单使用所选交易日，现价与涨跌幅显示腾讯最新报价。
+- 东方财富异动样本核对北京时间、类型、价格、金额和手数。东方财富接口未提供交易日期字段，运行时按北京时间交易时段与可用日历推定。在线抽查将 9,914 条异动及可用的行业和概念写入临时库，重开后核对条数。SQLite 测试覆盖重复存入、重开数据库、历史筛选和统计。通达信在线抽查三市 `0x0563` 响应。旧版与 Rust 都通过首轮静默建基线及分页中断续读测试，应用内合并浮窗通过浏览器回放。在线抽查在非交易时段运行。
+- `cargo test --locked --all-targets` 通过 100 项离线测试，`cargo test --locked live_phase4b -- --ignored --nocapture --test-threads=1` 通过 4 项在线检查，`npm test` 通过 21 项测试。Clippy 和前端构建通过。Rust 命令在 `src-tauri` 运行，npm 命令在项目根目录运行。
+
 ## Windows 安装版验收记录
 
+- **Phase 4B（2026-11-30）**。运行 `npm run tauri build -- --bundles nsis` 构建 [Windows x64 NSIS 安装包](src-tauri/target/release/bundle/nsis/Rust%20Stock_0.1.0_x64-setup.exe)。安装包为 4,589,864 字节，未签名。SHA-256 为 `819D0E87508FB2C7A3C52FFA338AC87A647B64CFB624D23A448C51C1319A1845`。本轮核对了构建产物和哈希，交互验收使用浏览器回放。
 - **Phase 4A（2026-11-28）**。运行 `npm run tauri build` 生成 [Windows x64 NSIS 安装包](src-tauri/target/release/bundle/nsis/Rust%20Stock_0.1.0_x64-setup.exe)，3,777,403 字节，未签名。SHA-256 为 `5CB85AE81C68DA5DDC1BA6240C564B8B48E25C1240F4799A51A8593038ED71F8`。本轮验收覆盖安装包构建和文件哈希。
 - **Phase 3D Review 修复版（2026-11-28）**。当时生成的 NSIS 安装包为 3,651,316 字节，未签名。SHA-256 为 `B72DF503265C98B436E2E84AE6ACBA08AFEA6B472C2843DFA33304290A8DBA44`。本轮验证了构建与文件哈希，安装和通知横幅回跳待验。
 - **Phase 3D 初验（`ce4bc73`，2026-11-28）**。当时生成的 NSIS 安装包为 3,651,460 字节，SHA-256 为 `7E029AE46A934F3DEB1DCFE44EADC55667601F8128C82718332D15F275B6161F`。

@@ -62,7 +62,7 @@ const HELLO1_MIN_RESPONSE_BYTES: usize = 189;
 
 static SEQ_COUNTER: AtomicU32 = AtomicU32::new(1);
 
-fn next_seq_id() -> u32 {
+pub(crate) fn next_seq_id() -> u32 {
     SEQ_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -374,7 +374,7 @@ pub fn parse_security_bars_payload_for_period(
     Ok(bars)
 }
 
-async fn exchange_frame<S>(
+pub(crate) async fn exchange_frame<S>(
     stream: &mut S,
     request_bytes: &[u8],
     expected_method: u16,
@@ -400,7 +400,7 @@ where
     decompress_body(header, &body)
 }
 
-async fn handshake_hello1<S>(stream: &mut S) -> Result<(), TdxStdError>
+pub(crate) async fn handshake_hello1<S>(stream: &mut S) -> Result<(), TdxStdError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1233,7 +1233,7 @@ async fn select_std_candidates(
     }
 }
 
-async fn run_std_on_candidates<T, F, Fut>(
+pub(crate) async fn run_std_on_candidates<T, F, Fut>(
     config: &TdxStdConfig,
     mut op: F,
 ) -> Result<(T, String), TdxStdError>
