@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use chrono::{Days, NaiveTime, Utc};
+use chrono::{Days, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures_util::{StreamExt, stream};
 use rusqlite::{Connection, params, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -196,6 +196,7 @@ fn tdx_kind(kind: u8, data: &[u8]) -> Option<(&'static str, i8, String)> {
 struct Page {
     count: u32,
     events: Vec<Event>,
+    records: Arc<[u8]>,
 }
 
 fn tdx_frame(market: Market, start: u32) -> [u8; 22] {
@@ -255,6 +256,7 @@ fn tdx_page(payload: &[u8], market: Market, date: &str) -> Result<Page, TdxStdEr
     Ok(Page {
         count: u32::from(count),
         events,
+        records: records.into(),
     })
 }
 
@@ -263,14 +265,38 @@ async fn fetch_tdx(
     market: Market,
     date: &str,
     start: u32,
+    anchor: Option<Anchor>,
+    require_empty: bool,
 ) -> Result<(Page, String), TdxStdError> {
-    tdx_std::run_std_on_candidates(config, |mut stream, _| async move {
-        tdx_std::handshake_hello1(&mut stream).await?;
-        let payload =
-            tdx_std::exchange_frame(&mut stream, &tdx_frame(market, start), METHOD).await?;
-        tdx_page(&payload, market, date)
+    tdx_std::run_std_on_candidates(config, |mut stream, _| {
+        let anchor = anchor.clone();
+        async move {
+            tdx_std::handshake_hello1(&mut stream).await?;
+            if let Some(anchor) = anchor {
+                let payload =
+                    tdx_std::exchange_frame(&mut stream, &tdx_frame(market, anchor.start), METHOD)
+                        .await?;
+                let previous = tdx_page(&payload, market, date)?;
+                if !previous.records.starts_with(&anchor.records) {
+                    return Err(TdxStdError::UnusualCursorMismatch { start });
+                }
+            }
+            let payload =
+                tdx_std::exchange_frame(&mut stream, &tdx_frame(market, start), METHOD).await?;
+            let page = tdx_page(&payload, market, date)?;
+            if require_empty && page.count != 0 {
+                return Err(TdxStdError::UnusualCursorMismatch { start });
+            }
+            Ok(page)
+        }
     })
     .await
+}
+
+#[derive(Clone)]
+struct Anchor {
+    start: u32,
+    records: Arc<[u8]>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -281,6 +307,8 @@ struct Cursor {
     error: Option<String>,
     #[serde(skip)]
     host: Option<String>,
+    #[serde(skip)]
+    anchor: Option<Anchor>,
 }
 
 #[derive(Clone, Serialize)]
@@ -429,32 +457,77 @@ impl Collector {
     }
 
     async fn collect(&self, market: Market, date: &str, cursor: Cursor) -> (Cursor, Vec<Event>) {
-        collect_pages(cursor, |start, host| {
-            let mut config = self.config.clone();
-            if let Some(host) = host {
-                config.hosts = vec![host];
-            }
-            async move {
-                fetch_tdx(&config, market, date, start)
-                    .await
-                    .map_err(|error| error.to_string())
-            }
+        collect_pages(cursor, |cursor| async move {
+            fetch_cursor(&self.config, market, date, cursor)
+                .await
+                .map_err(|error| error.to_string())
         })
         .await
     }
 }
 
+async fn fetch_cursor(
+    config: &TdxStdConfig,
+    market: Market,
+    date: &str,
+    cursor: Cursor,
+) -> Result<(Page, String), TdxStdError> {
+    let Some(host) = cursor.host else {
+        return fetch_tdx(config, market, date, cursor.next, None, false).await;
+    };
+    let mut primary = config.clone();
+    primary.hosts = vec![host.clone()];
+    let check_on_reconnect = cursor.error.as_ref().and(cursor.anchor.clone());
+    match fetch_tdx(
+        &primary,
+        market,
+        date,
+        cursor.next,
+        check_on_reconnect,
+        false,
+    )
+    .await
+    {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            let mut alternatives = config.clone();
+            alternatives.hosts.retain(|candidate| candidate != &host);
+            if alternatives.hosts.is_empty() {
+                return Err(error);
+            }
+            // An already-ready cursor at zero has no record to compare. A replacement
+            // host must also be empty before it can take over without replaying old rows.
+            let require_empty = cursor.ready && cursor.anchor.is_none();
+            fetch_tdx(
+                &alternatives,
+                market,
+                date,
+                cursor.next,
+                cursor.anchor,
+                require_empty,
+            )
+            .await
+        }
+    }
+}
+
 async fn collect_pages<F, Fut>(mut cursor: Cursor, mut fetch: F) -> (Cursor, Vec<Event>)
 where
-    F: FnMut(u32, Option<String>) -> Fut,
+    F: FnMut(Cursor) -> Fut,
     Fut: Future<Output = Result<(Page, String), String>>,
 {
     let mut rows = Vec::new();
-    cursor.error = None;
     for _ in 0..MAX_PAGES {
-        match fetch(cursor.next, cursor.host.clone()).await {
+        match fetch(cursor.clone()).await {
             Ok((page, host)) => {
                 cursor.host = Some(host);
+                cursor.error = None;
+                if page.count != 0 {
+                    cursor.anchor = Some(Anchor {
+                        start: cursor.next,
+                        records: page.records,
+                    });
+                }
                 cursor.next += page.count;
                 if cursor.ready {
                     rows.extend(page.events);
@@ -607,6 +680,8 @@ pub(crate) struct Filter {
     date: String,
     start: String,
     end: String,
+    from: String,
+    through: String,
     market: String,
     query: String,
     industry: String,
@@ -617,6 +692,7 @@ pub(crate) struct Filter {
     min_volume: Option<f64>,
     min_amount: Option<f64>,
     min_change: Option<f64>,
+    max_change: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -627,9 +703,44 @@ pub(crate) struct EventPage {
     warning: Option<String>,
 }
 
+fn history_bound(input: &str, last_second: bool) -> Result<Option<NaiveDateTime>> {
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let normalized = if input.len() == 16 {
+        format!("{input}:{}", if last_second { "59" } else { "00" })
+    } else {
+        input.to_owned()
+    };
+    Ok(Some(
+        NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S")
+            .context("异动时间范围应为有效的北京时间")?,
+    ))
+}
+
 fn history(conn: &Connection, source: Source, filter: Filter, page: u32) -> Result<EventPage> {
     let mut conditions = vec!["source = ?".to_owned()];
     let mut args = vec![source.key().to_owned()];
+    let (from, through) = (
+        history_bound(&filter.from, false)?,
+        history_bound(&filter.through, true)?,
+    );
+    if from
+        .zip(through)
+        .is_some_and(|(from, through)| from > through)
+    {
+        bail!("异动开始时间不能晚于结束时间");
+    }
+    for (sql, bound) in [
+        ("(trade_date, trade_time) >= (?, ?)", from),
+        ("(trade_date, trade_time) <= (?, ?)", through),
+    ] {
+        if let Some(bound) = bound {
+            conditions.push(sql.into());
+            args.push(bound.date().to_string());
+            args.push(bound.time().format("%H:%M:%S").to_string());
+        }
+    }
     for (sql, value) in [
         ("trade_date = ?", filter.date),
         ("trade_time >= ?", filter.start),
@@ -650,13 +761,21 @@ fn history(conn: &Connection, source: Source, filter: Filter, page: u32) -> Resu
             args.push(value);
         }
     }
-    for (column, value) in [
-        ("volume", filter.min_volume),
-        ("amount", filter.min_amount),
-        ("change_percent", filter.min_change),
+    if filter
+        .min_change
+        .zip(filter.max_change)
+        .is_some_and(|(min, max)| min > max)
+    {
+        bail!("最小涨跌幅不能大于最大涨跌幅");
+    }
+    for (sql, value) in [
+        ("volume >= CAST(? AS REAL)", filter.min_volume),
+        ("amount >= CAST(? AS REAL)", filter.min_amount),
+        ("change_percent >= CAST(? AS REAL)", filter.min_change),
+        ("change_percent <= CAST(? AS REAL)", filter.max_change),
     ] {
         if let Some(value) = value {
-            conditions.push(format!("{column} >= CAST(? AS REAL)"));
+            conditions.push(sql.into());
             args.push(value.to_string());
         }
     }
@@ -884,6 +1003,24 @@ fn enrich(row: &mut Event, data: &Metadata) {
     }
 }
 
+async fn confirmed_eastmoney_date<F, Fut>(
+    mut candidate: NaiveDate,
+    mut holiday: F,
+) -> Option<NaiveDate>
+where
+    F: FnMut(NaiveDate) -> Fut,
+    Fut: Future<Output = Option<bool>>,
+{
+    for _ in 0..10 {
+        match holiday(candidate).await {
+            Some(false) => return Some(candidate),
+            Some(true) => candidate = candidate.pred_opt()?,
+            None => return None,
+        }
+    }
+    None
+}
+
 async fn eastmoney(
     client: &reqwest::Client,
     state: &Collector,
@@ -916,18 +1053,27 @@ async fn eastmoney(
     if now.time() < NaiveTime::from_hms_opt(9, 15, 0).unwrap() {
         trade_date = trade_date - Days::new(1);
     }
-    // The endpoint has no date argument. Resolve the last exchange session before attributing rows.
-    for _ in 0..10 {
-        match state
-            .calendar
-            .market_holiday(client, Some(path), MarketSessionKind::Cn, trade_date, true)
-            .await
-        {
-            Some(false) | None => break,
-            Some(true) => trade_date = trade_date - Days::new(1),
+    // The endpoint has no date argument. Only attribute rows to a confirmed exchange session.
+    let confirmed_date = confirmed_eastmoney_date(trade_date, |day| async move {
+        if save {
+            state.calendar.confirm_cn_holiday(client, path, day).await
+        } else {
+            state
+                .calendar
+                .market_holiday(client, Some(path), MarketSessionKind::Cn, day, true)
+                .await
         }
+    })
+    .await;
+    if save && confirmed_date.is_none() {
+        bail!("东方财富异动交易日未确认，未存入历史。");
     }
-    let date = trade_date.to_string();
+    let date_warning = confirmed_date
+        .is_none()
+        .then(|| "交易日未确认，当前异动仅供查看。".to_owned());
+    let date = confirmed_date
+        .map(|day| day.to_string())
+        .unwrap_or_default();
     let fetch = |index: u32, size: u32| {
         let request = client
             .get("https://push2ex.eastmoney.com/getAllStockChanges")
@@ -953,7 +1099,7 @@ async fn eastmoney(
         return Ok(Feed::new(EventPage {
             rows,
             total,
-            warning: None,
+            warning: date_warning,
         }));
     }
     let watched = if watch_only {
@@ -969,7 +1115,7 @@ async fn eastmoney(
             return Ok(Feed::new(EventPage {
                 rows: vec![],
                 total: 0,
-                warning: None,
+                warning: date_warning,
             }));
         }
         Some(keys)
@@ -1039,7 +1185,7 @@ async fn eastmoney(
         return Ok(Feed::new(EventPage {
             rows,
             total,
-            warning: None,
+            warning: date_warning,
         }));
     }
     let mut rows = rows.clone();
@@ -1258,28 +1404,30 @@ mod tests {
             "加速拉升",
             1,
         );
-        let (sh, initial) = collect_pages(Cursor::default(), |offset, host| {
-            if offset == 0 {
+        let (sh, initial) = collect_pages(Cursor::default(), |cursor| {
+            if cursor.next == 0 {
                 ready(Ok((
                     Page {
                         count: 600,
                         events: vec![row.clone()],
+                        records: Arc::new([]),
                     },
                     "sh-host".into(),
                 )))
             } else {
-                assert_eq!(offset, 600);
-                assert_eq!(host.as_deref(), Some("sh-host"));
+                assert_eq!(cursor.next, 600);
+                assert_eq!(cursor.host.as_deref(), Some("sh-host"));
                 ready(Err("offline".into()))
             }
         })
         .await;
-        let (sz, _) = collect_pages(Cursor::default(), |offset, _| {
-            assert_eq!(offset, 0);
+        let (sz, _) = collect_pages(Cursor::default(), |cursor| {
+            assert_eq!(cursor.next, 0);
             ready(Ok((
                 Page {
                     count: 0,
                     events: vec![],
+                    records: Arc::new([]),
                 },
                 "sz-host".into(),
             )))
@@ -1287,38 +1435,41 @@ mod tests {
         .await;
         assert!(initial.is_empty() && sh.error.is_some() && !sh.ready && sz.ready);
 
-        let (sh, baseline) = collect_pages(sh, |offset, _| {
-            assert_eq!(offset, 600);
+        let (sh, baseline) = collect_pages(sh, |cursor| {
+            assert_eq!(cursor.next, 600);
             ready(Ok((
                 Page {
                     count: 2,
                     events: vec![row.clone()],
+                    records: Arc::new([]),
                 },
                 "sh-host".into(),
             )))
         })
         .await;
         assert!(baseline.is_empty() && sh.ready && sh.error.is_none());
-        let (sh, fresh) = collect_pages(sh, |offset, _| match offset {
+        let (sh, fresh) = collect_pages(sh, |cursor| match cursor.next {
             602 => ready(Ok((
                 Page {
                     count: 600,
                     events: vec![row.clone()],
+                    records: Arc::new([]),
                 },
                 "sh-host".into(),
             ))),
             1202 => ready(Err("offline".into())),
-            _ => panic!("unexpected offset {offset}"),
+            offset => panic!("unexpected offset {offset}"),
         })
         .await;
         assert_eq!(fresh.len(), 1);
         assert!(sh.ready && sh.error.is_some());
-        let (sh, clean) = collect_pages(sh, |offset, _| {
-            assert_eq!(offset, 1202);
+        let (sh, clean) = collect_pages(sh, |cursor| {
+            assert_eq!(cursor.next, 1202);
             ready(Ok((
                 Page {
                     count: 0,
                     events: vec![],
+                    records: Arc::new([]),
                 },
                 "sh-host".into(),
             )))
@@ -1326,6 +1477,190 @@ mod tests {
         .await;
         assert_eq!(sh.next, 1202);
         assert!(sh.ready && sh.error.is_none() && clean.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resumes_on_a_standby_only_when_the_previous_page_matches() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+        };
+
+        async fn reply(stream: &mut TcpStream, method: u16, body: &[u8]) {
+            let mut header = [0; 16];
+            header[10..12].copy_from_slice(&method.to_le_bytes());
+            header[12..14].copy_from_slice(&(body.len() as u16).to_le_bytes());
+            header[14..16].copy_from_slice(&(body.len() as u16).to_le_bytes());
+            stream.write_all(&header).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        }
+
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary = closed.local_addr().unwrap().to_string();
+        drop(closed);
+        for matches in [true, false] {
+            let standby = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = standby.local_addr().unwrap().to_string();
+            let mut record = [0; 32];
+            record[0..2].copy_from_slice(&Market::Sh.code_u16().to_le_bytes());
+            record[2..8].copy_from_slice(b"600519");
+            record[9] = 4;
+            record[29] = 9;
+            record[30..32].copy_from_slice(&3100u16.to_le_bytes());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = standby.accept().await.unwrap();
+                stream.read_exact(&mut [0; 13]).await.unwrap();
+                reply(&mut stream, 0x000d, &[0; 200]).await;
+                let mut request = [0; 22];
+                stream.read_exact(&mut request).await.unwrap();
+                assert_eq!(u32::from_le_bytes(request[14..18].try_into().unwrap()), 5);
+                let mut earlier = vec![1, 0];
+                earlier.extend(record);
+                if !matches {
+                    earlier[10] ^= 1;
+                }
+                reply(&mut stream, METHOD, &earlier).await;
+                if matches {
+                    stream.read_exact(&mut request).await.unwrap();
+                    assert_eq!(u32::from_le_bytes(request[14..18].try_into().unwrap()), 6);
+                    let mut next = vec![1, 0];
+                    next.extend(record);
+                    next[32..34].copy_from_slice(&3101u16.to_le_bytes());
+                    reply(&mut stream, METHOD, &next).await;
+                }
+            });
+            let config = TdxStdConfig {
+                hosts: vec![primary.clone(), host.clone()],
+                request_timeout: Duration::from_secs(2),
+                ..TdxStdConfig::default()
+            };
+            let before = Cursor {
+                next: 6,
+                ready: true,
+                host: Some(primary.clone()),
+                anchor: Some(Anchor {
+                    start: 5,
+                    records: Arc::from(record),
+                }),
+                ..Cursor::default()
+            };
+            let (after, events) = collect_pages(before, |cursor| async {
+                fetch_cursor(&config, Market::Sh, "2026-11-27", cursor)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+            .await;
+            server.await.unwrap();
+            if matches {
+                assert_eq!(after.host.as_deref(), Some(host.as_str()));
+                assert_eq!(after.next, 7);
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].time, "09:31:01");
+                assert!(after.error.is_none());
+            } else {
+                assert_eq!(after.host.as_deref(), Some(primary.as_str()));
+                assert_eq!(after.next, 6);
+                assert!(events.is_empty());
+                assert!(after.error.unwrap().contains("游标锚点不匹配"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn eastmoney_skips_confirmed_holidays_but_does_not_assume_unknown_days_are_open() {
+        let friday = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let sunday = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        assert_eq!(
+            confirmed_eastmoney_date(sunday, |day| async move { Some(day != friday) }).await,
+            Some(friday)
+        );
+        assert_eq!(
+            confirmed_eastmoney_date(sunday, |day| async move { (day != friday).then_some(true) })
+                .await,
+            None
+        );
+        assert_eq!(
+            confirmed_eastmoney_date(sunday, |_| async { Some(true) }).await,
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stock.sqlite3");
+        let conn = watchlist::open(&path).unwrap();
+        for offset in 0..7 {
+            conn.execute(
+                "INSERT INTO market_calendar_cache (market, trade_date, is_trading, expires_at, confirmed)
+                 VALUES ('CN', ?1, 1, ?2, 0)",
+                params![(today() - Days::new(offset)).to_string(), Utc::now().timestamp() + 60],
+            )
+            .unwrap();
+        }
+        let collector = Collector::new(path, TdxStdConfig::default());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(100))
+            .resolve("timor.tech", "127.0.0.1:1".parse().unwrap())
+            .build()
+            .unwrap();
+        let result = eastmoney(
+            &client,
+            &collector,
+            EastmoneyRequest {
+                types: vec![8201],
+                page: 0,
+                save: true,
+                market: String::new(),
+                watch_only: false,
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(error) if error.to_string().contains("未存入历史")));
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM research_unusual", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn history_supports_cross_day_ranges_and_inclusive_change_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = watchlist::open(&dir.path().join("stock.sqlite3")).unwrap();
+        let rows: Vec<_> = [
+            ("2026-11-26", "13:59:59", 1.0),
+            ("2026-11-26", "14:00:00", -1.0),
+            ("2026-11-26", "15:00:00", 2.0),
+            ("2026-11-27", "09:30:00", 3.0),
+            ("2026-11-27", "10:00:59", 1.0),
+            ("2026-11-27", "10:01:00", 1.0),
+        ]
+        .into_iter()
+        .map(|(date, time, change)| {
+            let mut row = event(date, time.into(), "SH", "600519".into(), 4, "封涨停板", 1);
+            row.change_percent = Some(change);
+            row
+        })
+        .collect();
+        for source in [Source::Eastmoney, Source::Tdx] {
+            store(&mut conn, source, rows.clone()).unwrap();
+            let matched = history(
+                &conn,
+                source,
+                Filter {
+                    from: "2026-11-26T14:00".into(),
+                    through: "2026-11-27T10:00".into(),
+                    min_change: Some(-1.0),
+                    max_change: Some(2.0),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+            assert_eq!(matched.total, 3);
+            assert_eq!(matched.rows[0].time, "10:00:59");
+            assert_eq!(matched.rows[2].time, "14:00:00");
+        }
     }
 
     #[test]
@@ -1451,7 +1786,7 @@ mod tests {
         );
         let date = today().to_string();
         for market in MARKETS {
-            let (page, host) = fetch_tdx(&config, market, &date, 0)
+            let (page, host) = fetch_tdx(&config, market, &date, 0, None, false)
                 .await
                 .unwrap_or_else(|error| panic!("{market:?}: {error}"));
             println!(

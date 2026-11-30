@@ -218,15 +218,25 @@ function OrderBookPopover({
 }
 
 function App() {
-  const [mode, setMode] = useState<"stock" | "fund" | "board" | "research">("stock");
+  const [mode, setWorkbenchMode] = useState<"stock" | "fund" | "board" | "research">("stock");
   const [fundOpened, setFundOpened] = useState(false);
   const [boardOpened, setBoardOpened] = useState(false);
   const [boardContext, setBoardContext] = useState<string | null>(null);
   const [researchOpened, setResearchOpened] = useState(false);
-  const [researchTab, setResearchTab] = useState<ResearchTab>("news");
+  const [researchTab, setSelectedResearchTab] = useState<ResearchTab>("news");
   const [researchContext, setResearchContext] = useState<string | null>(null);
   const [researchNavigationError, setResearchNavigationError] = useState("");
   const researchNavigationSeq = useRef(0);
+  const setMode = useCallback((next: typeof mode) => {
+    researchNavigationSeq.current += 1;
+    setResearchNavigationError("");
+    setWorkbenchMode(next);
+  }, []);
+  function setResearchTab(next: ResearchTab) {
+    researchNavigationSeq.current += 1;
+    setResearchNavigationError("");
+    setSelectedResearchTab(next);
+  }
   const [tdxStatus, setTdxStatus] = useState<TdxStatus>();
   const [tdxStatusError, setTdxStatusError] = useState("");
   const [tdxToggleBusy, setTdxToggleBusy] = useState(false);
@@ -948,7 +958,7 @@ function App() {
         unlisten();
       }
     };
-  }, [selectInstrument]);
+  }, [selectInstrument, setMode]);
 
   // Debounced A-share search autocomplete via Rust `search_instruments`.
   useEffect(() => {

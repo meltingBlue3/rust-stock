@@ -68,8 +68,8 @@ export function Drawer({ title, subtitle, close, children }: { title: string; su
   </aside>;
 }
 
-export function ArticleDrawer({ title, subtitle, url, close }: { title: string; subtitle: string; url: string; close: () => void }) {
-  const content = useResearch(url, () => invoke<string>("research_article", { url }));
+export function ArticleDrawer({ title, subtitle, url, department, close }: { title: string; subtitle: string; url: string; department?: string; close: () => void }) {
+  const content = useResearch(JSON.stringify([url, department]), () => invoke<string>("research_article", { url, department: department ?? null }));
   return <Drawer title={title} subtitle={subtitle} close={close}>
     <External url={url} />
     <Feedback busy={content.busy} error={content.error} hasData={!!content.data} retry={content.reload} />

@@ -495,6 +495,36 @@ impl HolidayCache {
         local: NaiveDate,
         persist: bool,
     ) -> Option<bool> {
+        self.resolve_market_holiday(client, db_path, kind, local, persist, false)
+            .await
+    }
+
+    pub(crate) async fn confirm_cn_holiday(
+        &self,
+        client: &reqwest::Client,
+        db_path: &Path,
+        local: NaiveDate,
+    ) -> Option<bool> {
+        self.resolve_market_holiday(
+            client,
+            Some(db_path),
+            MarketSessionKind::Cn,
+            local,
+            true,
+            true,
+        )
+        .await
+    }
+
+    async fn resolve_market_holiday(
+        &self,
+        client: &reqwest::Client,
+        db_path: Option<&Path>,
+        kind: MarketSessionKind,
+        local: NaiveDate,
+        persist: bool,
+        retry_unconfirmed: bool,
+    ) -> Option<bool> {
         if matches!(local.weekday(), Weekday::Sat | Weekday::Sun) {
             return Some(true);
         }
@@ -507,6 +537,7 @@ impl HolidayCache {
         if let Ok(guard) = self.cached.lock()
             && let Some(entry) = guard.get(&key)
             && (entry.expires_at > now_ts || (historical && entry.confirmed))
+            && (entry.confirmed || !retry_unconfirmed)
         {
             return entry.confirmed.then_some(entry.is_holiday);
         }
@@ -523,6 +554,7 @@ impl HolidayCache {
                 ))
             })
             .await
+                && (entry.confirmed || !retry_unconfirmed)
             {
                 if let Ok(mut guard) = self.cached.lock() {
                     guard.insert(key, entry);
@@ -532,7 +564,10 @@ impl HolidayCache {
         }
 
         let (is_holiday, confirmed) = match kind {
-            MarketSessionKind::Cn => probe_cn_holiday(client, &date_key).await,
+            MarketSessionKind::Cn => {
+                let seconds = if retry_unconfirmed { 5 } else { 2 };
+                probe_cn_holiday(client, &date_key, Duration::from_secs(seconds)).await
+            }
             MarketSessionKind::Hk => probe_hk_holiday(client, &date_key).await,
             MarketSessionKind::Us => probe_us_holiday(client, &date_key).await,
         };
@@ -694,24 +729,35 @@ fn write_calendar_entry(
     Ok(())
 }
 
-async fn probe_cn_holiday(client: &reqwest::Client, date_key: &str) -> (bool, bool) {
+async fn probe_cn_holiday(
+    client: &reqwest::Client,
+    date_key: &str,
+    deadline: Duration,
+) -> (bool, bool) {
     let url = format!("https://timor.tech/api/holiday/info/{date_key}");
-    match tokio::time::timeout(Duration::from_secs(2), client.get(&url).send()).await {
-        Ok(Ok(resp)) if resp.status().is_success() => match resp.bytes().await {
-            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                Ok(json) => {
-                    let day_type = json
-                        .get("type")
-                        .and_then(|t| t.get("type"))
-                        .and_then(serde_json::Value::as_i64);
-                    match day_type {
-                        Some(1 | 2) => (true, true),
-                        Some(0 | 3) => (false, true),
-                        _ => (false, false),
-                    }
+    match tokio::time::timeout(deadline, async {
+        client
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await
+    })
+    .await
+    {
+        Ok(Ok(bytes)) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(json) => {
+                let day_type = json
+                    .get("type")
+                    .and_then(|t| t.get("type"))
+                    .and_then(serde_json::Value::as_i64);
+                match day_type {
+                    Some(1 | 2) => (true, true),
+                    Some(0 | 3) => (false, true),
+                    _ => (false, false),
                 }
-                Err(_) => (false, false),
-            },
+            }
             Err(_) => (false, false),
         },
         _ => (false, false),

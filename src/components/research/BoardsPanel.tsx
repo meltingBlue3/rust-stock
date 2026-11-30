@@ -249,8 +249,44 @@ function LadderRows({ rows, open, context, heat, quotes }: { rows: LadderRow[]; 
   </Table> : <Feedback hasData={false} empty="暂无成分股" />;
 }
 
+const seatLines = (text: string) => text.split("\n").map((line) => line.trim()).filter(Boolean);
+
+function directoryDraft(directory: Directory) {
+  return {
+    directory,
+    people: directory.hot_money_list.map((person) => ({
+      id: crypto.randomUUID(),
+      person,
+      seats: person.seats.map((seat) => `${seat.primary ? "* " : ""}${seat.branch}`).join("\n"),
+    })),
+    retail: directory.special_seats.retail_cluster.seats.join("\n"),
+    quant: directory.special_seats.quant_seats.seats.map((seat) => `${seat.branch} | ${seat.type}`).join("\n"),
+  };
+}
+
+function serializeDirectory(draft: ReturnType<typeof directoryDraft>, remoteUrl: string): Directory {
+  const special = draft.directory.special_seats;
+  return {
+    ...draft.directory,
+    remoteUrl,
+    hot_money_list: draft.people.map(({ person, seats }) => ({
+      ...person,
+      seats: seatLines(seats).map((line) => ({ branch: line.replace(/^\*\s*/, ""), primary: line.startsWith("*") })),
+    })),
+    special_seats: {
+      ...special,
+      retail_cluster: { ...special.retail_cluster, seats: seatLines(draft.retail) },
+      quant_seats: {
+        ...special.quant_seats,
+        seats: seatLines(draft.quant).map((line) => line.split("|", 2).map((field) => field.trim()))
+          .filter(([branch]) => !!branch).map(([branch, type]) => ({ branch, type: type ?? "量化" })),
+      },
+    },
+  };
+}
+
 function DirectoryDrawer({ value, close, save }: { value?: Directory; close: () => void; save: (value: Directory) => void }) {
-  const [draft, setDraft] = useState(value);
+  const [draft, setDraft] = useState(() => value ? directoryDraft(value) : undefined);
   const [query, setQuery] = useState("");
   const [url, setUrl] = useState(value?.remoteUrl ?? "");
   const [busy, setBusy] = useState(false);
@@ -258,13 +294,10 @@ function DirectoryDrawer({ value, close, save }: { value?: Directory; close: () 
   const [notice, setNotice] = useState("");
   const action = (action: "read" | "pull" | "default" | "save") => {
     setBusy(true); setError(""); setNotice("");
-    void invoke<Directory>("research_seat_directory", { action, value: action === "save" ? { ...draft, remoteUrl: url } : null, url: action === "pull" ? url : null }).then((data) => {
+    void invoke<Directory>("research_seat_directory", { action, value: action === "save" && draft ? serializeDirectory(draft, url) : null, url: action === "pull" ? url : null }).then((data) => {
       if (action === "save") save(data);
-      else { setDraft(data); setUrl(data.remoteUrl ?? ""); if (action !== "read") setNotice("已载入，保存后生效"); }
+      else { setDraft(directoryDraft(data)); setUrl(data.remoteUrl ?? ""); if (action !== "read") setNotice("已载入，保存后生效"); }
     }).catch((error: unknown) => setError(String(error))).finally(() => setBusy(false));
-  };
-  const update = (index: number, next: HotMoney) => {
-    if (draft) setDraft({ ...draft, hot_money_list: draft.hot_money_list.map((person, position) => index === position ? next : person) });
   };
   return <Drawer title="游资名录维护" subtitle="核心席位用 * 标记" close={close}>
     <div className="research-inline"><TextInput value={query} set={setQuery} label="游资筛选" placeholder="花名、真名或席位" /><TextInput value={url} set={setUrl} label="远程 HTTPS 名录 URL" placeholder="远程 HTTPS 名录 URL" />
@@ -272,21 +305,24 @@ function DirectoryDrawer({ value, close, save }: { value?: Directory; close: () 
     <Feedback hasData={!!draft} busy={busy} error={error} empty="没有读取到席位名录"><button type="button" className="mb-action" onClick={() => action("read")}>读取名录</button></Feedback>
     {notice ? <div className="research-info" role="status">{notice}</div> : null}
     {draft ? <>
-      {draft.hot_money_list.map((person, index) => [person, index] as const).filter(([person]) => `${person.name} ${person.real_name} ${person.seats.map((seat) => seat.branch).join(" ")}`.includes(query)).map(([person, index]) => <details className="research-height" key={index}>
-        <summary>{person.name || "新游资"} <small>{person.tier} · {person.seats.length} 个席位</small></summary>
-        <div className="research-inline">{([["name", "花名"], ["real_name", "真名"], ["tier", "梯队"], ["risk_level", "风险"], ["style", "风格"]] as const).map(([key, label]) => <label key={key}>{label} <TextInput label={label} value={person[key] ?? ""} set={(text) => update(index, { ...person, [key]: text })} /></label>)}</div>
-        <label className="research-field">席位（每行一个）<textarea className="mb-input" rows={Math.max(3, person.seats.length)} key={index} defaultValue={person.seats.map((seat) => `${seat.primary ? "* " : ""}${seat.branch}`).join("\n")} onBlur={(event) => update(index, { ...person, seats: event.currentTarget.value.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => ({ branch: line.replace(/^\*\s*/, ""), primary: line.startsWith("*") })) })} /></label>
-        <button type="button" className="mb-action" onClick={() => setDraft({ ...draft, hot_money_list: draft.hot_money_list.filter((_, position) => position !== index) })}>移除此条</button>
+      {draft.people.filter(({ person, seats }) => `${person.name} ${person.real_name} ${seats}`.includes(query)).map((entry) => <details className="research-height" key={entry.id}>
+        <summary>{entry.person.name || "新游资"} <small>{entry.person.tier} · {seatLines(entry.seats).length} 个席位</small></summary>
+        <div className="research-inline">{([["name", "花名"], ["real_name", "真名"], ["tier", "梯队"], ["risk_level", "风险"], ["style", "风格"]] as const).map(([key, label]) => <label key={key}>{label} <TextInput label={label} value={entry.person[key] ?? ""} set={(text) => setDraft({ ...draft, people: draft.people.map((row) => row.id === entry.id ? { ...row, person: { ...row.person, [key]: text } } : row) })} /></label>)}</div>
+        <label className="research-field">席位（每行一个）<textarea className="mb-input" rows={Math.max(3, entry.person.seats.length)} value={entry.seats} onChange={(event) => {
+          const seats = event.currentTarget.value;
+          setDraft({ ...draft, people: draft.people.map((row) => row.id === entry.id ? { ...row, seats } : row) });
+        }} /></label>
+        <button type="button" className="mb-action" onClick={() => setDraft({ ...draft, people: draft.people.filter((row) => row.id !== entry.id) })}>移除此条</button>
       </details>)}
-      <button type="button" className="mb-action" onClick={() => { setQuery(""); setDraft({ ...draft, hot_money_list: [...draft.hot_money_list, { name: "", real_name: "", tier: "", risk_level: "", style: "", seats: [] }] }); }}>新增游资</button>
-      <label className="research-field">散户集中营（每行一个席位）<textarea className="mb-input" rows={4} key={`retail:${notice}`} defaultValue={draft.special_seats.retail_cluster.seats.join("\n")} onBlur={(event) => {
-        const seats = event.currentTarget.value.split("\n").map((line) => line.trim()).filter(Boolean);
-        setDraft({ ...draft, special_seats: { ...draft.special_seats, retail_cluster: { ...draft.special_seats.retail_cluster, seats } } });
-      }} /></label>
-      <label className="research-field">量化席位（每行使用「营业部 | 类型」）<textarea className="mb-input" rows={4} key={`quant:${notice}`} defaultValue={draft.special_seats.quant_seats.seats.map((seat) => `${seat.branch} | ${seat.type}`).join("\n")} onBlur={(event) => {
-        const seats = event.currentTarget.value.split("\n").map((line) => line.split("|", 2).map((value) => value.trim())).filter(([branch]) => !!branch).map(([branch, type]) => ({ branch, type: type ?? "量化" }));
-        setDraft({ ...draft, special_seats: { ...draft.special_seats, quant_seats: { ...draft.special_seats.quant_seats, seats } } });
-      }} /></label>
+      <button type="button" className="mb-action" onClick={() => {
+        const person = { name: "", real_name: "", tier: "", risk_level: "", style: "", seats: [] };
+        setQuery("");
+        setDraft({ ...draft, people: [...draft.people, { id: crypto.randomUUID(), person, seats: "" }] });
+      }}>新增游资</button>
+      <label className="research-field">散户集中营（每行一个席位）<textarea className="mb-input" rows={4} value={draft.retail}
+        onChange={(event) => setDraft({ ...draft, retail: event.currentTarget.value })} /></label>
+      <label className="research-field">量化席位（每行使用「营业部 | 类型」）<textarea className="mb-input" rows={4} value={draft.quant}
+        onChange={(event) => setDraft({ ...draft, quant: event.currentTarget.value })} /></label>
     </> : null}
     <div className="research-inline"><button type="button" className="mb-action" disabled={busy} onClick={() => action("default")}>恢复内置默认</button>
       <button type="button" className="mb-action primary" disabled={busy || !draft} onClick={() => action("save")}>保存即时生效</button></div>

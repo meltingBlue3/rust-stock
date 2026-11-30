@@ -911,14 +911,33 @@ pub(crate) async fn research_documents(
     result.map_err(|error: anyhow::Error| format!("{error:#}"))
 }
 
+fn article_url(url: &str, department: Option<&str>) -> Option<Url> {
+    let url = web_url(url)?;
+    let matches_source = match department {
+        Some(name) => {
+            let source = DIRECTORY
+                .departments
+                .iter()
+                .find(|item| item.name == name)?;
+            [&source.listing, &source.url].into_iter().any(|site| {
+                web_url(site).is_some_and(|site| {
+                    site.host_str()
+                        .is_some_and(|domain| host_is(&url, domain.trim_start_matches("www.")))
+                })
+            })
+        }
+        None => host_is(&url, "eastmoney.com"),
+    };
+    matches_source.then_some(url)
+}
+
 #[tauri::command]
 pub(crate) async fn research_article(
     url: String,
+    department: Option<String>,
     client: State<'_, Client>,
 ) -> Result<String, String> {
-    let url = web_url(&url)
-        .filter(|url| host_is(url, "gov.cn") || host_is(url, "eastmoney.com"))
-        .ok_or("此来源只提供原文外链")?;
+    let url = article_url(&url, department.as_deref()).ok_or("此来源只提供原文外链")?;
     let result = async {
         let text = body(client.get(url.clone())).await?;
         let mut doc = Html::parse_document(&text);
@@ -1015,6 +1034,33 @@ mod tests {
             "国家疾病预防控制局",
         );
         assert_eq!(rows[0].url, "https://www.ndcpa.gov.cn/jbkzzx/example.html");
+    }
+
+    #[test]
+    fn policy_article_hosts_follow_the_selected_department_directory() {
+        for (department, host) in [
+            ("新华通讯社", "news.cn"),
+            ("中国科学院", "cas.cn"),
+            ("中国社会科学院", "cass.cn"),
+            ("中国工程院", "cae.cn"),
+        ] {
+            assert!(
+                article_url(
+                    &format!("https://www.{host}/article.html"),
+                    Some(department)
+                )
+                .is_some()
+            );
+            assert!(
+                article_url(
+                    &format!("https://{host}.example.com/article.html"),
+                    Some(department)
+                )
+                .is_none()
+            );
+        }
+        assert!(article_url("https://data.eastmoney.com/report/industry.html", None).is_some());
+        assert!(article_url("https://www.news.cn/article.html", Some("中国科学院")).is_none());
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { eventKey, fmt, marketDate, tone, useResearch, yuan, type EventRow, type Feed, type OpenStock, type TdxStatus } from "../../research.ts";
 import { BoardChart } from "../BoardChart.tsx";
@@ -19,8 +19,8 @@ type Source = typeof sources[number][0];
 type EventPage = { rows: EventRow[]; total: number; warning?: string };
 type StatRow = { key: string; label: string; date: string; direction: number; count: number };
 type Stats = { date: string; rows: StatRow[]; types: string[]; firstStocks: string[]; typeLeaders: Record<string, [string, string]> };
-type Filter = { date: string; start: string; end: string; market: string; query: string; industry: string; concept: string; minVolume: string; minAmount: string; minChange: string; labels: string[] };
-const emptyFilter: Filter = { date: "", start: "", end: "", market: "", query: "", industry: "", concept: "", minVolume: "", minAmount: "", minChange: "", labels: [] };
+type Filter = { from: string; through: string; market: string; query: string; industry: string; concept: string; minVolume: string; minAmount: string; minChange: string; maxChange: string; labels: string[] };
+const emptyFilter: Filter = { from: "", through: "", market: "", query: "", industry: "", concept: "", minVolume: "", minAmount: "", minChange: "", maxChange: "", labels: [] };
 
 function useAutoRefresh(enabled: boolean, seconds: number, reload: () => void) {
   const [left, setLeft] = useState(seconds);
@@ -42,7 +42,13 @@ export function UnusualPanel({ open, follow, followed, status, toggle, statusErr
   status?: TdxStatus; toggle: (enabled: boolean) => void; statusError: string; trading: boolean; showTdx: number;
 }) {
   const [source, setSource] = useState<Source>(showTdx ? "tdx" : "eastmoney");
-  useEffect(() => { if (showTdx) setSource("tdx"); }, [showTdx]);
+  const lastTdxCommand = useRef(showTdx);
+  useEffect(() => {
+    if (showTdx !== lastTdxCommand.current) {
+      lastTdxCommand.current = showTdx;
+      setSource("tdx");
+    }
+  }, [showTdx]);
   return <section className="research-view" aria-label="盘中异动">
     <div className="mb-toolbar research-toolbar">
       <Segments options={sources} value={source} set={setSource} label="异动来源" />
@@ -84,8 +90,9 @@ function EastmoneyPanel({ open, followed, active, trading }: { open: OpenStock; 
     void invoke<Feed<EventPage>>("research_eastmoney_unusual", { types: typeIds, page: 0, save: true, market: "", watchOnly: false }).then((result) => {
       setMessage(`已存入 ${result.data.total} 条新异动`);
       if (result.data.warning) setSaveError(result.data.warning);
-      if (mode === "history") history.reload();
-      if (mode === "stats") stats.reload();
+      live.reload();
+      history.reload();
+      stats.reload();
     }).catch((error: unknown) => setSaveError(String(error))).finally(() => setSaving(false));
   };
   return <>
@@ -97,7 +104,7 @@ function EastmoneyPanel({ open, followed, active, trading }: { open: OpenStock; 
         <button className="mb-action" type="button" onClick={() => setShowTypes(!showTypes)} aria-expanded={showTypes}>异动类型 ({types.length}/22)</button>
       </> : <Days value={days} set={setDays} />}
       {mode === "live" ? <label className="research-check"><input type="checkbox" checked={auto} onChange={(event) => setAuto(event.currentTarget.checked)} />{!trading ? "非交易时段暂停" : auto ? `${left}s 自动刷新` : "10s 自动刷新"}</label> : null}
-      <Provenance fetchedAt={mode === "live" ? live.data?.fetchedAt : undefined} live={mode === "live" && trading && !!live.data} warning={!!remote.error}>东方财富 · {mode === "live" ? rows[0]?.date ?? "实时行情" : "本地历史"}</Provenance>
+      <Provenance fetchedAt={mode === "live" ? live.data?.fetchedAt : undefined} live={mode === "live" && trading && !!live.data} warning={!!remote.error || !!data?.warning}>东方财富 · {mode === "live" ? data?.warning ? "交易日待确认" : rows[0]?.date || "实时行情" : "本地历史"}</Provenance>
       <button className="mb-action" type="button" onClick={save} disabled={saving}>{saving ? "正在存入…" : "存入历史"}</button>
       <Refresh busy={remote.busy} run={remote.reload} />
     </div>
@@ -110,6 +117,7 @@ function EastmoneyPanel({ open, followed, active, trading }: { open: OpenStock; 
     </div> : null}
     {message ? <div className="research-info" role="status">{message}</div> : null}
     {saveError ? <div className="research-warning" role="alert">{saveError}</div> : null}
+    {data?.warning ? <div className="research-warning" role="status">{data.warning}</div> : null}
     <div className="research-body">
       {mode === "history" ? <HistoryFilters filter={draft} set={setDraft} submit={() => { setPage(0); setFilter(draft); }} /> : null}
       {mode === "stats" ? <StatsContent remote={stats} open={open} source="eastmoney" /> : <section className="mb-card">
@@ -135,27 +143,25 @@ function MarketSelect({ market, set }: { market: string; set: (value: string) =>
 }
 
 function loadHistory(source: Source, filter: Filter, page: number, watchOnly = false, types: number[] | null = null) {
-  const time = (value: string, end = false) => value.length === 5 ? `${value}:${end ? "59" : "00"}` : value;
   const numeric = (value: string) => value && Number.isFinite(Number(value)) ? Number(value) : null;
-  return invoke<EventPage>("research_unusual_history", { source, page, filter: { ...filter, start: time(filter.start), end: time(filter.end, true),
-    minVolume: numeric(filter.minVolume), minAmount: numeric(filter.minAmount), minChange: numeric(filter.minChange), watchOnly, types,
+  return invoke<EventPage>("research_unusual_history", { source, page, filter: { ...filter,
+    minVolume: numeric(filter.minVolume), minAmount: numeric(filter.minAmount), minChange: numeric(filter.minChange), maxChange: numeric(filter.maxChange), watchOnly, types,
   } });
 }
 
 function HistoryFilters({ filter, set, submit, tdx, types = [] }: { filter: Filter; set: (filter: Filter) => void; submit: () => void; tdx?: boolean; types?: string[] }) {
   const update = (key: keyof Filter, value: string | string[]) => set({ ...filter, [key]: value });
   return <form className="research-inline research-filters mb-card" onSubmit={(event) => { event.preventDefault(); submit(); }}>
-    <label>日期 <TextInput type="date" label="异动日期" value={filter.date} set={(value) => update("date", value)} /></label>
-    <label>开始 <TextInput type="time" label="开始时间" value={filter.start} set={(value) => update("start", value)} /></label>
-    <label>结束 <TextInput type="time" label="结束时间" value={filter.end} set={(value) => update("end", value)} /></label>
+    <label>起始（北京时间） <TextInput type="datetime-local" label="开始时间" value={filter.from} set={(value) => update("from", value)} /></label>
+    <label>截止（北京时间） <TextInput type="datetime-local" label="结束时间" value={filter.through} set={(value) => update("through", value)} /></label>
     <TextInput value={filter.query} set={(value) => update("query", value)} label="代码或名称" placeholder="代码或名称" />
     {tdx ? <><MarketSelect market={filter.market} set={(value) => update("market", value)} />
       <details className="research-disclosure"><summary>异动类型 {filter.labels.length ? `(${filter.labels.length})` : ""}</summary><div className="research-checkbox-list">
         {types.map((label) => <label className="research-check" key={label}><input type="checkbox" checked={filter.labels.includes(label)} onChange={() => update("labels", filter.labels.includes(label) ? filter.labels.filter((value) => value !== label) : [...filter.labels, label])} />{label}</label>)}
         {!types.length ? <span>暂无已收录类型</span> : null}
       </div></details></> : <>
-      {([["minVolume", "最小手数"], ["minAmount", "最小金额（元）"], ["minChange", "最小涨跌幅（%）"], ["industry", "行业"], ["concept", "概念"]] as const).map(([key, label]) =>
-        <TextInput key={key} label={label} placeholder={label} value={filter[key]} set={(value) => update(key, value)} type={key.startsWith("min") ? "number" : "text"} step="any" />)}
+      {([["minVolume", "最小手数"], ["minAmount", "最小金额（元）"], ["minChange", "最小涨跌幅（%）"], ["maxChange", "最大涨跌幅（%）"], ["industry", "行业"], ["concept", "概念"]] as const).map(([key, label]) =>
+        <TextInput key={key} label={label} placeholder={label} value={filter[key]} set={(value) => update(key, value)} type={key === "industry" || key === "concept" ? "text" : "number"} step="any" />)}
     </>}
     <button className="mb-action primary" type="submit">查询</button>
   </form>;
@@ -181,7 +187,7 @@ function EventTable({ rows, open, follow, followed, context }: {
         const key = `${row.market}:stock:${row.code}`;
         return <tr key={eventKey(row)}><td><button className="mb-link research-stock" type="button" onClick={() => open(row.market, row.code, context)}>
           <span className="research-tag">{row.market}</span> <b>{row.name || row.code}</b> <small>{row.code}</small></button></td>
-          <td>{row.date}</td><td>{row.time}</td><td><span className={`research-tag ${tone(row.direction)}`}>{row.typeName}</span></td>
+          <td>{row.date || "—"}</td><td>{row.time}</td><td><span className={`research-tag ${tone(row.direction)}`}>{row.typeName}</span></td>
           {follow ? <td>{row.value || "—"}</td> : <><td>{fmt(row.price)}</td><td className={tone(row.changePercent)}>{fmt(row.changePercent, "%")}</td>
             <td>{fmt(row.volume)}</td><td>{yuan(row.amount)}</td><td title={row.concepts.join(" · ")}>{[row.industry, ...row.concepts.slice(0, 3)].filter(Boolean).join(" · ") || "—"}</td></>}
           <td className="research-actions"><button className="mb-link" type="button" onClick={() => open(row.market, row.code, context)}>看盘 ↗</button>

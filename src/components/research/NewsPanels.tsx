@@ -186,7 +186,7 @@ export function PolicyPanel() {
         <input type="checkbox" checked={focusDraft.includes(item.name)} onChange={() => setFocusDraft(toggleFocus(focusDraft, item.name))} />{item.name}
       </label>)}</div>
     </Drawer> : null}
-    {article ? <ArticleDrawer title={article.title} subtitle={`${article.department} · ${article.published}`} url={article.url} close={() => setArticle(null)} /> : null}
+    {article ? <ArticleDrawer title={article.title} subtitle={`${article.department} · ${article.published}`} url={article.url} department={article.department} close={() => setArticle(null)} /> : null}
   </section>;
 }
 

@@ -136,6 +136,8 @@ pub enum TdxStdError {
     InvalidRecord,
     #[error("通达信标准协议在偏移 {start} 返回了全量重复的历史分片。")]
     DuplicatePage { start: u16 },
+    #[error("通达信主站的异动记录与游标锚点不匹配（偏移 {start}）。")]
+    UnusualCursorMismatch { start: u32 },
     #[error("通达信标准主站未返回该标的的 K 线数据。")]
     NoData,
 }
