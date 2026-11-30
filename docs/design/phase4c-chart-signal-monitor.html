@@ -1,0 +1,3419 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Rust Stock · Phase 4C UI Design 原型</title>
+<style>
+  :root {
+    --font-sans: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
+
+    --shell-bg: #0c1724;
+    --shell-surface: #142437;
+    --shell-border: #253b55;
+    --shell-text: #dce8f6;
+    --shell-muted: #8fa8c4;
+
+    --header-bg: #12243a;
+    --header-surface: #1e3550;
+    --header-border: #304b69;
+    --header-text: #f3f7fc;
+    --header-muted: #a6bdd6;
+
+    --canvas-bg: #eef2f7;
+    --panel-bg: #ffffff;
+    --panel-subtle: #f7f9fc;
+    --panel-hover: #f2f6fb;
+    --panel-active: #eaf2fc;
+
+    --border: #d8e1eb;
+    --border-soft: #e8eef4;
+    --text: #152536;
+    --text-secondary: #4c6075;
+    --text-muted: #728599;
+
+    --accent: #1756a5;
+    --accent-hover: #124587;
+    --accent-soft: #edf4fc;
+    --accent-border: #bfd6f0;
+
+    --up: #c82534;
+    --up-soft: #fdf1f2;
+    --up-border: #f5c2c7;
+
+    --down: #077b52;
+    --down-soft: #edf9f4;
+    --down-border: #b5e7d3;
+
+    --flat: #54667a;
+    --flat-soft: #f1f4f8;
+
+    --warn-text: #9a5204;
+    --warn-bg: #fff8eb;
+    --warn-border: #f2cf8d;
+    --warn-dot: #d97706;
+
+    --ok-text: #0f6b47;
+    --ok-bg: #ecf9f3;
+    --ok-border: #b3e5cf;
+
+    --purple-text: #6b349a;
+    --purple-bg: #f3edf9;
+    --purple-border: #decbf2;
+
+    --teal-text: #0e6973;
+    --teal-bg: #e9f7f8;
+    --teal-border: #b5e3e8;
+
+    --magenta: #c026d3;
+    --cyan: #0891b2;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    font-family: var(--font-sans); font-size: 13px;
+    color: var(--text); background: var(--canvas-bg);
+    -webkit-font-smoothing: antialiased;
+  }
+  h1, h2, h3, h4, p, ul, dl, dd { margin: 0; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: none; background: none; padding: 0; }
+  button:disabled { cursor: not-allowed; opacity: 0.48; }
+  button:focus-visible, input:focus-visible, select:focus-visible {
+    outline: 2px solid #3b82f6; outline-offset: 1px;
+  }
+
+  .num { font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .up { color: var(--up); }
+  .down { color: var(--down); }
+  .flat { color: var(--flat); }
+
+  /* ================= PROTOTYPE SHELL NAV ================= */
+  .design-nav {
+    position: sticky; top: 0; z-index: 95;
+    background: var(--shell-bg); color: var(--shell-text);
+    border-bottom: 1px solid #1d3149; padding: 0 16px; height: 46px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .design-brand { display: flex; align-items: center; gap: 9px; white-space: nowrap; }
+  .design-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #38bdf8; box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22);
+  }
+  .design-title { font-size: 13.5px; font-weight: 700; color: #fff; }
+  .design-sub {
+    font-size: 11.5px; color: var(--shell-muted);
+    padding-left: 9px; border-left: 1px solid #28405c;
+  }
+  .design-tabs {
+    display: flex; align-items: center; gap: 3px;
+    background: var(--shell-surface); border: 1px solid var(--shell-border);
+    border-radius: 7px; padding: 3px;
+  }
+  .design-tab {
+    padding: 4px 12px; border-radius: 5px; font-size: 12px; font-weight: 500;
+    color: #adc3dc; white-space: nowrap; transition: background 0.12s, color 0.12s;
+  }
+  .design-tab:hover { color: #fff; background: rgba(255,255,255,0.06); }
+  .design-tab.active { background: #1f5596; color: #fff; font-weight: 600; }
+  .design-meta { display: flex; align-items: center; gap: 6px; font-size: 11px; white-space: nowrap; }
+  .meta-pill {
+    padding: 2px 8px; border-radius: 4px;
+    background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12);
+    color: #c8dcf2;
+  }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  /* ================= PROTOTYPE STAGE & CONTROLS ================= */
+  .proto-stage-wrap {
+    padding: 10px 16px 20px; display: flex; flex-direction: column; gap: 10px;
+    min-height: calc(100vh - 46px);
+    background: radial-gradient(circle at 1px 1px, rgba(18, 36, 58, 0.08) 1px, transparent 0);
+    background-size: 20px 20px; background-color: #dce4ee;
+  }
+  .proto-control-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap;
+    background: #ffffff; border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 12px; box-shadow: 0 2px 8px rgba(15, 35, 58, 0.05);
+  }
+  .proto-ctrl-group { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .proto-label { font-size: 11.5px; font-weight: 600; color: var(--text-secondary); }
+  .sim-seg {
+    display: inline-flex; align-items: center; gap: 2px;
+    background: var(--panel-subtle); border: 1px solid var(--border);
+    border-radius: 6px; padding: 2px;
+  }
+  .sim-seg button {
+    padding: 3px 9px; border-radius: 4px; font-size: 11.5px;
+    color: var(--text-secondary); white-space: nowrap;
+  }
+  .sim-seg button:hover { background: #e8eff7; color: var(--text); }
+  .sim-seg button.active { background: var(--accent); color: #fff; font-weight: 600; }
+  .proto-act-btn {
+    padding: 4px 10px; border-radius: 5px; font-size: 11.5px; font-weight: 600;
+    border: 1px solid var(--accent-border); background: var(--accent-soft); color: var(--accent);
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .proto-act-btn:hover { background: #dcebfa; }
+  .proto-act-btn.warn {
+    border-color: var(--warn-border); background: var(--warn-bg); color: var(--warn-text);
+  }
+  .proto-act-btn.warn:hover { background: #fdeec9; }
+
+  /* ================= DESKTOP APP VIEWPORT ================= */
+  .app-viewport-host {
+    display: flex; justify-content: center; width: 100%; overflow-x: auto;
+  }
+  .app-window {
+    width: 1440px; height: 860px; flex: 0 0 auto;
+    background: var(--canvas-bg); border: 1px solid #8ea2b8; border-radius: 8px;
+    box-shadow: 0 18px 46px rgba(11, 25, 42, 0.24);
+    display: flex; flex-direction: column; overflow: hidden; position: relative;
+    transition: width 0.18s ease, height 0.18s ease;
+  }
+  .app-window.vp-1280 { width: 1280px; height: 720px; }
+  .app-window.vp-fluid { width: 100%; min-width: 1160px; height: calc(100vh - 118px); min-height: 680px; }
+
+  /* ================= 48px DEEP NAVY HEADER ================= */
+  .app-header {
+    height: 48px; flex: 0 0 48px;
+    background: var(--header-bg); color: var(--header-text);
+    border-bottom: 1px solid #0b1726; padding: 0 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    user-select: none; z-index: 30;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+  .brand-mark { display: inline-flex; align-items: flex-end; gap: 2px; height: 15px; }
+  .brand-mark i { display: block; width: 3px; border-radius: 1px; }
+  .brand-mark i:nth-child(1) { height: 7px; background: #60a5fa; }
+  .brand-mark i:nth-child(2) { height: 11px; background: #f87171; }
+  .brand-mark i:nth-child(3) { height: 15px; background: #34d399; }
+  .brand-name { font-size: 14px; font-weight: 700; letter-spacing: 0.2px; color: #fff; }
+
+  .workbench-mode {
+    display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+    background: var(--header-surface); border: 1px solid var(--header-border);
+    border-radius: 6px; flex: 0 0 auto;
+  }
+  .workbench-mode button {
+    padding: 3px 9px; border-radius: 4px; font-size: 12px;
+    color: var(--header-muted); display: inline-flex; align-items: center; gap: 5px;
+    white-space: nowrap;
+  }
+  .workbench-mode button:hover { background: #264669; color: #fff; }
+  .workbench-mode button[aria-pressed="true"] { background: #294d74; color: #fff; font-weight: 600; }
+  .nav-live-dot {
+    width: 6px; height: 6px; border-radius: 50%; background: #34d399;
+    box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.25);
+  }
+
+  .header-search { flex: 1; max-width: 340px; min-width: 170px; position: relative; }
+  .search-box {
+    height: 30px; display: flex; align-items: center; gap: 6px; padding: 0 9px;
+    background: var(--header-surface); border: 1px solid var(--header-border);
+    border-radius: 5px; color: var(--header-text);
+  }
+  .search-box input {
+    flex: 1; min-width: 0; border: 0; background: transparent;
+    color: #fff; font-size: 12px; outline: none;
+  }
+  .search-box input::placeholder { color: #8da7c4; }
+  .search-kbd {
+    font-size: 10.5px; color: #9db7d4; padding: 1px 5px;
+    border: 1px solid rgba(255,255,255,0.16); border-radius: 3px;
+  }
+
+  .header-right { display: flex; align-items: center; gap: 7px; flex: 0 0 auto; }
+  .header-pill {
+    height: 26px; padding: 0 9px; border-radius: 4px; font-size: 11.5px;
+    display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+    border: 1px solid rgba(255,255,255,0.16); background: rgba(255,255,255,0.07);
+    color: #d6e6f8;
+  }
+  .header-pill.clickable:hover { background: rgba(255,255,255,0.16); color: #fff; }
+  .header-pill.monitor-on {
+    background: rgba(16, 185, 129, 0.18); border-color: rgba(52, 211, 153, 0.45); color: #a7f3d0;
+  }
+  .header-pill.monitor-paused {
+    background: rgba(217, 119, 6, 0.22); border-color: rgba(251, 191, 36, 0.45); color: #fde68a;
+  }
+  .unread-badge {
+    min-width: 16px; height: 16px; padding: 0 4px; border-radius: 99px;
+    background: #ef4444; color: #fff; font-size: 10.5px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .session-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: #34d399;
+    display: inline-block;
+  }
+  .session-dot.warn { background: #f59e0b; }
+
+  /* ================= MAIN WORKBENCH ================= */
+  .workbench {
+    flex: 1; min-height: 0; display: flex; position: relative; overflow: hidden;
+  }
+
+  /* Left Watchlist Pane */
+  .watchlist-pane {
+    width: 236px; flex: 0 0 236px; background: var(--panel-bg);
+    border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0;
+  }
+  .app-window.vp-1280 .watchlist-pane { width: 208px; flex-basis: 208px; }
+  .watchlist-header {
+    height: 36px; flex: 0 0 36px; padding: 0 10px;
+    border-bottom: 1px solid var(--border-soft);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .watchlist-title { font-size: 12px; font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 6px; }
+  .watchlist-count {
+    font-size: 11px; color: var(--text-muted); background: var(--panel-subtle);
+    border: 1px solid var(--border-soft); padding: 0 6px; border-radius: 99px;
+  }
+  .watchlist-body { flex: 1; overflow-y: auto; }
+  .watch-row {
+    width: 100%; padding: 7px 10px; border-bottom: 1px solid var(--border-soft);
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    text-align: left; transition: background 0.1s;
+  }
+  .watch-row:hover { background: var(--panel-hover); }
+  .watch-row.active { background: var(--panel-active); box-shadow: inset 3px 0 0 var(--accent); }
+  .watch-name-row { display: flex; align-items: center; gap: 4px; font-weight: 600; font-size: 12.5px; }
+  .watch-code-row { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+  .mkt-tag {
+    font-size: 9.5px; font-weight: 700; padding: 0 4px; border-radius: 3px;
+    border: 1px solid var(--border); background: var(--panel-subtle); color: var(--text-secondary);
+  }
+  .mkt-tag.sz, .mkt-tag.sh { background: #edf4fc; color: #1756a5; border-color: #c7dcf5; }
+  .mkt-tag.hk { background: #f3edf9; color: #6b349a; border-color: #decbf2; }
+  .mkt-tag.us { background: #e9f7f8; color: #0e6973; border-color: #b5e3e8; }
+  .mkt-tag.etf { background: #fff8eb; color: #9a5204; border-color: #f2cf8d; }
+  .watch-right { text-align: right; }
+  .watch-px { font-size: 12.5px; font-weight: 700; }
+  .watch-pct { font-size: 11px; font-weight: 600; margin-top: 1px; }
+  .watch-sig-dot {
+    font-size: 9.5px; font-weight: 700; padding: 0 4px; border-radius: 3px;
+    background: var(--up-soft); color: var(--up); border: 1px solid var(--up-border);
+  }
+  .watch-sig-dot.sell { background: var(--down-soft); color: var(--down); border-color: var(--down-border); }
+  .watchlist-footer {
+    padding: 7px 10px; border-top: 1px solid var(--border-soft); background: var(--panel-subtle);
+    font-size: 11px; color: var(--text-muted); display: flex; align-items: center; justify-content: space-between;
+  }
+
+  /* Right Main Stage */
+  .stock-stage {
+    flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+  }
+
+  /* Signal Jump Return Banner */
+  .jump-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 5px 12px; background: #eaf3ff; border-bottom: 1px solid #bfd6f0;
+    font-size: 12px; color: #124587; flex: 0 0 auto;
+  }
+  .jump-banner.visible { display: flex; }
+
+  /* Quote Header Bar */
+  .quote-panel {
+    flex: 0 0 auto; background: #fff; border-bottom: 1px solid var(--border);
+    padding: 8px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .quote-left { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .stock-title-wrap { display: flex; align-items: baseline; gap: 7px; }
+  .stock-name { font-size: 16px; font-weight: 700; color: var(--text); }
+  .stock-code { font-size: 12px; color: var(--text-secondary); }
+  .quote-price { font-size: 21px; font-weight: 700; line-height: 1; }
+  .quote-delta { font-size: 12px; font-weight: 600; display: flex; gap: 6px; }
+  .quote-kpis { display: flex; align-items: center; gap: 12px; font-size: 11.5px; color: var(--text-secondary); }
+  .quote-kpis span b { font-weight: 600; color: var(--text); margin-left: 3px; }
+  .quote-actions { display: flex; align-items: center; gap: 6px; }
+  .btn-sm {
+    height: 26px; padding: 0 9px; border-radius: 4px; font-size: 11.5px; font-weight: 500;
+    border: 1px solid var(--border); background: #fff; color: var(--text-secondary);
+    display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+  }
+  .btn-sm:hover:not(:disabled) { background: var(--panel-hover); color: var(--text); border-color: #b7c6d7; }
+  .btn-sm.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .btn-sm.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn-sm.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); font-weight: 600; }
+  .btn-sm.danger { background: var(--up-soft); border-color: var(--up-border); color: var(--up); }
+
+  /* ================= CHART TOOLBAR (2 COMPACT ROWS) ================= */
+  .chart-panel {
+    flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: #fff;
+  }
+  .chart-toolbar {
+    flex: 0 0 auto; padding: 5px 12px; background: #fff;
+    border-bottom: 1px solid var(--border-soft);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .chart-toolbar.sub-tools {
+    background: var(--panel-subtle); padding: 4px 12px; border-bottom: 1px solid var(--border);
+  }
+  .tb-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .period-seg {
+    display: inline-flex; align-items: center; padding: 2px; border-radius: 5px;
+    background: var(--panel-subtle); border: 1px solid var(--border); gap: 1px;
+  }
+  .period-seg button {
+    height: 22px; padding: 0 7px; border-radius: 3px; font-size: 11.5px;
+    color: var(--text-secondary); white-space: nowrap;
+  }
+  .period-seg button:hover:not(.active) { background: #e8eff6; color: var(--text); }
+  .period-seg button.active { background: var(--accent); color: #fff; font-weight: 600; }
+  .period-seg button.auction-btn.active { background: #0e6973; color: #fff; }
+  .period-seg-sep { width: 1px; height: 14px; background: var(--border); margin: 0 3px; }
+
+  .adjust-seg {
+    display: inline-flex; align-items: center; padding: 2px; border-radius: 5px;
+    background: var(--panel-subtle); border: 1px solid var(--border); gap: 1px;
+  }
+  .adjust-seg button {
+    height: 22px; padding: 0 7px; border-radius: 3px; font-size: 11px; color: var(--text-secondary);
+  }
+  .adjust-seg button.active { background: #1e3550; color: #fff; font-weight: 600; }
+
+  /* Drawing Tool Strip */
+  .tool-seg {
+    display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+    background: #fff; border: 1px solid var(--border); border-radius: 5px;
+  }
+  .tool-btn {
+    height: 22px; padding: 0 8px; border-radius: 3px; font-size: 11.5px;
+    color: var(--text-secondary); display: inline-flex; align-items: center; gap: 4px;
+    white-space: nowrap;
+  }
+  .tool-btn:hover { background: var(--panel-hover); color: var(--text); }
+  .tool-btn.active { background: var(--accent); color: #fff; font-weight: 600; }
+  .tool-btn.wave-active { background: #6b349a; color: #fff; font-weight: 600; }
+  .tool-btn.measure-active { background: #c026d3; color: #fff; font-weight: 600; }
+  .tool-select {
+    height: 24px; padding: 0 6px; border: 1px solid var(--border); border-radius: 4px;
+    background: #fff; font-size: 11.5px; color: var(--text);
+  }
+  .tool-select.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+  .provenance-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 23px; padding: 0 8px; border-radius: 99px; font-size: 11px;
+    border: 1px solid var(--ok-border); background: var(--ok-bg); color: var(--ok-text);
+    white-space: nowrap;
+  }
+  .provenance-pill.warn { border-color: var(--warn-border); background: var(--warn-bg); color: var(--warn-text); }
+  .provenance-pill.info { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
+  .p-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+  /* ================= CHART BODY: LEFT INDICATOR PANEL + CANVAS ================= */
+  .chart-workspace {
+    flex: 1; min-height: 0; display: flex; position: relative; overflow: hidden;
+  }
+
+  /* Collapsible Left Indicator Rail (4-col grid per go-stock spec) */
+  .indicator-rail {
+    width: 244px; flex: 0 0 244px; background: var(--panel-subtle);
+    border-right: 1px solid var(--border); display: flex; flex-direction: column;
+    min-height: 0; transition: width 0.16s ease;
+  }
+  .indicator-rail.collapsed { width: 32px; flex-basis: 32px; }
+  .ind-rail-head {
+    height: 30px; flex: 0 0 30px; padding: 0 8px; border-bottom: 1px solid var(--border-soft);
+    display: flex; align-items: center; justify-content: space-between; background: #fff;
+  }
+  .ind-rail-title { font-size: 11.5px; font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 5px; }
+  .ind-rail-body {
+    flex: 1; overflow-y: auto; padding: 7px 7px 10px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .indicator-rail.collapsed .ind-rail-body,
+  .indicator-rail.collapsed .ind-rail-title-text,
+  .indicator-rail.collapsed .ind-rail-foot { display: none; }
+  .indicator-rail.collapsed .ind-rail-head { justify-content: center; padding: 0; }
+
+  .ind-group-head {
+    font-size: 10.5px; font-weight: 700; color: var(--text-muted);
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 4px; padding: 0 2px;
+  }
+  .ind-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px;
+  }
+  .ind-chip {
+    height: 24px; padding: 0 2px; border-radius: 4px; font-size: 10.5px; font-weight: 500;
+    border: 1px solid var(--border); background: #fff; color: var(--text-secondary);
+    text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    transition: all 0.1s;
+  }
+  .ind-chip:hover { border-color: #9cb5d1; color: var(--text); background: var(--panel-hover); }
+  .ind-chip.active {
+    background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600;
+  }
+  .ind-chip.sig-active {
+    background: #c82534; border-color: #c82534; color: #fff; font-weight: 600;
+  }
+  .ind-chip.sub-active {
+    background: #0e6973; border-color: #0e6973; color: #fff; font-weight: 600;
+  }
+  .ind-param-card {
+    background: #fff; border: 1px solid var(--border-soft); border-radius: 5px;
+    padding: 6px 7px; display: flex; flex-direction: column; gap: 5px; font-size: 11px;
+  }
+  .ind-param-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .ind-mini-seg {
+    display: inline-flex; gap: 1px; background: var(--panel-subtle);
+    border: 1px solid var(--border); border-radius: 4px; padding: 1px;
+  }
+  .ind-mini-seg button {
+    padding: 1px 6px; border-radius: 3px; font-size: 10.5px; color: var(--text-secondary);
+  }
+  .ind-mini-seg button.active { background: var(--accent); color: #fff; font-weight: 600; }
+  .ind-rail-foot {
+    padding: 6px 8px; border-top: 1px solid var(--border-soft); background: #fff;
+    font-size: 10.5px; color: var(--text-muted); display: flex; align-items: center; justify-content: space-between;
+  }
+
+  /* Main Chart Canvas Stage */
+  .canvas-col {
+    flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative;
+  }
+  .chart-notice {
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 5px 12px; font-size: 11.5px;
+    background: var(--warn-bg); border-bottom: 1px solid var(--warn-border); color: var(--warn-text);
+  }
+  .chart-notice.visible { display: flex; }
+  .chart-notice.info { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+
+  .ohlcv-hud {
+    position: absolute; top: 8px; left: 10px; z-index: 8; pointer-events: none;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    background: rgba(255,255,255,0.9); border: 1px solid var(--border-soft);
+    border-radius: 4px; padding: 3px 8px; font-size: 11px;
+    box-shadow: 0 2px 6px rgba(15,35,58,0.06);
+  }
+  .ohlcv-hud .k { color: var(--text-muted); margin-right: 2px; }
+  .ohlcv-hud .v { font-weight: 600; }
+
+  .draw-hint-pill {
+    position: absolute; top: 8px; right: 12px; z-index: 9;
+    display: none; align-items: center; gap: 8px;
+    background: rgba(18, 36, 58, 0.92); color: #f3f7fc;
+    border-radius: 5px; padding: 4px 10px; font-size: 11px;
+    box-shadow: 0 4px 12px rgba(11, 25, 42, 0.22);
+  }
+  .draw-hint-pill.visible { display: flex; }
+  .draw-hint-pill kbd {
+    background: rgba(255,255,255,0.16); padding: 0 4px; border-radius: 3px; font-family: var(--font-mono); font-size: 10px;
+  }
+
+  .chart-canvas-host {
+    flex: 1; min-height: 0; position: relative; overflow: hidden; background: #fff;
+  }
+  .chart-canvas-host canvas { display: block; width: 100%; height: 100%; }
+
+  /* Saved Drawings Mini Manager Popover */
+  .drawings-popover {
+    position: absolute; top: 38px; right: 12px; z-index: 25;
+    width: 310px; max-height: 320px; overflow-y: auto;
+    background: #fff; border: 1px solid var(--border); border-radius: 7px;
+    box-shadow: 0 12px 28px rgba(15, 35, 58, 0.18);
+    display: none; flex-direction: column;
+  }
+  .drawings-popover.open { display: flex; }
+  .dp-head {
+    padding: 8px 10px; border-bottom: 1px solid var(--border-soft);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; font-weight: 700; background: var(--panel-subtle);
+  }
+  .dp-item {
+    padding: 7px 10px; border-bottom: 1px solid var(--border-soft);
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px;
+  }
+  .dp-item:hover { background: var(--panel-hover); }
+
+  .chart-footer {
+    height: 27px; flex: 0 0 27px; padding: 0 12px;
+    border-top: 1px solid var(--border-soft); background: var(--panel-subtle);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; color: var(--text-muted);
+  }
+
+  /* ================= CALL AUCTION VIEW ================= */
+  .auction-panel {
+    flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--canvas-bg);
+  }
+  .auction-kpi-strip {
+    flex: 0 0 auto; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px;
+    padding: 8px 12px; background: var(--canvas-bg);
+  }
+  .kpi-tile {
+    background: #fff; border: 1px solid var(--border); border-radius: 6px;
+    padding: 7px 10px; display: flex; flex-direction: column; gap: 2px;
+  }
+  .kpi-lbl { font-size: 11px; color: var(--text-muted); }
+  .kpi-val { font-size: 16px; font-weight: 700; line-height: 1.2; }
+  .kpi-sub { font-size: 10.5px; color: var(--text-secondary); }
+  .auction-body {
+    flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
+    gap: 8px; padding: 0 12px 10px;
+  }
+  .card-box {
+    background: #fff; border: 1px solid var(--border); border-radius: 6px;
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  }
+  .card-head {
+    padding: 7px 10px; border-bottom: 1px solid var(--border-soft); background: var(--panel-subtle);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12px; font-weight: 700; color: var(--text);
+  }
+  .table-wrap { flex: 1; overflow: auto; }
+  table.data-tbl { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  table.data-tbl th {
+    position: sticky; top: 0; z-index: 2; background: var(--panel-subtle);
+    color: var(--text-secondary); font-weight: 600; text-align: left;
+    padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap;
+  }
+  table.data-tbl td {
+    padding: 5.5px 8px; border-bottom: 1px solid var(--border-soft); white-space: nowrap;
+  }
+  table.data-tbl tr:hover td { background: var(--panel-hover); }
+  table.data-tbl tr.row-highlight td { background: #fff3d6 !important; }
+  table.data-tbl .tr { text-align: right; }
+
+  /* ================= EDGE SIGNAL MONITOR TRIGGER TAB ================= */
+  .edge-trigger {
+    position: absolute; right: 0; top: 44%; z-index: 40;
+    background: #12243a; color: #f3f7fc;
+    border: 1px solid #304b69; border-right: 0;
+    border-radius: 8px 0 0 8px; padding: 10px 6px;
+    display: flex; flex-direction: column; align-items: center; gap: 6px;
+    box-shadow: -4px 4px 16px rgba(11, 25, 42, 0.24);
+    font-size: 11.5px; font-weight: 600; writing-mode: vertical-rl;
+    letter-spacing: 1px; transition: background 0.14s, padding 0.14s;
+  }
+  .edge-trigger:hover { background: #1c385a; padding-right: 9px; }
+  .edge-badge {
+    writing-mode: horizontal-tb; min-width: 18px; height: 18px; padding: 0 4px;
+    border-radius: 99px; background: #ef4444; color: #fff; font-size: 10px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center; letter-spacing: 0;
+  }
+
+  /* ================= SLIDE-OVER SIGNAL MONITOR DRAWER ================= */
+  .drawer-backdrop {
+    position: absolute; inset: 0; z-index: 55;
+    background: rgba(12, 23, 36, 0.38); display: none; justify-content: flex-end;
+  }
+  .drawer-backdrop.open { display: flex; }
+  .drawer-panel {
+    width: 780px; max-width: 92%; height: 100%; background: var(--canvas-bg);
+    border-left: 1px solid #8ea2b8; box-shadow: -12px 0 36px rgba(11, 25, 42, 0.28);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .app-window.vp-1280 .drawer-panel { width: 700px; }
+  .drawer-head {
+    padding: 10px 14px; background: #12243a; color: #fff;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex: 0 0 auto;
+  }
+  .drawer-tabs {
+    display: flex; align-items: center; gap: 2px; padding: 0 12px;
+    background: #fff; border-bottom: 1px solid var(--border); flex: 0 0 auto;
+  }
+  .drawer-tab {
+    padding: 9px 12px; font-size: 12px; font-weight: 600; color: var(--text-secondary);
+    border-bottom: 2.5px solid transparent; display: inline-flex; align-items: center; gap: 5px;
+  }
+  .drawer-tab:hover { color: var(--text); }
+  .drawer-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .drawer-body {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px 14px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+
+  /* Badges & Tags */
+  .tag {
+    display: inline-flex; align-items: center; gap: 3px;
+    padding: 1px 6px; border-radius: 3px; font-size: 10.5px; font-weight: 600;
+    border: 1px solid var(--border); background: var(--panel-subtle); color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .tag-buy { background: var(--up-soft); color: var(--up); border-color: var(--up-border); }
+  .tag-sell { background: var(--down-soft); color: var(--down); border-color: var(--down-border); }
+  .tag-tema-buy { background: #fff7ed; color: #c2410c; border-color: #fed7aa; }
+  .tag-tema-sell { background: var(--teal-bg); color: var(--teal-text); border-color: var(--teal-border); }
+  .tag-info { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+  .tag-warn { background: var(--warn-bg); color: var(--warn-text); border-color: var(--warn-border); }
+  .tag-ok { background: var(--ok-bg); color: var(--ok-text); border-color: var(--ok-border); }
+  .tag-purple { background: var(--purple-bg); color: var(--purple-text); border-color: var(--purple-border); }
+
+  /* Switch Toggle */
+  .switch {
+    position: relative; display: inline-flex; align-items: center; gap: 6px;
+    cursor: pointer; user-select: none; font-size: 12px;
+  }
+  .switch-track {
+    width: 32px; height: 18px; border-radius: 99px; background: #cbd5e1;
+    position: relative; transition: background 0.15s; flex: 0 0 auto;
+  }
+  .switch-track::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 14px; height: 14px; border-radius: 50%; background: #fff;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.2); transition: transform 0.15s;
+  }
+  .switch.on .switch-track { background: #10b981; }
+  .switch.on .switch-track::after { transform: translateX(14px); }
+
+  /* 15-Route Matrix inside Monitor Drawer */
+  .route-groups {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px;
+  }
+  .route-group-box {
+    background: var(--panel-subtle); border: 1px solid var(--border-soft);
+    border-radius: 5px; padding: 6px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .route-group-title { font-size: 10.5px; font-weight: 700; color: var(--text-secondary); }
+  .route-btn {
+    padding: 3px 5px; border-radius: 4px; font-size: 10.5px; text-align: left;
+    border: 1px solid var(--border); background: #fff; color: var(--text-secondary);
+  }
+  .route-btn.selected {
+    background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600;
+  }
+
+  /* Pool Period Check Pills */
+  .period-pills { display: inline-flex; gap: 2px; flex-wrap: wrap; }
+  .p-pill {
+    padding: 1px 5px; border-radius: 3px; font-size: 10.5px;
+    border: 1px solid var(--border); background: #fff; color: var(--text-muted);
+  }
+  .p-pill.on { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+
+  /* ================= IN-APP SIGNAL BANNER & WINDOWS TRAY/TOAST SIMULATOR ================= */
+  .signal-banner-host {
+    position: absolute; bottom: 14px; right: 16px; z-index: 70;
+    display: flex; flex-direction: column; gap: 8px; width: 390px; pointer-events: none;
+  }
+  .signal-toast {
+    pointer-events: auto; background: #12243a; color: #f3f7fc;
+    border: 1px solid #355478; border-radius: 8px; overflow: hidden;
+    box-shadow: 0 14px 34px rgba(8, 20, 34, 0.36); display: none; flex-direction: column;
+  }
+  .signal-toast.open { display: flex; }
+  .signal-toast-head {
+    padding: 8px 11px; background: #19314e; border-bottom: 1px solid #2b476a;
+    display: flex; align-items: center; justify-content: space-between; font-size: 12px; font-weight: 700;
+  }
+  .signal-toast-body { padding: 8px 11px; display: flex; flex-direction: column; gap: 6px; font-size: 11.5px; }
+  .sig-toast-row {
+    padding: 6px 8px; border-radius: 5px; background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.1); cursor: pointer;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .sig-toast-row:hover { background: rgba(56, 189, 248, 0.16); border-color: rgba(56, 189, 248, 0.45); }
+
+  /* Windows Tray & Close Confirm Modal Overlay */
+  .modal-backdrop {
+    position: absolute; inset: 0; z-index: 80; background: rgba(10, 20, 34, 0.52);
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    width: 480px; max-width: 100%; background: #fff; border-radius: 8px;
+    border: 1px solid var(--border); box-shadow: 0 20px 50px rgba(10, 20, 34, 0.35);
+    overflow: hidden; display: flex; flex-direction: column;
+  }
+  .modal-head {
+    padding: 11px 14px; background: var(--panel-subtle); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; font-weight: 700; font-size: 13px;
+  }
+  .modal-body { padding: 14px; display: flex; flex-direction: column; gap: 10px; font-size: 12.5px; line-height: 1.55; }
+  .modal-foot {
+    padding: 10px 14px; background: var(--panel-subtle); border-top: 1px solid var(--border-soft);
+    display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  }
+
+  /* Simulated Windows Desktop When Hidden To Tray */
+  .tray-desktop-overlay {
+    position: absolute; inset: 0; z-index: 75; display: none; flex-direction: column;
+    justify-content: space-between; padding: 24px;
+    background: linear-gradient(135deg, #0d1f36 0%, #173459 55%, #1d4a7a 100%);
+    color: #fff;
+  }
+  .tray-desktop-overlay.open { display: flex; }
+  .win-toast-card {
+    align-self: flex-end; width: 370px; background: #1f2937; color: #f8fafc;
+    border: 1px solid #374151; border-radius: 8px; padding: 12px 14px;
+    box-shadow: 0 18px 40px rgba(0,0,0,0.45); display: flex; flex-direction: column; gap: 7px;
+  }
+  .win-taskbar {
+    margin: 0 -24px -24px; height: 42px; background: rgba(15, 23, 42, 0.92);
+    border-top: 1px solid rgba(255,255,255,0.12); padding: 0 16px;
+    display: flex; align-items: center; justify-content: space-between; font-size: 12px;
+  }
+  .tray-menu-card {
+    position: absolute; right: 20px; bottom: 50px; width: 280px;
+    background: #ffffff; color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; box-shadow: 0 14px 36px rgba(0,0,0,0.35); overflow: hidden;
+  }
+  .tray-menu-item {
+    width: 100%; padding: 8px 12px; text-align: left; font-size: 12px;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .tray-menu-item:hover:not(:disabled) { background: var(--panel-active); color: var(--accent); }
+  .tray-menu-sep { height: 1px; background: var(--border-soft); margin: 2px 0; }
+
+  /* Empty / Loading Skeleton States */
+  .state-overlay {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 10px; padding: 28px; text-align: center; color: var(--text-secondary);
+  }
+  .skel-bar {
+    height: 14px; border-radius: 4px;
+    background: linear-gradient(90deg, #e5ecf4 25%, #f1f5fa 50%, #e5ecf4 75%);
+    background-size: 200% 100%; animation: shimmer 1.3s infinite;
+  }
+  @keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+
+  /* ================= TAB 2: DESIGN SPEC MATRIX ================= */
+  .spec-wrap { max-width: 1320px; margin: 0 auto; padding: 16px 20px 36px; display: flex; flex-direction: column; gap: 14px; }
+  .spec-card { background: #fff; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .spec-card-head {
+    padding: 10px 14px; background: var(--panel-subtle); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .spec-card-head h2 { font-size: 14px; font-weight: 700; color: var(--text); }
+  .spec-card-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .spec-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  .spec-box {
+    background: var(--panel-subtle); border: 1px solid var(--border-soft);
+    border-radius: 6px; padding: 10px 12px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .spec-box h3 { font-size: 12.5px; font-weight: 700; color: var(--text); }
+  .spec-box p { font-size: 12px; color: var(--text-secondary); line-height: 1.55; }
+  table.spec-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.spec-tbl th, table.spec-tbl td {
+    padding: 7px 10px; border: 1px solid var(--border-soft); text-align: left; vertical-align: top;
+  }
+  table.spec-tbl th { background: var(--panel-subtle); font-weight: 700; color: var(--text); }
+</style>
+</head>
+<body>
+
+<!-- ================= TOP DESIGN PROTOTYPE NAV ================= -->
+<header class="design-nav">
+  <div class="design-brand">
+    <span class="design-dot"></span>
+    <span class="design-title">Rust Stock · Phase 4C UI Design</span>
+    <span class="design-sub">集合竞价 · K线指标与画线 · 独立监控池 · 信号流水 · 托盘与通知</span>
+  </div>
+  <nav class="design-tabs" id="designTabs" role="tablist">
+    <button type="button" class="design-tab active" data-tab="proto">1. 交互原型（图表 · 竞价 · 信号监控）</button>
+    <button type="button" class="design-tab" data-tab="spec">2. 视觉语义、指标矩阵与托盘通知规范</button>
+  </nav>
+  <div class="design-meta">
+    <span class="meta-pill">Phase 4C UI Design</span>
+    <span class="meta-pill">延续 4A/4B 浅色工作台</span>
+  </div>
+</header>
+
+<!-- ================= TAB 1: INTERACTIVE DESKTOP PROTOTYPE ================= -->
+<section id="tab-proto" class="tab-panel active">
+  <div class="proto-stage-wrap">
+    <!-- Prototype Simulator Control Bar -->
+    <div class="proto-control-bar">
+      <div class="proto-ctrl-group">
+        <span class="proto-label">桌面视口</span>
+        <div class="sim-seg" id="vpControl">
+          <button type="button" class="active" data-vp="1440">1440×900</button>
+          <button type="button" data-vp="1280">1280×720</button>
+          <button type="button" data-vp="fluid">自适应</button>
+        </div>
+        <span class="proto-label" style="margin-left:4px">界面状态</span>
+        <div class="sim-seg" id="stateControl">
+          <button type="button" class="active" data-state="live">盘中正常</button>
+          <button type="button" data-state="loading">首次加载</button>
+          <button type="button" data-state="empty">空态 / 未开启</button>
+          <button type="button" data-state="degraded">休市 / 复权降级</button>
+        </div>
+      </div>
+      <div class="proto-ctrl-group">
+        <button type="button" class="proto-act-btn" id="simTriggerSignalBtn">🔔 演示信号命中 & 去重</button>
+        <button type="button" class="proto-act-btn warn" id="simTrayFlowBtn">🖥 演示隐藏至托盘 → 通知回跳</button>
+        <button type="button" class="proto-act-btn" id="simOpenMonitorBtn">📡 打开信号监控抽屉</button>
+      </div>
+    </div>
+
+    <!-- Desktop App Frame -->
+    <div class="app-viewport-host">
+      <div class="app-window" id="appWindow">
+        <!-- 48px Deep Navy App Header -->
+        <header class="app-header">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="brand-name">Rust Stock</span>
+          </div>
+          <div class="workbench-mode" role="group" aria-label="工作台模式">
+            <button type="button" aria-pressed="true">股票 · ETF</button>
+            <button type="button" aria-pressed="false" title="Phase 3D 基金工作台">基金</button>
+            <button type="button" aria-pressed="false" title="Phase 4A 市场看板">市场看板</button>
+            <button type="button" aria-pressed="false" title="Phase 4B 资讯与异动">资讯 · 异动 <span class="nav-live-dot"></span></button>
+          </div>
+          <div class="header-search">
+            <div class="search-box">
+              <span style="color:#8ea8c6">⌕</span>
+              <input type="text" id="globalSearchInput" placeholder="搜索代码 / 名称 / 拼音（支持沪深北港美）" readonly />
+              <span class="search-kbd">Ctrl+K</span>
+            </div>
+          </div>
+          <div class="header-right">
+            <span class="header-pill" id="headerSessionPill"><i class="session-dot"></i> A股 盘中 14:32</span>
+            <button type="button" class="header-pill clickable monitor-on" id="headerMonitorBtn" title="打开独立信号监控池、信号流水与收益统计">
+              <span>📡 信号监控</span>
+              <span class="mono" id="headerMonitorCount">6只</span>
+              <span class="unread-badge" id="headerUnreadBadge">3</span>
+            </button>
+            <button type="button" class="header-pill clickable" id="headerPriceAlertBtn" title="Phase 2 价位预警">
+              🔔 价位预警 <span class="mono">2</span>
+            </button>
+            <button type="button" class="header-pill clickable" id="headerHideTrayBtn" title="隐藏窗口至系统托盘，后台持续监控">
+              ⬇ 托盘
+            </button>
+          </div>
+        </header>
+
+        <!-- Main Workbench -->
+        <div class="workbench">
+          <!-- Left Watchlist -->
+          <aside class="watchlist-pane">
+            <div class="watchlist-header">
+              <div class="watchlist-title">
+                <span>自选行情</span>
+                <span class="watchlist-count num">4</span>
+              </div>
+              <span style="font-size:10.5px;color:var(--text-muted)">独立于监控池</span>
+            </div>
+            <div class="watchlist-body" id="watchlistBody"></div>
+            <div class="watchlist-footer">
+              <span>腾讯/新浪 5s</span>
+              <span class="mono" id="watchRefreshTime">14:32:05</span>
+            </div>
+          </aside>
+
+          <!-- Right Stock Chart & Call Auction Stage -->
+          <main class="stock-stage">
+            <!-- Jump-back Breadcrumb Banner (shown when jumped from Signal Monitor or Tray Notification) -->
+            <div class="jump-banner" id="jumpBanner">
+              <div style="display:flex;align-items:center;gap:8px">
+                <span class="tag tag-info" id="jumpBannerSource">信号定位</span>
+                <span id="jumpBannerText">已定位至 歌尔股份（002241.SZ）日K · 2026-11-30 买点共振（9/19）</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px">
+                <button type="button" class="btn-sm active" id="jumpReturnMonitorBtn">← 返回信号流水</button>
+                <button type="button" class="btn-sm" id="jumpBannerCloseBtn">关闭</button>
+              </div>
+            </div>
+
+            <!-- Quote Panel -->
+            <section class="quote-panel" id="quotePanel"></section>
+
+            <!-- Chart & Auction Container -->
+            <section class="chart-panel">
+              <!-- Toolbar Row 1: View Mode / Periods / Adjust / Provenance -->
+              <div class="chart-toolbar">
+                <div class="tb-group">
+                  <div class="period-seg" id="periodSeg" role="group" aria-label="图表视图与周期">
+                    <button type="button" data-view="timeshare" title="Phase 3C 分时与全量分笔（保留 K 线与画线）">分时</button>
+                    <button type="button" class="auction-btn" data-view="auction" title="Phase 4C 集合竞价（A股通达信标准 / 港美股MAC）">竞价</button>
+                    <span class="period-seg-sep"></span>
+                    <button type="button" data-period="5m">5m</button>
+                    <button type="button" data-period="15m">15m</button>
+                    <button type="button" data-period="30m">30m</button>
+                    <button type="button" data-period="60m">60m</button>
+                    <span class="period-seg-sep"></span>
+                    <button type="button" class="active" data-period="day">日K</button>
+                    <button type="button" data-period="week">周K</button>
+                    <button type="button" data-period="month">月K</button>
+                  </div>
+                  <div class="adjust-seg" id="adjustSeg" role="group" aria-label="复权方式">
+                    <button type="button" class="active" data-adj="qfq">前复权</button>
+                    <button type="button" data-adj="none">不复权</button>
+                    <button type="button" data-adj="hfq">后复权</button>
+                  </div>
+                </div>
+                <div class="tb-group">
+                  <span class="provenance-pill" id="chartProvenance">
+                    <i class="p-dot"></i>
+                    <span id="chartProvenanceText">通达信 MAC · 前复权 · 日K · 2026-11-30</span>
+                  </span>
+                </div>
+              </div>
+
+              <!-- Toolbar Row 2 (K-line mode only): Indicator Rail Toggle + Drawing Toolbox + Persistence Manager -->
+              <div class="chart-toolbar sub-tools" id="klineSubToolbar">
+                <div class="tb-group">
+                  <button type="button" class="btn-sm active" id="toggleIndRailBtn" title="收起/展开左侧技术指标栏（状态本地记忆）">
+                    ◧ 指标栏 (<span id="activeIndCount" class="num">6</span>)
+                  </button>
+                  <span style="width:1px;height:16px;background:var(--border)"></span>
+                  <!-- Mutually Exclusive Drawing Tools -->
+                  <div class="tool-seg" id="drawToolSeg" role="group" aria-label="画线与测量工具（互斥）">
+                    <button type="button" class="tool-btn active" data-tool="cursor" title="默认十字光标">↖ 光标</button>
+                    <button type="button" class="tool-btn" data-tool="measure" title="两点画测量框：涨跌幅/价差/量 + 框内买红卖绿 VPVR + 品红 POC + 青色 VAH/VAL">▭ 测量画框</button>
+                    <button type="button" class="tool-btn" data-tool="wave5" title="波浪理论 5浪（选 p0 与 p5 自动绘 5浪+斐波那契+通道）">〰 5浪</button>
+                    <button type="button" class="tool-btn" data-tool="wave3" title="波浪理论 3浪预测（实线 1-2-3 + 虚线 4-5 投影）">〰 3浪预测</button>
+                  </div>
+                  <select class="tool-select" id="proDrawSelect" aria-label="13种专业绘图工具">
+                    <option value="">✏ 专业绘图 (13种)</option>
+                    <optgroup label="线型 (5)">
+                      <option value="trendline">趋势线</option>
+                      <option value="ray">射线</option>
+                      <option value="hline">水平线</option>
+                      <option value="vline">垂直线</option>
+                      <option value="crossline">十字线</option>
+                    </optgroup>
+                    <optgroup label="斐波那契 (4)">
+                      <option value="fib_retrace">斐波那契回撤</option>
+                      <option value="fib_ext">斐波那契扩展</option>
+                      <option value="fib_channel">斐波那契通道</option>
+                      <option value="fib_circle">斐波那契圆</option>
+                    </optgroup>
+                    <optgroup label="预测位置 (4)">
+                      <option value="long_pos">多头位置</option>
+                      <option value="short_pos">空头位置</option>
+                      <option value="projection">价格预测</option>
+                      <option value="gann_fan">江恩扇</option>
+                    </optgroup>
+                  </select>
+                </div>
+                <div class="tb-group">
+                  <button type="button" class="btn-sm" id="undoDrawBtn" title="Ctrl+Z 撤销最近画线">↶ 撤销</button>
+                  <button type="button" class="btn-sm" id="drawManagerBtn" title="查看与管理已持久化画线（SQLite 重启恢复）">
+                    📐 已存画线 (<span id="savedDrawCount" class="num">3</span>)
+                  </button>
+                  <button type="button" class="btn-sm" id="chartAlertSoundBtn" title="图表买卖点/T确提示音（与后台监控共用抢占式去重）">
+                    🔊 图表音: 开
+                  </button>
+                </div>
+              </div>
+
+              <!-- K-LINE WORKSPACE -->
+              <div class="chart-workspace" id="klineWorkspace">
+                <!-- Left Collapsible Indicator Rail (4 buttons per row) -->
+                <aside class="indicator-rail" id="indicatorRail">
+                  <div class="ind-rail-head">
+                    <div class="ind-rail-title">
+                      <span class="ind-rail-title-text">技术指标与信号</span>
+                    </div>
+                    <button type="button" class="btn-sm" style="height:20px;padding:0 5px;font-size:10.5px" id="collapseRailInnerBtn" title="收起/展开指标栏">◀</button>
+                  </div>
+                  <div class="ind-rail-body" id="indRailBody"></div>
+                  <div class="ind-rail-foot">
+                    <span>状态已自动记忆</span>
+                    <button type="button" style="color:var(--accent);font-weight:600" id="resetIndBtn">重置默认</button>
+                  </div>
+                </aside>
+
+                <!-- Canvas Column -->
+                <div class="canvas-col">
+                  <div class="chart-notice" id="chartNotice">
+                    <span id="chartNoticeText"></span>
+                    <button type="button" class="btn-sm" id="chartNoticeAction">查看说明</button>
+                  </div>
+                  <div class="ohlcv-hud" id="ohlcvHud"></div>
+                  <div class="draw-hint-pill" id="drawHintPill">
+                    <span id="drawHintText"></span>
+                    <span><kbd>Esc</kbd> 取消 · <kbd>Ctrl+Z</kbd> 撤销</span>
+                  </div>
+                  <div class="chart-canvas-host" id="klineCanvasHost">
+                    <canvas id="klineCanvas"></canvas>
+                  </div>
+
+                  <!-- Saved Drawings Popover -->
+                  <div class="drawings-popover" id="drawingsPopover">
+                    <div class="dp-head">
+                      <span>已持久化画线（SQLite）</span>
+                      <div style="display:flex;gap:5px">
+                        <button type="button" class="btn-sm danger" style="height:20px;font-size:10.5px" id="clearAllDrawingsBtn">清空本股</button>
+                        <button type="button" style="font-size:14px;color:var(--text-muted)" id="closeDrawPopoverBtn">×</button>
+                      </div>
+                    </div>
+                    <div id="drawingsListBody"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- CALL AUCTION WORKSPACE (Hidden unless '竞价' active) -->
+              <div class="auction-panel" id="auctionWorkspace" style="display:none"></div>
+
+              <!-- Chart Footer -->
+              <div class="chart-footer">
+                <div id="chartFooterLeft">图表与后台共用 15+4 路共振算法 · 同一 K 线共享抢占式去重 · 画线按标的/周期存 SQLite</div>
+                <div class="mono" id="chartFooterRight">滚轮缩放 · 悬停查信号明细 · 90 根 K 线</div>
+              </div>
+            </section>
+          </main>
+
+          <!-- Right Edge Signal Monitor Trigger Tab -->
+          <button type="button" class="edge-trigger" id="edgeTriggerBtn" title="打开后台信号监控抽屉（支持拖拽吸附边缘）">
+            <span class="edge-badge" id="edgeUnreadBadge">3</span>
+            <span>信号监控</span>
+          </button>
+        </div>
+
+        <!-- Slide-Over Signal Monitor Drawer -->
+        <div class="drawer-backdrop" id="monitorDrawerBackdrop">
+          <aside class="drawer-panel" role="dialog" aria-modal="true" aria-label="后台信号监控与流水">
+            <div class="drawer-head">
+              <div style="display:flex;align-items:center;gap:9px">
+                <span style="font-size:14px;font-weight:700">📡 信号监控与流水</span>
+                <span class="tag" style="background:rgba(16,185,129,0.2);color:#a7f3d0;border-color:rgba(52,211,153,0.4)" id="drawerEngineBadge">后台 60s 轮询运行中</span>
+                <span style="font-size:11px;color:#a6bdd6">与 K 线图同算法 · 独立于自选股</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px">
+                <button type="button" class="btn-sm" style="background:#1e3550;border-color:#355478;color:#dce8f6" id="drawerScanNowBtn">⚡ 立即扫描</button>
+                <button type="button" style="color:#b8cfe8;font-size:18px;padding:0 4px" id="closeDrawerBtn" aria-label="关闭抽屉">×</button>
+              </div>
+            </div>
+            <div class="drawer-tabs" id="drawerTabs">
+              <button type="button" class="drawer-tab active" data-dtab="pool">监控池与参数 <span class="tag tag-info" id="dtabPoolCnt">6/50</span></button>
+              <button type="button" class="drawer-tab" data-dtab="ledger">信号流水 <span class="tag tag-buy" id="dtabLedgerCnt">8</span></button>
+              <button type="button" class="drawer-tab" data-dtab="stats">信号收益统计</button>
+              <button type="button" class="drawer-tab" data-dtab="notify">通知渠道与托盘</button>
+            </div>
+            <div class="drawer-body" id="drawerBody"></div>
+          </aside>
+        </div>
+
+        <!-- In-App Merged Signal Notification Banner -->
+        <div class="signal-banner-host">
+          <div class="signal-toast" id="signalToast" role="status" aria-live="polite">
+            <div class="signal-toast-head">
+              <div style="display:flex;align-items:center;gap:6px">
+                <span>🔔 新信号命中（本轮合并 2 条）</span>
+                <span class="tag" style="background:rgba(52,211,153,0.2);color:#a7f3d0;border-color:rgba(52,211,153,0.4)">🔊 语音已播</span>
+              </div>
+              <button type="button" style="color:#a6bdd6;font-size:15px" id="closeSignalToastBtn">×</button>
+            </div>
+            <div class="signal-toast-body" id="signalToastBody"></div>
+          </div>
+        </div>
+
+        <!-- Close Confirm Modal (Upgraded for Phase 4C multi-monitor awareness) -->
+        <div class="modal-backdrop" id="closeModalBackdrop">
+          <div class="modal-card" role="dialog" aria-modal="true">
+            <div class="modal-head">
+              <span>关闭 Rust Stock · 后台监控确认</span>
+              <button type="button" style="font-size:16px;color:var(--text-muted)" id="closeModalCancelX">×</button>
+            </div>
+            <div class="modal-body">
+              <p>隐藏到 Windows 系统托盘后，Rust 后台线程将继续运行以下监控任务并发送系统 / 飞书 / 钉钉通知：</p>
+              <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+                <div class="kpi-tile" style="background:var(--panel-subtle)">
+                  <span class="kpi-lbl">信号监控池</span>
+                  <span class="kpi-val up num">6 只 · 9 周期</span>
+                  <span class="kpi-sub">60s 节拍 · 交易时段</span>
+                </div>
+                <div class="kpi-tile" style="background:var(--panel-subtle)">
+                  <span class="kpi-lbl">价位预警</span>
+                  <span class="kpi-val num" style="color:var(--accent)">2 条启用</span>
+                  <span class="kpi-sub">5s 实时行情比对</span>
+                </div>
+                <div class="kpi-tile" style="background:var(--panel-subtle)">
+                  <span class="kpi-lbl">通达信异动</span>
+                  <span class="kpi-val down num">沪/深/北</span>
+                  <span class="kpi-sub">30s 增量游标</span>
+                </div>
+              </div>
+              <p style="font-size:11.5px;color:var(--text-muted)">已保存的画线（3 条）与监控池配置已持久化至 SQLite，重启后自动恢复；选择「确认退出」将停止所有后台轮询。</p>
+            </div>
+            <div class="modal-foot">
+              <button type="button" class="btn-sm" id="closeModalCancelBtn">取消</button>
+              <button type="button" class="btn-sm danger" id="closeModalQuitBtn">确认退出（停止监控）</button>
+              <button type="button" class="btn-sm primary" id="closeModalHideBtn">隐藏至托盘继续监控</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Simulated Windows Desktop When Minimized To Tray -->
+        <div class="tray-desktop-overlay" id="trayDesktopOverlay">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start">
+            <div style="background:rgba(12,23,36,0.72);border:1px solid rgba(255,255,255,0.16);border-radius:8px;padding:12px 16px;max-width:520px">
+              <div style="font-size:13px;font-weight:700;margin-bottom:4px">🖥 Windows 桌面模拟态（主窗口已隐藏至系统托盘）</div>
+              <div style="font-size:12px;color:#cbd5e1;line-height:1.6">
+                Rust 后端独立监控循环持续按 60s 节拍拉取主 K 线降级链并计算 15+4 路信号，不受窗口隐藏或 WebView 休眠节流影响。点击右侧 Windows 原生通知或下方托盘菜单即可唤醒窗口并精准回跳至信号 K 线。
+              </div>
+            </div>
+            <div class="win-toast-card" id="winNativeToast">
+              <div style="display:flex;align-items:center;justify-content:space-between;font-size:11px;color:#94a3b8">
+                <span>🔔 Rust Stock · Windows 系统通知</span>
+                <span class="mono">14:32:08</span>
+              </div>
+              <div style="font-size:13px;font-weight:700;color:#fff">买点共振 · 歌尔股份 (002241.SZ) · 日K</div>
+              <div style="font-size:12px;color:#cbd5e1;line-height:1.5">
+                触发价 <strong style="color:#f87171" class="mono">24.68</strong>（+3.48%）· 强度 <strong style="color:#fde68a">9/19 (score)</strong><br/>
+                命中：MACD金叉 · SMI底部转强 · 放量 · Supertrend翻多 · 多周期共振
+              </div>
+              <div style="display:flex;gap:8px;margin-top:4px">
+                <button type="button" class="btn-sm primary" style="flex:1;justify-content:center" id="winToastJumpBtn">点击回跳并定位 K 线箭头 ↗</button>
+                <button type="button" class="btn-sm" style="background:#334155;border-color:#475569;color:#e2e8f0" id="winToastDismissBtn">忽略</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Simulated Windows System Tray Context Menu -->
+          <div class="tray-menu-card">
+            <div style="padding:7px 12px;background:var(--panel-subtle);border-bottom:1px solid var(--border-soft);font-size:11px;color:var(--text-secondary)">
+              <strong>Rust Stock 后台监控中</strong><br/>
+              信号池 6 只 · 价位预警 2 条 · 未读信号 3
+            </div>
+            <button type="button" class="tray-menu-item" id="trayMenuJumpBtn">
+              <span>⚡ 最近命中：歌尔股份 日K 买点</span>
+              <span class="tag tag-buy">回跳</span>
+            </button>
+            <button type="button" class="tray-menu-item" id="trayMenuOpenMonitorBtn">
+              <span>📡 打开主窗口并展开信号流水</span>
+            </button>
+            <button type="button" class="tray-menu-item" id="trayMenuShowBtn">
+              <span>🪟 恢复主窗口</span>
+            </button>
+            <div class="tray-menu-sep"></div>
+            <button type="button" class="tray-menu-item" style="color:var(--up)" id="trayMenuQuitBtn">
+              <span>✕ 确认退出（停止全部监控）</span>
+            </button>
+          </div>
+
+          <div class="win-taskbar">
+            <div style="color:#94a3b8">Windows 任务栏模拟 · Rust Stock 主窗口已隐藏</div>
+            <div style="display:flex;align-items:center;gap:12px">
+              <span style="padding:3px 8px;border-radius:4px;background:rgba(52,211,153,0.18);border:1px solid rgba(52,211,153,0.45);color:#a7f3d0;font-size:11px" title="Tooltip: Rust Stock · 信号池 6 只 · 价位预警 2 条">
+                📊 Rust Stock 托盘图标（运行中）
+              </span>
+              <span class="mono" style="color:#e2e8f0">14:32</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= TAB 2: DESIGN SPEC & MATRIX ================= -->
+<section id="tab-spec" class="tab-panel">
+  <div class="spec-wrap">
+    <div class="spec-card">
+      <div class="spec-card-head">
+        <h2>1. 导航架构与入口整合（延续 Phase 4A/4B 48px 顶栏）</h2>
+        <span class="tag tag-info">不新增顶栏一级模式 · 预留 4D/4E 宽度</span>
+      </div>
+      <div class="spec-card-body">
+        <div class="spec-grid-3">
+          <div class="spec-box">
+            <h3>集合竞价入口（图表面板同级）</h3>
+            <p>置于 <code>股票 · ETF</code> 周期栏 <code>分时</code> 右侧：<code>分时 | 竞价 | 5m ... 日K</code>。切换至「竞价」不销毁已加载 K 线、指标和画线实例；按标的自动标识旧路由（A股沪深北 → <code>通达信标准 StockAuction</code>，港美股 → <code>通达信 MAC MACAuction</code>）。</p>
+          </div>
+          <div class="spec-box">
+            <h3>K 线指标与画线双区协同</h3>
+            <p>图表左侧增设可折叠 <strong>244px 四列指标栏</strong>（状态持久化）；周期栏下方增设精简第二行工具条，收纳<strong>互斥画线组（光标 / 测量画框 / 5浪 / 3浪预测 / 13种专业绘图）</strong>、撤销、SQLite 已存画线管理及图表提示音开关。</p>
+          </div>
+          <div class="spec-box">
+            <h3>独立监控池与边缘抽屉</h3>
+            <p>顶栏右侧 <code>📡 信号监控</code> 胶囊 + 右边缘可吸附「信号监控」浮标双入口打开 <strong>780px 右侧抽屉</strong>（1280 宽下 700px），内置 <code>监控池与参数</code> / <code>信号流水</code> / <code>信号收益统计</code> / <code>通知渠道与托盘</code> 4 页签，与自选股完全解耦。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="spec-card">
+      <div class="spec-card-head">
+        <h2>2. 15+4 路共振信号、反转三态与去重一致性规范</h2>
+        <span class="tag tag-buy">图表与后台共用同一套算法与取数口径</span>
+      </div>
+      <div class="spec-card-body">
+        <table class="spec-tbl">
+          <thead>
+            <tr>
+              <th style="width:14%">分组 / 体系</th>
+              <th style="width:28%">包含路由 / 信号项</th>
+              <th style="width:30%">图表视觉语义</th>
+              <th style="width:28%">后台监控与去重口径</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>15 路基础共振</strong><br/><span style="color:var(--text-muted)">5 组等权计分</span></td>
+              <td>震荡(RSI/KDJ/CCI) · 动量(MACD/TEMA/TRIX/ADX) · 量价(VWAP/成交量/MFI/CMF) · 趋势(Donchian/Supertrend/BBI) · 摆动区(SMI区域)</td>
+              <td>主图红色向上 <code>买</code> 箭头、绿色向下 <code>卖</code> 箭头，悬停显示命中的具体路由与分值；SMI 同步绘制绿色底部 / 红色顶部半透明竖带。</td>
+              <td>灵敏(4) / 标准(6) / 严格(7)；支持自选路由与 <code>score / any / all</code> 三种触发模式；历史 K 线只绘箭头不补播提醒。</td>
+            </tr>
+            <tr>
+              <td><strong>日K 4 路扩展</strong><br/><span style="color:var(--text-muted)">满分 15 → 19</span></td>
+              <td>BIAS 乖离率 · K 线形态 · 获利盘比例 · 多周期共振（日→周）</td>
+              <td>副图与主图打点可独立开关；日 K 买卖点提示自动按 19 路总分标注（如 <code>9/19</code>）。</td>
+              <td>仅日 K 类周期启用，门限按 <code>19/15</code> 等比放大为 灵敏(5) / 标准(8) / 严格(9)，保持档位语义一致。</td>
+            </tr>
+            <tr>
+              <td><strong>TEMA 转折（T确）</strong></td>
+              <td>TEMA(21,5) 斜率预警 / 温和确认双阶段</td>
+              <td>主图琥珀/青色 <code>T确买</code> / <code>T确卖</code> 菱形标记，与买卖点共振体系独立。</td>
+              <td>可在监控池独立勾选启用；<strong>不计入</strong>信号收益统计的买卖配对。</td>
+            </tr>
+            <tr>
+              <td><strong>4 种反转信号</strong></td>
+              <td>假突破反转 · RSI 摆动 · 衰竭量反转 · 双底/双顶</td>
+              <td>纯因果无未来函数，主图三态标注：<code>预</code>（空心）/ <code>确</code>（实心红绿）/ <code>失</code>（灰）。</td>
+              <td>左侧指标栏悬停可查完整口径；主要用于图表确认，不混淆主买卖点计分。</td>
+            </tr>
+            <tr>
+              <td><strong>抢占式去重</strong></td>
+              <td>主键：<code>(instrument, period, bar_time, signal_type)</code></td>
+              <td>图表侧首次弹出或播音后立即登记去重键，流水标记 <code>图表已抢占去重</code>。</td>
+              <td>后台 60s 轮询与图表共享去重表，重跑不重复推送/不重响；单轮多只命中合并一条系统/飞书/钉钉推送。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="spec-card">
+      <div class="spec-card-head">
+        <h2>3. 集合竞价、画线持久化与全视图状态规范</h2>
+        <span class="tag tag-warn">1440×900 & 1280×720 双基线</span>
+      </div>
+      <div class="spec-card-body">
+        <table class="spec-tbl">
+          <thead>
+            <tr>
+              <th style="width:16%">模块</th>
+              <th style="width:28%">盘中正常 / 实时</th>
+              <th style="width:28%">空态 / 未开启 / 不支持</th>
+              <th style="width:28%">降级 / 休市 / 异常保底</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>集合竞价</strong></td>
+              <td>A股(09:15–09:25) 区分可撤单灰区与 09:20 不可撤单蓝区；展示撮合价曲线、匹配量柱、红买绿卖未匹配柱及逐笔明细。</td>
+              <td>指数或当日无竞价数据时显示明确空态卡，说明所查路由（<code>StockAuction</code> / <code>MACAuction</code>）与时段，提供「切回分时 / 日K」。</td>
+              <td>09:25 后锁定当日竞价终盘并标注「今日竞价已结束（只读）」；网络失败保留已有数据并弹琥珀重试条。</td>
+            </tr>
+            <tr>
+              <td><strong>画线与测量</strong></td>
+              <td>测量框内嵌买红卖绿 Volume Profile + 品红 POC + 青色 VAH/VAL；波浪支持 5浪 / 3浪虚线投影与拖拽吸附；13 种绘图互斥激活。</td>
+              <td>本股暂无画线时，管理浮层引导「选择测量 / 波浪 / 趋势线在主图两点绘制」，支持 <code>Esc</code> 取消、<code>Ctrl+Z</code> 撤销。</td>
+              <td>每次完成/拖拽/删除画线即时落入 SQLite，按 <code>(instrument_key, period)</code> 索引，切股、切分时/竞价及重启后完整恢复。</td>
+            </tr>
+            <tr>
+              <td><strong>后台监控与托盘</strong></td>
+              <td>交易时段按 60s 轮询，大池自动轮转并显示覆盖进度；未读红点同步顶栏与边缘浮标，打开抽屉即清零。</td>
+              <td>总开关关闭或池为空时显示「快速添加标的 + 开启 60s 后台监控」引导卡；非交易时段明示「休市待机（不取数）」。</td>
+              <td>复权降级源（如 <code>tdx-mac-ex</code> 不支持前复权）图表可标黄展示，<strong>后台监控严格拒收不匹配复权序列</strong>并在池行标示琥珀提示；隐藏托盘后点击通知唤醒定位。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+<script>
+(() => {
+  /* ================= 1. MULTI-MARKET INSTRUMENTS & K-LINE GENERATOR ================= */
+  const INSTRUMENTS = [
+    {
+      key: "SZ:stock:002241", symbol: "002241", market: "SZ", code: "002241.SZ", name: "歌尔股份",
+      tag: "深", tagClass: "sz", currency: "¥", decimals: 2,
+      price: 24.68, prevClose: 23.85, open: 23.96, high: 24.92, low: 23.78,
+      volText: "112.4万手", amtText: "27.4亿", board: "消费电子 · 果链 · AI眼镜",
+      auctionRoute: "通达信标准 StockAuction (SZ)", auctionWindow: "09:15–09:25",
+      klineSource: "通达信 MAC", defaultAdj: "qfq", hideAdjust: false,
+      lastSignal: { dir: "buy", label: "买 9/19" }
+    },
+    {
+      key: "HK:stock:00700", symbol: "00700", market: "HK", code: "00700.HK", name: "腾讯控股",
+      tag: "港", tagClass: "hk", currency: "HK$", decimals: 2,
+      price: 418.60, prevClose: 411.20, open: 413.00, high: 421.40, low: 410.80,
+      volText: "1,842万股", amtText: "76.8亿", board: "互联网科技 · 游戏 · AI大模型",
+      auctionRoute: "通达信 MAC MACAuction (HK)", auctionWindow: "09:00–09:20",
+      klineSource: "通达信 MAC Ex", defaultAdj: "none", hideAdjust: false,
+      lastSignal: { dir: "buy", label: "T确买" }
+    },
+    {
+      key: "SH:etf:510300", symbol: "510300", market: "SH", code: "510300.SH", name: "沪深300ETF",
+      tag: "ETF", tagClass: "etf", currency: "¥", decimals: 3,
+      price: 4.128, prevClose: 4.152, open: 4.146, high: 4.160, low: 4.115,
+      volText: "684.2万手", amtText: "28.3亿", board: "宽基ETF · 沪深300",
+      auctionRoute: "通达信标准 StockAuction (SH)", auctionWindow: "09:15–09:25",
+      klineSource: "通达信 MAC", defaultAdj: "none", hideAdjust: true,
+      lastSignal: { dir: "sell", label: "卖 8/19" }
+    },
+    {
+      key: "US:stock:AAPL", symbol: "AAPL", market: "US", code: "AAPL.US", name: "苹果",
+      tag: "美", tagClass: "us", currency: "$", decimals: 2,
+      price: 234.85, prevClose: 231.40, open: 232.10, high: 235.60, low: 231.20,
+      volText: "4,310万股", amtText: "$100.8亿", board: "消费科技 · 纳斯达克100",
+      auctionRoute: "通达信 MAC MACAuction (US)", auctionWindow: "美东盘前撮合",
+      klineSource: "通达信 MAC Ex", defaultAdj: "none", hideAdjust: false,
+      lastSignal: null
+    }
+  ];
+
+  // Deterministic realistic 90-bar OHLCV generator per instrument & period
+  function genBars(inst, period) {
+    const seedBase = inst.symbol.split("").reduce((a, c) => a + c.charCodeAt(0), 0) + period.length * 17;
+    const rng = (i) => {
+      const x = Math.sin(seedBase * 13.7 + i * 91.3) * 10000;
+      return x - Math.floor(x);
+    };
+    const n = 90;
+    const bars = [];
+    let cur = inst.price * 0.86;
+    const stepScale = inst.price * (period === "day" ? 0.018 : period === "week" ? 0.032 : 0.009);
+    const baseDate = new Date("2026-07-20T00:00:00");
+    let dayOff = 0;
+
+    for (let i = 0; i < n; i++) {
+      // Create clear swing structure: dip around 22-30, rally 31-58, pullback 59-75, breakout 76-89
+      let drift = 0;
+      if (i < 22) drift = 0.002;
+      else if (i < 31) drift = -0.009;
+      else if (i < 58) drift = 0.0085;
+      else if (i < 75) drift = -0.0065;
+      else drift = 0.0095;
+
+      const noise = (rng(i) - 0.48) * 1.45;
+      const open = cur;
+      let close = Math.max(inst.price * 0.55, open * (1 + drift) + noise * stepScale * 0.55);
+      if (i === n - 1) close = inst.price;
+      const wickUp = Math.abs(rng(i + 200)) * stepScale * 0.65;
+      const wickDn = Math.abs(rng(i + 400)) * stepScale * 0.65;
+      const high = Math.max(open, close) + wickUp;
+      const low = Math.min(open, close) - wickDn;
+      const volBase = inst.market === "SH" ? 450000 : 820000;
+      const volBoost = (i === 31 || i === 58 || i === 76 || i === 88) ? 2.15 : 1;
+      const volume = Math.round(volBase * (0.55 + rng(i + 600) * 0.95) * volBoost);
+
+      dayOff += (period === "week" ? 7 : 1);
+      const d = new Date(baseDate.getTime() + dayOff * 86400000);
+      while (d.getDay() === 0 || d.getDay() === 6) {
+        dayOff++;
+        d.setTime(baseDate.getTime() + dayOff * 86400000);
+      }
+      const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      const timeLabel = period.endsWith("m")
+        ? `11-30 ${String(9 + Math.floor((i * 5) / 60) % 6).padStart(2, "0")}:${String((30 + i * 5) % 60).padStart(2, "0")}`
+        : dateStr;
+
+      bars.push({ idx: i, time: timeLabel, open, high, low, close, volume });
+      cur = close;
+    }
+
+    // Compute moving averages, BOLL, BBI, MACD, RSI, SMI zone, MASS zone & synthetic signals
+    const closes = bars.map(b => b.close);
+    const sma = (len, i) => {
+      if (i + 1 < len) return null;
+      let s = 0; for (let k = i - len + 1; k <= i; k++) s += closes[k];
+      return s / len;
+    };
+    const emaArr = (arr, len) => {
+      const k = 2 / (len + 1), out = [];
+      let prev = arr[0];
+      for (let i = 0; i < arr.length; i++) { prev = i === 0 ? arr[i] : arr[i] * k + prev * (1 - k); out.push(prev); }
+      return out;
+    };
+    const ema12 = emaArr(closes, 12);
+    const ema26 = emaArr(closes, 26);
+    const dif = closes.map((_, i) => ema12[i] - ema26[i]);
+    const dea = emaArr(dif, 9);
+
+    for (let i = 0; i < n; i++) {
+      const b = bars[i];
+      b.ma5 = sma(5, i);
+      b.ma10 = sma(10, i);
+      b.ma20 = sma(20, i);
+      b.ma60 = sma(60, i);
+      const ma3 = sma(3, i), ma6 = sma(6, i), ma12 = sma(12, i), ma24 = sma(24, i);
+      b.bbi = (ma3 && ma6 && ma12 && ma24) ? (ma3 + ma6 + ma12 + ma24) / 4 : null;
+      if (b.ma20 !== null) {
+        let v = 0;
+        for (let k = i - 19; k <= i; k++) v += Math.pow(closes[k] - b.ma20, 2);
+        const sd = Math.sqrt(v / 20);
+        b.bollUp = b.ma20 + 2 * sd;
+        b.bollDn = b.ma20 - 2 * sd;
+      }
+      b.dif = dif[i];
+      b.dea = dea[i];
+      b.macdHist = (dif[i] - dea[i]) * 2;
+      b.rsi = 50 + Math.sin(i * 0.24) * 26 + ((b.close - b.open) / Math.max(0.01, b.open)) * 220;
+      b.rsi = Math.max(12, Math.min(88, b.rsi));
+      b.smiZone = (i >= 24 && i <= 31) || (i >= 71 && i <= 76) ? "bottom" : (i >= 52 && i <= 58) ? "top" : null;
+      b.massWarn = (i >= 54 && i <= 57) || (i >= 82 && i <= 85);
+      // TD Sequential sample numbers
+      b.tdNum = null; b.tdDir = null;
+      if (i >= 23 && i <= 31) { b.tdNum = i - 22; b.tdDir = "buy"; }
+      if (i >= 50 && i <= 58) { b.tdNum = i - 49; b.tdDir = "sell"; }
+    }
+
+    // Attach deterministic signals matching Monitor Pool & Ledger
+    const maxRoutes = period === "day" ? 19 : 15;
+    const signals = [
+      { idx: 31, kind: "buy", score: period === "day" ? 9 : 7, max: maxRoutes, mode: "score", routes: ["RSI(14)", "KDJ金叉", "MACD金叉", "SMI底部转强", "放量", "获利盘"], dedup: "历史箭头（不补播）" },
+      { idx: 34, kind: "tema_buy", label: "T确买", routes: ["TEMA(21,5)斜率温和确认"], dedup: "历史箭头" },
+      { idx: 58, kind: "sell", score: period === "day" ? 10 : 8, max: maxRoutes, mode: "score", routes: ["RSI超买", "MACD死叉", "SMI顶部转弱", "BIAS乖离", "K线吞没"], dedup: "历史箭头" },
+      { idx: 61, kind: "tema_sell", label: "T确卖", routes: ["TEMA(21,5)斜率转负"], dedup: "历史箭头" },
+      { idx: 76, kind: "buy", score: period === "day" ? 8 : 6, max: maxRoutes, mode: "score", routes: ["KDJ低位金叉", "CCI回穿-100", "VWAP收复", "SMI底部转强"], dedup: "后台已推送" },
+      { idx: 88, kind: "buy", score: period === "day" ? 9 : 7, max: maxRoutes, mode: "score", routes: ["MACD金叉", "放量", "Supertrend翻多", "SMI底部转强", "多周期共振"], dedup: "图表已抢占去重" }
+    ];
+    const reversals = [
+      { idx: 29, name: "假突破", state: "预", dir: "up" },
+      { idx: 31, name: "假突破", state: "确", dir: "up" },
+      { idx: 56, name: "衰竭量", state: "预", dir: "down" },
+      { idx: 58, name: "衰竭量", state: "确", dir: "down" },
+      { idx: 73, name: "双底", state: "失", dir: "flat" },
+      { idx: 85, name: "RSI摆动", state: "确", dir: "up" }
+    ];
+    return { bars, signals, reversals };
+  }
+
+  // Call Auction dataset generator per market
+  function genAuction(inst) {
+    const isHK = inst.market === "HK";
+    const rows = [];
+    const totalPts = 32;
+    let p = inst.prevClose * (inst.key === "SH:etf:510300" ? 0.998 : 1.003);
+    for (let i = 0; i < totalPts; i++) {
+      const secTotal = isHK ? (9 * 3600 + Math.round(i * 38)) : (9 * 3600 + 15 * 60 + Math.round(i * 19.3));
+      const hh = String(Math.floor(secTotal / 3600)).padStart(2, "0");
+      const mm = String(Math.floor((secTotal % 3600) / 60)).padStart(2, "0");
+      const ss = String(secTotal % 60).padStart(2, "0");
+      const time = `${hh}:${mm}:${ss}`;
+      const locked = isHK ? secTotal >= (9 * 3600 + 15 * 60) : secTotal >= (9 * 3600 + 20 * 60);
+      const wave = Math.sin(i * 0.35) * 0.004 + (locked ? 0.0007 * (i - 15) : -0.0002 * i);
+      p = inst.prevClose * (1 + (inst.key === "SH:etf:510300" ? -0.004 + wave * 0.5 : 0.006 + wave));
+      const matched = Math.round((isHK ? 18000 : 1200) * (1 + i * 0.42 + (locked ? 1.8 : 0.3)));
+      const unmSign = (i < 11 && !locked) ? -1 : 1;
+      const unmatched = unmSign * Math.round((isHK ? 9000 : 620) * (0.6 + Math.abs(Math.cos(i * 0.4)) * 1.4));
+      const chgPct = ((p - inst.prevClose) / inst.prevClose) * 100;
+      rows.push({
+        idx: i, time, price: p, chgPct, matched,
+        unmatchedAbs: Math.abs(unmatched),
+        flag: unmatched >= 0 ? "买余" : "卖余",
+        flagDir: unmatched >= 0 ? "buy" : "sell",
+        locked
+      });
+    }
+    return rows;
+  }
+
+  /* ================= 2. INDICATORS & 15-ROUTE REGISTRY ================= */
+  const INDICATOR_GROUPS = [
+    {
+      title: "主图叠加与形态", type: "main",
+      items: [
+        { id: "MA", label: "MA均线", tip: "MA5/10/20/60 均线" },
+        { id: "BOLL", label: "BOLL", tip: "布林带(20,2)" },
+        { id: "BBI", label: "BBI多空", tip: "BBI(3,6,12,24) 多空指标" },
+        { id: "LIMIT", label: "涨跌停线", tip: "按昨收锚定涨跌停价位参考线" },
+        { id: "VPVR", label: "VPVR分布", tip: "全图可视区间成交量分布（琥珀POC）" },
+        { id: "TD9", label: "神奇九转", tip: "TD Sequential 1–9 序列标记" },
+        { id: "DIV", label: "自动背离", tip: "支持 RSI/MACD/KDJ 三源背离连线" },
+        { id: "SMIZONE", label: "SMI区域", tip: "滚动300根 P20/P80 自适应绿底/红顶竖带（第15路）" },
+        { id: "MASS", label: "MASS预警", tip: "Mass Index 自适应 P90 反转预警琥珀竖带" },
+        { id: "EMA", label: "EMA", tip: "指数移动平均线" },
+        { id: "SUPER", label: "Supertrend", tip: "超级趋势(10,3)" },
+        { id: "CHIP", label: "筹码峰", tip: "筹码分布估算" }
+      ]
+    },
+    {
+      title: "信号标注（与后台同口径）", type: "sig",
+      items: [
+        { id: "BUYSELL", label: "买卖点", tip: "15路基础共振；日K类启用4路扩展满分19路" },
+        { id: "TEMATURN", label: "TEMA转折", tip: "TEMA(21,5) 预警/T确双阶段标注（独立于买卖点）" },
+        { id: "FALSEBRK", label: "假突破", tip: "反转信号：跌破/突破20期极值后10根内收回（预→确→失）" },
+        { id: "RSISWING", label: "RSI摆动", tip: "反转信号：RSI 超卖/超买区摆动反转（预→确→失）" },
+        { id: "EXHAUST", label: "衰竭量", tip: "反转信号：放量>1.8×均量长影/吞没（预→确→失）" },
+        { id: "DOUBLE", label: "双底/双顶", tip: "反转信号：4~40根间隔、价差≤3%颈线突破（预→确→失）" },
+        { id: "CANDLE", label: "K线形态", tip: "日K扩展路：吞没/锤头/启明星/红三兵" },
+        { id: "SMC", label: "SMC结构", tip: "BOS/CHoCH 市场结构标注" }
+      ]
+    },
+    {
+      title: "副图指标（自动分栏）", type: "sub",
+      items: [
+        { id: "VOL", label: "成交量", tip: "量能柱状图" },
+        { id: "MACD", label: "MACD", tip: "MACD(12,26,9)" },
+        { id: "KDJ", label: "KDJ", tip: "KDJ(9,3,3)" },
+        { id: "RSI", label: "RSI", tip: "RSI(14)" },
+        { id: "WEIS", label: "威斯波浪", tip: "Weis Wave 累积波浪量柱" },
+        { id: "BIAS", label: "BIAS乖离", tip: "日K扩展路：BIAS(6,12,24)" },
+        { id: "PROFIT", label: "获利盘%", tip: "日K扩展路：筹码获利盘比例曲线" },
+        { id: "MTF", label: "多周期分", tip: "日K扩展路：日→周多周期共振评分" }
+      ]
+    }
+  ];
+
+  const SIGNAL_ROUTE_GROUPS = [
+    { group: "震荡组 (3)", routes: [
+      { id: "rsi", label: "RSI(14)" }, { id: "kdj", label: "KDJ(9)" }, { id: "cci", label: "CCI(20)" }
+    ]},
+    { group: "动量组 (4)", routes: [
+      { id: "macd", label: "MACD" }, { id: "tema", label: "TEMA斜率" }, { id: "trix", label: "TRIX斜率" }, { id: "adx", label: "ADX(14)" }
+    ]},
+    { group: "量价组 (4)", routes: [
+      { id: "vwap", label: "VWAP" }, { id: "vol", label: "放量" }, { id: "mfi", label: "MFI(14)" }, { id: "cmf", label: "CMF(20)" }
+    ]},
+    { group: "趋势组 (3)", routes: [
+      { id: "donchian", label: "Donchian" }, { id: "supertrend", label: "Supertrend" }, { id: "bbi", label: "BBI多空" }
+    ]},
+    { group: "摆动区 (1)", routes: [
+      { id: "smiZone", label: "SMI区域 ★" }
+    ]}
+  ];
+
+  const POOL_PERIODS = ["1m", "5m", "15m", "30m", "60m", "day", "week"];
+  const PERIOD_CN = { "1m": "1分", "5m": "5分", "15m": "15分", "30m": "30分", "60m": "60分", "day": "日K", "week": "周K", "month": "月K" };
+
+  /* ================= 3. APPLICATION PROTOTYPE STATE ================= */
+  const state = {
+    uiState: "live", // live | loading | empty | degraded
+    activeKey: "SZ:stock:002241",
+    viewMode: "kline", // kline | timeshare | auction
+    period: "day",
+    adjust: "qfq",
+    railCollapsed: false,
+    indicators: new Set(["MA", "BBI", "VPVR", "TD9", "SMIZONE", "BUYSELL", "TEMATURN", "FALSEBRK", "VOL", "MACD"]),
+    buySellSensitivity: "standard", // sensitive | standard | strict
+    divSource: "rsi",
+    chartSound: true,
+    activeTool: "cursor", // cursor | measure | wave5 | wave3 | trendline | hline | fib_retrace | long_pos ...
+    pendingAnchor: null,
+    hoverBarIdx: -1,
+    hoverAuctionIdx: -1,
+    highlightSignalIdx: -1,
+    auctionReverse: true,
+
+    // Persisted SQLite drawings keyed by instrumentKey
+    drawingsByKey: {
+      "SZ:stock:002241": [
+        { id: "d1", type: "measure", label: "测量画框 + VPVR", p1: { idx: 31, price: 20.65 }, p2: { idx: 58, price: 24.48 }, savedAt: "11-29 14:15" },
+        { id: "d2", type: "wave3", label: "波浪 3浪预测 (1-3实 / 4-5虚)", p1: { idx: 68, price: 22.15 }, p2: { idx: 86, price: 24.75 }, savedAt: "11-30 10:20" },
+        { id: "d3", type: "trendline", label: "上升趋势线", p1: { idx: 28, price: 20.42 }, p2: { idx: 76, price: 22.68 }, savedAt: "11-30 13:05" }
+      ],
+      "HK:stock:00700": [
+        { id: "d4", type: "fib_retrace", label: "斐波那契回撤", p1: { idx: 30, price: 372.0 }, p2: { idx: 62, price: 421.0 }, savedAt: "11-29 16:02" }
+      ],
+      "SH:etf:510300": [],
+      "US:stock:AAPL": []
+    },
+
+    // Independent Signal Monitor Pool (Decoupled from Watchlist!)
+    monitorOpen: false,
+    drawerTab: "pool", // pool | ledger | stats | notify
+    unreadSignals: 3,
+    monitorConfig: {
+      enabled: true,
+      intervalSec: 60,
+      defaultPeriod: "day",
+      sensitivity: "standard",
+      enableBuySell: true,
+      enableTema: true,
+      scoreMode: "score", // score | any | all
+      selectedRoutes: new Set(), // empty = all 15 (+4 on daily)
+      soundEnabled: true,
+      voiceEnabled: true,
+      channels: {
+        system: true,
+        feishu: true,
+        feishuUrl: "https://open.feishu.cn/open-apis/bot/v2/hook/9f2a••••••8c1d",
+        feishuSecret: "••••••••••••",
+        dingtalk: false,
+        dingtalkUrl: ""
+      }
+    },
+    monitorPool: [
+      { key: "SZ:stock:002241", code: "002241.SZ", name: "歌尔股份", market: "SZ", board: "消费电子 · AI眼镜", periods: ["day", "60m"], status: "已武装 · 日K 买 9/19", inWatchlist: true, adjWarn: false },
+      { key: "SH:stock:600519", code: "600519.SH", name: "贵州茅台", market: "SH", board: "白酒 · 核心资产", periods: [], status: "继承默认(日K) · 无新信号", inWatchlist: false, adjWarn: false },
+      { key: "SZ:stock:300750", code: "300750.SZ", name: "宁德时代", market: "SZ", board: "锂电池 · 储能", periods: ["15m", "day"], status: "15m 观望 · 日K 6/19", inWatchlist: false, adjWarn: false },
+      { key: "HK:stock:00700", code: "00700.HK", name: "腾讯控股", market: "HK", board: "互联网 · AI大模型", periods: ["day"], status: "日K T确买已命中", inWatchlist: true, adjWarn: true },
+      { key: "SH:etf:510300", code: "510300.SH", name: "沪深300ETF", market: "SH", board: "宽基ETF", periods: ["60m", "day"], status: "60m 卖点 8/15", inWatchlist: true, adjWarn: false },
+      { key: "SH:stock:688981", code: "688981.SH", name: "中芯国际", market: "SH", board: "半导体 · 晶圆代工", periods: ["30m"], status: "30m 监控中（独立于自选）", inWatchlist: false, adjWarn: false }
+    ],
+
+    // Signal Ledger (Wall-clock trigger time, default today CST)
+    ledgerFilter: { kw: "", boardKw: "", dir: "all", dateRange: "今天 2026-11-30 00:00 ~ 23:59", autoRolled: true },
+    ledgerRows: [
+      { id: "s1", type: "buy", typeLabel: "买点", key: "SZ:stock:002241", code: "002241.SZ", name: "歌尔股份", board: "消费电子 · AI眼镜", period: "day", triggerTime: "2026-11-30 14:32:08", barTime: "2026-11-30", price: 24.68, decimals: 2, scoreText: "9/19 (score)", dedup: "图表已抢占去重", barIdx: 88 },
+      { id: "s2", type: "tema_buy", typeLabel: "T确买", key: "HK:stock:00700", code: "00700.HK", name: "腾讯控股", board: "互联网 · 游戏", period: "day", triggerTime: "2026-11-30 14:18:04", barTime: "2026-11-30", price: 418.60, decimals: 2, scoreText: "TEMA 确认", dedup: "后台推送(系统+飞书)", barIdx: 88 },
+      { id: "s3", type: "sell", typeLabel: "卖点", key: "SH:etf:510300", code: "510300.SH", name: "沪深300ETF", board: "宽基ETF", period: "60m", triggerTime: "2026-11-30 13:59:02", barTime: "11-30 14:00", price: 4.128, decimals: 3, scoreText: "8/15 (score)", dedup: "后台推送(系统)", barIdx: 86 },
+      { id: "s4", type: "buy", typeLabel: "买点", key: "SZ:stock:300750", code: "300750.SZ", name: "宁德时代", board: "锂电池 · 储能", period: "15m", triggerTime: "2026-11-30 11:15:06", barTime: "11-30 11:15", price: 268.40, decimals: 2, scoreText: "7/15 (score)", dedup: "后台推送(合并)", barIdx: 76 },
+      { id: "s5", type: "buy", typeLabel: "买点", key: "SH:stock:688981", code: "688981.SH", name: "中芯国际", board: "半导体 · 芯片", period: "30m", triggerTime: "2026-11-30 10:30:05", barTime: "11-30 10:30", price: 96.25, decimals: 2, scoreText: "6/15 (score)", dedup: "后台推送(系统+飞书)", barIdx: 76 },
+      { id: "s6", type: "tema_sell", typeLabel: "T确卖", key: "SH:stock:600519", code: "600519.SH", name: "贵州茅台", board: "白酒 · 消费", period: "day", triggerTime: "2026-11-30 10:01:03", barTime: "2026-11-30", price: 1528.00, decimals: 2, scoreText: "TEMA 转负", dedup: "后台推送(系统)", barIdx: 61 },
+      { id: "s7", type: "sell", typeLabel: "卖点", key: "SZ:stock:002241", code: "002241.SZ", name: "歌尔股份", board: "消费电子 · AI眼镜", period: "60m", triggerTime: "2026-11-29 14:45:01", barTime: "11-29 14:45", price: 24.42, decimals: 2, scoreText: "7/15 (score)", dedup: "历史留档", barIdx: 58 },
+      { id: "s8", type: "buy", typeLabel: "买点", key: "SZ:stock:002241", code: "002241.SZ", name: "歌尔股份", board: "消费电子 · AI眼镜", period: "day", triggerTime: "2026-11-25 14:55:04", barTime: "2026-11-25", price: 22.84, decimals: 2, scoreText: "8/19 (score)", dedup: "历史留档", barIdx: 76 }
+    ],
+
+    statsRange: "10d",
+    statsData: {
+      "1d":  { ret: "+2.46%", win: "100.0%", winSub: "1 / 1 笔", trades: 1, open: 3, rows: [
+        { code: "002241.SZ", name: "歌尔股份", key: "SZ:stock:002241", periods: "日K · 60m", trades: 1, winRate: "100%", ret: "+2.46%", up: true, open: 1 },
+        { code: "300750.SZ", name: "宁德时代", key: "SZ:stock:300750", periods: "15m", trades: 0, winRate: "—", ret: "0.00%", up: null, open: 1 },
+        { code: "688981.SH", name: "中芯国际", key: "SH:stock:688981", periods: "30m", trades: 0, winRate: "—", ret: "0.00%", up: null, open: 1 }
+      ]},
+      "5d":  { ret: "+9.18%", win: "75.0%", winSub: "3 / 4 笔", trades: 4, open: 3, rows: [
+        { code: "002241.SZ", name: "歌尔股份", key: "SZ:stock:002241", periods: "日K · 60m", trades: 2, winRate: "100%", ret: "+6.84%", up: true, open: 1 },
+        { code: "688981.SH", name: "中芯国际", key: "SH:stock:688981", periods: "30m", trades: 1, winRate: "100%", ret: "+3.92%", up: true, open: 1 },
+        { code: "510300.SH", name: "沪深300ETF", key: "SH:etf:510300", periods: "60m", trades: 1, winRate: "0%", ret: "-1.58%", up: false, open: 0 }
+      ]},
+      "10d": { ret: "+18.62%", win: "77.8%", winSub: "7 / 9 笔", trades: 9, open: 3, rows: [
+        { code: "002241.SZ", name: "歌尔股份", key: "SZ:stock:002241", periods: "日K · 60m", trades: 3, winRate: "100%", ret: "+11.45%", up: true, open: 1 },
+        { code: "688981.SH", name: "中芯国际", key: "SH:stock:688981", periods: "30m · 日K", trades: 2, winRate: "100%", ret: "+6.28%", up: true, open: 1 },
+        { code: "300750.SZ", name: "宁德时代", key: "SZ:stock:300750", periods: "15m · 日K", trades: 2, winRate: "50%", ret: "+2.47%", up: true, open: 1 },
+        { code: "510300.SH", name: "沪深300ETF", key: "SH:etf:510300", periods: "60m · 日K", trades: 2, winRate: "50%", ret: "-1.58%", up: false, open: 0 }
+      ]},
+      "20d": { ret: "+26.35%", win: "71.4%", winSub: "10 / 14 笔", trades: 14, open: 3, rows: [
+        { code: "002241.SZ", name: "歌尔股份", key: "SZ:stock:002241", periods: "日K · 60m", trades: 4, winRate: "100%", ret: "+14.92%", up: true, open: 1 },
+        { code: "688981.SH", name: "中芯国际", key: "SH:stock:688981", periods: "30m · 日K", trades: 4, winRate: "75%", ret: "+8.64%", up: true, open: 1 },
+        { code: "300750.SZ", name: "宁德时代", key: "SZ:stock:300750", periods: "15m · 日K", trades: 3, winRate: "67%", ret: "+4.11%", up: true, open: 1 },
+        { code: "510300.SH", name: "沪深300ETF", key: "SH:etf:510300", periods: "60m · 日K", trades: 3, winRate: "33%", ret: "-1.32%", up: false, open: 0 }
+      ]}
+    }
+  };
+
+  const cacheKline = new Map();
+  const cacheAuction = new Map();
+
+  function getActiveInst() {
+    return INSTRUMENTS.find(x => x.key === state.activeKey) || INSTRUMENTS[0];
+  }
+  function getKlineData(inst, period) {
+    const k = `${inst.key}|${period}`;
+    if (!cacheKline.has(k)) cacheKline.set(k, genBars(inst, period));
+    return cacheKline.get(k);
+  }
+  function getAuctionData(inst) {
+    if (!cacheAuction.has(inst.key)) cacheAuction.set(inst.key, genAuction(inst));
+    return cacheAuction.get(inst.key);
+  }
+  function fmtPx(val, dec = 2) {
+    return Number(val).toFixed(dec);
+  }
+  function fmtSignedPct(val) {
+    return (val > 0 ? "+" : "") + val.toFixed(2) + "%";
+  }
+  /* ================= 4. WATCHLIST, QUOTE & INDICATOR RAIL RENDERERS ================= */
+  function renderWatchlist() {
+    const host = document.getElementById("watchlistBody");
+    host.innerHTML = INSTRUMENTS.map(inst => {
+      const chg = inst.price - inst.prevClose;
+      const pct = (chg / inst.prevClose) * 100;
+      const cls = chg > 0 ? "up" : chg < 0 ? "down" : "flat";
+      const sig = inst.lastSignal
+        ? `<span class="watch-sig-dot ${inst.lastSignal.dir === "sell" ? "sell" : ""}">${inst.lastSignal.label}</span>`
+        : "";
+      return `
+        <button type="button" class="watch-row ${inst.key === state.activeKey ? "active" : ""}" data-key="${inst.key}">
+          <div>
+            <div class="watch-name-row">
+              <span>${inst.name}</span>
+              ${sig}
+            </div>
+            <div class="watch-code-row">
+              <span class="mkt-tag ${inst.tagClass}">${inst.tag}</span>
+              <span class="mono">${inst.code}</span>
+            </div>
+          </div>
+          <div class="watch-right">
+            <div class="watch-px num ${cls}">${fmtPx(inst.price, inst.decimals)}</div>
+            <div class="watch-pct num ${cls}">${fmtSignedPct(pct)}</div>
+          </div>
+        </button>
+      `;
+    }).join("");
+  }
+
+  function renderQuotePanel() {
+    const inst = getActiveInst();
+    const chg = inst.price - inst.prevClose;
+    const pct = (chg / inst.prevClose) * 100;
+    const cls = chg > 0 ? "up" : chg < 0 ? "down" : "flat";
+    const inPool = state.monitorPool.some(p => p.key === inst.key);
+    const panel = document.getElementById("quotePanel");
+    panel.innerHTML = `
+      <div class="quote-left">
+        <div class="stock-title-wrap">
+          <span class="mkt-tag ${inst.tagClass}">${inst.tag}</span>
+          <span class="stock-name">${inst.name}</span>
+          <span class="stock-code mono">${inst.code}</span>
+        </div>
+        <div class="quote-price num ${cls}">${inst.currency}${fmtPx(inst.price, inst.decimals)}</div>
+        <div class="quote-delta num ${cls}">
+          <span>${chg >= 0 ? "+" : ""}${fmtPx(chg, inst.decimals)}</span>
+          <span>${fmtSignedPct(pct)}</span>
+        </div>
+        <div class="quote-kpis">
+          <span>今开<b class="num">${fmtPx(inst.open, inst.decimals)}</b></span>
+          <span>最高<b class="num up">${fmtPx(inst.high, inst.decimals)}</b></span>
+          <span>最低<b class="num down">${fmtPx(inst.low, inst.decimals)}</b></span>
+          <span>成交<b class="num">${inst.volText} / ${inst.amtText}</b></span>
+          <span style="color:var(--text-muted)">${inst.board}</span>
+        </div>
+      </div>
+      <div class="quote-actions">
+        <button type="button" class="btn-sm ${inPool ? "active" : ""}" id="quickTogglePoolBtn" title="监控池与自选股解耦，可一键加入或打开配置">
+          ${inPool ? "📡 已在监控池" : "+ 加入监控池"}
+        </button>
+        <button type="button" class="btn-sm" id="quickOpenAuctionBtn" title="切换至该标的集合竞价视图">
+          ⏱ 集合竞价
+        </button>
+      </div>
+    `;
+    document.getElementById("quickTogglePoolBtn").onclick = () => {
+      if (!inPool) {
+        state.monitorPool.unshift({
+          key: inst.key, code: inst.code, name: inst.name, market: inst.market,
+          board: inst.board, periods: [state.period === "month" ? "day" : state.period],
+          status: "刚刚加入 · 待本轮基线", inWatchlist: true, adjWarn: inst.market === "HK"
+        });
+        renderQuotePanel();
+        updateHeaderBadges();
+      }
+      openMonitorDrawer("pool");
+    };
+    document.getElementById("quickOpenAuctionBtn").onclick = () => {
+      state.viewMode = "auction";
+      syncToolbarUI();
+      renderMainStage();
+    };
+  }
+
+  function renderIndicatorRail() {
+    const rail = document.getElementById("indicatorRail");
+    rail.classList.toggle("collapsed", state.railCollapsed);
+    document.getElementById("collapseRailInnerBtn").textContent = state.railCollapsed ? "▶" : "◀";
+    document.getElementById("activeIndCount").textContent = state.indicators.size;
+
+    const body = document.getElementById("indRailBody");
+    const isDay = state.period === "day";
+    const sensMap = isDay
+      ? { sensitive: "灵敏(5/19)", standard: "标准(8/19)", strict: "严格(9/19)" }
+      : { sensitive: "灵敏(4/15)", standard: "标准(6/15)", strict: "严格(7/15)" };
+
+    body.innerHTML = INDICATOR_GROUPS.map(grp => `
+      <div>
+        <div class="ind-group-head">
+          <span>${grp.title}</span>
+          <span>${grp.items.filter(i => state.indicators.has(i.id)).length}/${grp.items.length}</span>
+        </div>
+        <div class="ind-grid">
+          ${grp.items.map(it => {
+            const on = state.indicators.has(it.id);
+            const cls = on ? (grp.type === "sig" ? "sig-active" : grp.type === "sub" ? "sub-active" : "active") : "";
+            return `<button type="button" class="ind-chip ${cls}" data-ind="${it.id}" title="${it.tip}">${it.label}</button>`;
+          }).join("")}
+        </div>
+      </div>
+    `).join("") + `
+      <div class="ind-param-card">
+        <div class="ind-param-row">
+          <span style="font-weight:600;color:var(--text)">买卖点灵敏度</span>
+          <span style="font-size:10px;color:var(--text-muted)">${isDay ? "日K含4路扩展" : "基础15路"}</span>
+        </div>
+        <div class="ind-mini-seg" id="railSensSeg" style="width:100%;justify-content:space-between">
+          ${["sensitive", "standard", "strict"].map(v => `
+            <button type="button" style="flex:1" class="${state.buySellSensitivity === v ? "active" : ""}" data-sens="${v}">${sensMap[v]}</button>
+          `).join("")}
+        </div>
+        <div class="ind-param-row" style="margin-top:2px">
+          <span style="color:var(--text-secondary)">背离检测源</span>
+          <div class="ind-mini-seg" id="railDivSeg">
+            ${["rsi", "macd", "kdj"].map(v => `
+              <button type="button" class="${state.divSource === v ? "active" : ""}" data-div="${v}">${v.toUpperCase()}</button>
+            `).join("")}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSavedDrawingsPopover() {
+    const list = state.drawingsByKey[state.activeKey] || [];
+    document.getElementById("savedDrawCount").textContent = list.length;
+    const body = document.getElementById("drawingsListBody");
+    if (!list.length) {
+      body.innerHTML = `<div style="padding:18px 12px;text-align:center;color:var(--text-muted);font-size:11.5px">本标的暂无已存画线。<br/>请选择「测量画框 / 5浪 / 3浪预测 / 专业绘图」在主图两点绘制。</div>`;
+      return;
+    }
+    body.innerHTML = list.map(d => `
+      <div class="dp-item">
+        <div>
+          <div style="font-weight:600;color:var(--text)">${d.label}</div>
+          <div class="mono" style="font-size:10.5px;color:var(--text-muted)">锚点 #${d.p1.idx}(${d.p1.price.toFixed(2)}) → #${d.p2.idx}(${d.p2.price.toFixed(2)}) · ${d.savedAt}</div>
+        </div>
+        <button type="button" class="btn-sm danger" style="height:20px;padding:0 6px;font-size:10.5px" data-del-draw="${d.id}">删</button>
+      </div>
+    `).join("");
+  }
+
+  /* ================= 5. HIGH-DPI K-LINE, INDICATORS & DRAWINGS CANVAS ================= */
+  let lastChartGeom = null;
+
+  function renderKlineCanvas() {
+    const host = document.getElementById("klineCanvasHost");
+    if (!host || state.viewMode !== "kline") return;
+
+    // Handle loading prototype state gracefully
+    const hud = document.getElementById("ohlcvHud");
+    if (state.uiState === "loading") {
+      if (hud) hud.style.display = "none";
+      host.innerHTML = `
+        <div class="state-overlay">
+          <div class="skel-bar" style="width:68%;height:18px"></div>
+          <div class="skel-bar" style="width:84%;height:160px"></div>
+          <div class="skel-bar" style="width:84%;height:64px"></div>
+          <div style="font-size:12px">正在从通达信 MAC 拉取 K 线并计算 15+4 路指标与恢复 SQLite 画线…</div>
+        </div>
+      `;
+      return;
+    }
+    if (hud) hud.style.display = "flex";
+    if (!document.getElementById("klineCanvas")) {
+      host.innerHTML = `<canvas id="klineCanvas"></canvas>`;
+    }
+    const cvs = document.getElementById("klineCanvas");
+    const rect = host.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 40) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    cvs.width = Math.round(rect.width * dpr);
+    cvs.height = Math.round(rect.height * dpr);
+    const ctx = cvs.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const W = rect.width, H = rect.height;
+    const inst = getActiveInst();
+    const { bars, signals, reversals } = getKlineData(inst, state.period);
+    const showSubVol = state.indicators.has("VOL");
+    const showSubMacd = state.indicators.has("MACD") || state.indicators.has("RSI") || state.indicators.has("KDJ") || state.indicators.has("WEIS") || state.indicators.has("BIAS") || state.indicators.has("PROFIT") || state.indicators.has("MTF");
+
+    const padL = 12, padR = 58, padT = 36, padB = 22;
+    const plotW = W - padL - padR;
+    const subH1 = showSubVol ? Math.max(54, Math.round((H - padT - padB) * 0.16)) : 0;
+    const subH2 = showSubMacd ? Math.max(68, Math.round((H - padT - padB) * 0.21)) : 0;
+    const mainH = H - padT - padB - subH1 - subH2 - (subH1 ? 6 : 0) - (subH2 ? 6 : 0);
+    const mainTop = padT;
+    const mainBot = mainTop + mainH;
+    const volTop = mainBot + 6;
+    const macdTop = volTop + subH1 + (subH1 ? 6 : 0);
+
+    let minP = Infinity, maxP = -Infinity, maxV = 0;
+    for (const b of bars) {
+      if (b.low < minP) minP = b.low;
+      if (b.high > maxP) maxP = b.high;
+      if (state.indicators.has("BOLL") && b.bollUp) { maxP = Math.max(maxP, b.bollUp); minP = Math.min(minP, b.bollDn); }
+      if (b.volume > maxV) maxV = b.volume;
+    }
+    const pPad = (maxP - minP) * 0.1;
+    minP -= pPad; maxP += pPad;
+
+    const stepX = plotW / bars.length;
+    const xOf = (i) => padL + (i + 0.5) * stepX;
+    const yOf = (p) => mainTop + ((maxP - p) / (maxP - minP)) * mainH;
+    const idxOfX = (x) => Math.max(0, Math.min(bars.length - 1, Math.floor((x - padL) / stepX)));
+    const priceOfY = (y) => maxP - ((y - mainTop) / mainH) * (maxP - minP);
+
+    lastChartGeom = { padL, padR, mainTop, mainBot, mainH, plotW, stepX, minP, maxP, xOf, yOf, idxOfX, priceOfY, bars };
+
+    // Background & Grid
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = "#eef3f8";
+    ctx.lineWidth = 1;
+    for (let g = 0; g <= 4; g++) {
+      const y = mainTop + (mainH / 4) * g;
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+      const pv = maxP - ((maxP - minP) / 4) * g;
+      ctx.fillStyle = "#728599"; ctx.font = "10.5px Consolas, monospace";
+      ctx.fillText(fmtPx(pv, inst.decimals), W - padR + 5, y + 3.5);
+    }
+
+    // 1) SMI Bottom/Top Vertical Bands (15th route)
+    if (state.indicators.has("SMIZONE")) {
+      bars.forEach((b, i) => {
+        if (!b.smiZone) return;
+        ctx.fillStyle = b.smiZone === "bottom" ? "rgba(7, 123, 82, 0.10)" : "rgba(200, 37, 52, 0.10)";
+        ctx.fillRect(xOf(i) - stepX * 0.5, mainTop, stepX, mainH);
+      });
+    }
+    // 2) MASS Warning Amber Vertical Bands
+    if (state.indicators.has("MASS")) {
+      bars.forEach((b, i) => {
+        if (!b.massWarn) return;
+        ctx.fillStyle = "rgba(217, 119, 6, 0.13)";
+        ctx.fillRect(xOf(i) - stepX * 0.5, mainTop, stepX, mainH);
+      });
+    }
+
+    // 3) Full-Chart VPVR (Amber POC, left-anchored or right-anchored translucent histogram)
+    if (state.indicators.has("VPVR")) {
+      const bins = 22;
+      const buckets = new Array(bins).fill(0);
+      bars.forEach(b => {
+        const bi = Math.max(0, Math.min(bins - 1, Math.floor(((b.close - minP) / (maxP - minP)) * bins)));
+        buckets[bi] += b.volume;
+      });
+      const maxBk = Math.max(...buckets, 1);
+      const pocBin = buckets.indexOf(maxBk);
+      const binH = mainH / bins;
+      buckets.forEach((v, bi) => {
+        const bw = (v / maxBk) * (plotW * 0.16);
+        const y = mainBot - (bi + 1) * binH;
+        ctx.fillStyle = bi === pocBin ? "rgba(217, 119, 6, 0.34)" : "rgba(23, 86, 165, 0.11)";
+        ctx.fillRect(W - padR - bw, y + 1, bw, Math.max(2, binH - 2));
+      });
+      const pocY = mainBot - (pocBin + 0.5) * binH;
+      ctx.save();
+      ctx.setLineDash([4, 3]); ctx.strokeStyle = "#d97706"; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(padL, pocY); ctx.lineTo(W - padR, pocY); ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = "#9a5204"; ctx.font = "bold 10px Segoe UI";
+      ctx.fillText("VPVR POC", padL + 4, pocY - 3);
+    }
+
+    // 4) Limit Up / Down Lines
+    if (state.indicators.has("LIMIT") && (inst.market === "SZ" || inst.market === "SH")) {
+      const limUp = inst.prevClose * 1.1;
+      const limDn = inst.prevClose * 0.9;
+      [[limUp, "#c82534", "涨停"], [limDn, "#077b52", "跌停"]].forEach(([lv, col, lbl]) => {
+        if (lv >= minP && lv <= maxP) {
+          const y = yOf(lv);
+          ctx.save(); ctx.setLineDash([3, 3]); ctx.strokeStyle = col;
+          ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke(); ctx.restore();
+          ctx.fillStyle = col; ctx.font = "10px Segoe UI";
+          ctx.fillText(`${lbl} ${fmtPx(lv, inst.decimals)}`, W - padR - 72, y - 3);
+        }
+      });
+    }
+
+    // 5) Helper to draw line series
+    const drawLine = (getter, color, lw = 1.2, dash = []) => {
+      ctx.save(); ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.setLineDash(dash);
+      ctx.beginPath(); let started = false;
+      bars.forEach((b, i) => {
+        const val = getter(b);
+        if (val == null) return;
+        const x = xOf(i), y = yOf(val);
+        if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+      });
+      ctx.stroke(); ctx.restore();
+    };
+
+    if (state.indicators.has("BOLL")) {
+      drawLine(b => b.bollUp, "#7c3aed", 1, [3, 2]);
+      drawLine(b => b.ma20, "#7c3aed", 1.1);
+      drawLine(b => b.bollDn, "#7c3aed", 1, [3, 2]);
+    }
+    if (state.indicators.has("MA")) {
+      drawLine(b => b.ma5, "#f59e0b", 1.15);
+      drawLine(b => b.ma10, "#2563eb", 1.15);
+      drawLine(b => b.ma20, "#9333ea", 1.15);
+    }
+    if (state.indicators.has("BBI")) {
+      drawLine(b => b.bbi, "#0e7490", 1.5, [5, 2]);
+    }
+
+    // 6) Candlesticks
+    const cw = Math.max(3, Math.min(9, stepX * 0.66));
+    bars.forEach((b, i) => {
+      const x = xOf(i);
+      const isUp = b.close >= b.open;
+      const col = isUp ? "#c82534" : "#077b52";
+      ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x, yOf(b.high)); ctx.lineTo(x, yOf(b.low)); ctx.stroke();
+      const y1 = yOf(Math.max(b.open, b.close));
+      const y2 = yOf(Math.min(b.open, b.close));
+      ctx.fillRect(x - cw / 2, y1, cw, Math.max(1.5, y2 - y1));
+    });
+
+    // 7) TD Sequential 1-9
+    if (state.indicators.has("TD9")) {
+      ctx.font = "bold 9.5px Consolas, monospace"; ctx.textAlign = "center";
+      bars.forEach((b, i) => {
+        if (!b.tdNum) return;
+        const x = xOf(i);
+        const isNine = b.tdNum === 9;
+        ctx.fillStyle = b.tdDir === "buy" ? (isNine ? "#077b52" : "#228b65") : (isNine ? "#c82534" : "#d94856");
+        const y = b.tdDir === "buy" ? yOf(b.low) + 12 : yOf(b.high) - 5;
+        ctx.fillText(String(b.tdNum), x, y);
+      });
+      ctx.textAlign = "left";
+    }
+
+    // 8) Auto Divergence Line
+    if (state.indicators.has("DIV")) {
+      const bA = bars[26], bB = bars[31];
+      ctx.save(); ctx.strokeStyle = "#0891b2"; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.moveTo(xOf(26), yOf(bA.low) + 3); ctx.lineTo(xOf(31), yOf(bB.low) + 3); ctx.stroke();
+      ctx.fillStyle = "#0891b2"; ctx.font = "bold 10px Segoe UI";
+      ctx.fillText(`${state.divSource.toUpperCase()} 底背离`, xOf(26), yOf(bB.low) + 16);
+      ctx.restore();
+    }
+
+    // 9) Buy/Sell Resonance Arrows & TEMA Turn Diamonds
+    const drawMarker = (x, y, text, bg, border, isHighlight) => {
+      ctx.save();
+      if (isHighlight) {
+        ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.arc(x, y, 16, 0, Math.PI * 2); ctx.stroke();
+      }
+      ctx.font = "bold 10px Segoe UI";
+      const tw = ctx.measureText(text).width + 8;
+      ctx.fillStyle = bg; ctx.strokeStyle = border; ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(x - tw / 2, y - 8, tw, 16, 3);
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "#ffffff"; ctx.textAlign = "center";
+      ctx.fillText(text, x, y + 3.5);
+      ctx.restore();
+    };
+
+    signals.forEach(s => {
+      const b = bars[s.idx]; if (!b) return;
+      const isHl = s.idx === state.highlightSignalIdx;
+      if ((s.kind === "buy" || s.kind === "sell") && state.indicators.has("BUYSELL")) {
+        const y = s.kind === "buy" ? yOf(b.low) + 22 : yOf(b.high) - 18;
+        drawMarker(xOf(s.idx), y, s.kind === "buy" ? `买 ${s.score}/${s.max}` : `卖 ${s.score}/${s.max}`, s.kind === "buy" ? "#c82534" : "#077b52", "#ffffff", isHl);
+      }
+      if ((s.kind === "tema_buy" || s.kind === "tema_sell") && state.indicators.has("TEMATURN")) {
+        const y = s.kind === "tema_buy" ? yOf(b.low) + 38 : yOf(b.high) - 34;
+        drawMarker(xOf(s.idx), y, s.label, s.kind === "tema_buy" ? "#d97706" : "#0e6973", "#ffffff", isHl);
+      }
+    });
+
+    // 10) Four Reversal Signals (预/确/失)
+    const showAnyRev = state.indicators.has("FALSEBRK") || state.indicators.has("RSISWING") || state.indicators.has("EXHAUST") || state.indicators.has("DOUBLE");
+    if (showAnyRev) {
+      reversals.forEach(rv => {
+        const b = bars[rv.idx]; if (!b) return;
+        const x = xOf(rv.idx);
+        const y = rv.dir === "down" ? yOf(b.high) - 12 : yOf(b.low) + 12;
+        const col = rv.state === "失" ? "#64748b" : rv.dir === "down" ? "#077b52" : "#c82534";
+        ctx.save();
+        ctx.font = "bold 9.5px Segoe UI"; ctx.textAlign = "center";
+        ctx.fillStyle = rv.state === "预" ? "#ffffff" : col;
+        ctx.strokeStyle = col; ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = rv.state === "预" ? col : "#ffffff";
+        ctx.fillText(rv.state, x, y + 3);
+        ctx.restore();
+      });
+    }
+
+    // 11) Persisted SQLite Drawings Overlay (Measure + Box VPVR, Elliott Waves, Pro Drawings)
+    const drawings = state.drawingsByKey[state.activeKey] || [];
+    drawings.forEach(d => drawSavedShape(ctx, d, bars, xOf, yOf, inst));
+
+    // Pending anchor indicator when actively drawing
+    if (state.pendingAnchor) {
+      const ax = xOf(state.pendingAnchor.idx), ay = yOf(state.pendingAnchor.price);
+      ctx.fillStyle = "#c026d3";
+      ctx.beginPath(); ctx.arc(ax, ay, 4.5, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 12) Sub-Pane 1: Volume
+    if (showSubVol) {
+      ctx.strokeStyle = "#d8e1eb";
+      ctx.beginPath(); ctx.moveTo(padL, volTop); ctx.lineTo(W - padR, volTop); ctx.stroke();
+      ctx.fillStyle = "#728599"; ctx.font = "10px Segoe UI";
+      ctx.fillText("成交量 VOL", padL + 3, volTop + 11);
+      bars.forEach((b, i) => {
+        const h = (b.volume / maxV) * (subH1 - 14);
+        ctx.fillStyle = b.close >= b.open ? "rgba(200,37,52,0.58)" : "rgba(7,123,82,0.58)";
+        ctx.fillRect(xOf(i) - cw / 2, volTop + subH1 - h, cw, Math.max(1, h));
+      });
+    }
+
+    // 13) Sub-Pane 2: MACD (or selected oscillator)
+    if (showSubMacd) {
+      ctx.strokeStyle = "#d8e1eb";
+      ctx.beginPath(); ctx.moveTo(padL, macdTop); ctx.lineTo(W - padR, macdTop); ctx.stroke();
+      const zeroY = macdTop + subH2 / 2 + 4;
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.beginPath(); ctx.moveTo(padL, zeroY); ctx.lineTo(W - padR, zeroY); ctx.stroke();
+      let maxAbs = 0.01;
+      bars.forEach(b => { maxAbs = Math.max(maxAbs, Math.abs(b.dif), Math.abs(b.dea), Math.abs(b.macdHist)); });
+      const sy = (v) => zeroY - (v / maxAbs) * (subH2 * 0.38);
+      bars.forEach((b, i) => {
+        const y = sy(b.macdHist);
+        ctx.fillStyle = b.macdHist >= 0 ? "rgba(200,37,52,0.5)" : "rgba(7,123,82,0.5)";
+        ctx.fillRect(xOf(i) - cw / 2.2, Math.min(zeroY, y), Math.max(2, cw / 1.1), Math.abs(y - zeroY));
+      });
+      [[b => b.dif, "#1756a5"], [b => b.dea, "#d97706"]].forEach(([fn, col]) => {
+        ctx.strokeStyle = col; ctx.lineWidth = 1.2; ctx.beginPath();
+        bars.forEach((b, i) => { const x = xOf(i), y = sy(fn(b)); i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); });
+        ctx.stroke();
+      });
+      ctx.fillStyle = "#4c6075"; ctx.font = "10px Segoe UI";
+      ctx.fillText("MACD(12,26,9) · 副图自动分栏", padL + 3, macdTop + 11);
+    }
+
+    // X-axis dates
+    ctx.fillStyle = "#728599"; ctx.font = "10px Consolas, monospace";
+    for (let i = 0; i < bars.length; i += 15) {
+      ctx.fillText(bars[i].time.slice(5), xOf(i) - 18, H - 6);
+    }
+
+    // Crosshair & HUD
+    const hi = state.hoverBarIdx >= 0 ? state.hoverBarIdx : bars.length - 1;
+    const hb = bars[hi];
+    if (state.hoverBarIdx >= 0) {
+      const hx = xOf(hi);
+      ctx.save(); ctx.setLineDash([3, 3]); ctx.strokeStyle = "#94a3b8";
+      ctx.beginPath(); ctx.moveTo(hx, mainTop); ctx.lineTo(hx, H - padB); ctx.stroke();
+      ctx.restore();
+    }
+    const barSig = signals.find(s => s.idx === hi);
+    const sigHtml = barSig
+      ? `<span class="tag ${barSig.kind.includes("buy") ? "tag-buy" : "tag-sell"}">${barSig.routes.slice(0, 3).join(" · ")} (${barSig.dedup})</span>`
+      : "";
+    document.getElementById("ohlcvHud").innerHTML = `
+      <span class="mono" style="font-weight:700">${hb.time}</span>
+      <span><span class="k">开</span><span class="v mono">${fmtPx(hb.open, inst.decimals)}</span></span>
+      <span><span class="k">高</span><span class="v mono up">${fmtPx(hb.high, inst.decimals)}</span></span>
+      <span><span class="k">低</span><span class="v mono down">${fmtPx(hb.low, inst.decimals)}</span></span>
+      <span><span class="k">收</span><span class="v mono ${hb.close >= hb.open ? "up" : "down"}">${fmtPx(hb.close, inst.decimals)}</span></span>
+      ${hb.ma5 ? `<span style="color:#d97706" class="mono">MA5:${fmtPx(hb.ma5, inst.decimals)}</span>` : ""}
+      ${hb.bbi ? `<span style="color:#0e7490" class="mono">BBI:${fmtPx(hb.bbi, inst.decimals)}</span>` : ""}
+      ${sigHtml}
+    `;
+  }
+
+  function drawSavedShape(ctx, d, bars, xOf, yOf, inst) {
+    const x1 = xOf(d.p1.idx), y1 = yOf(d.p1.price);
+    const x2 = xOf(d.p2.idx), y2 = yOf(d.p2.price);
+
+    if (d.type === "measure") {
+      // Measure Box + Embedded Red/Green Volume Profile + Magenta POC + Cyan VAH/VAL
+      const left = Math.min(x1, x2), right = Math.max(x1, x2);
+      const top = Math.min(y1, y2), bot = Math.max(y1, y2);
+      const isUp = d.p2.price >= d.p1.price;
+      const w = Math.max(24, right - left), h = Math.max(20, bot - top);
+
+      ctx.save();
+      ctx.fillStyle = isUp ? "rgba(200, 37, 52, 0.07)" : "rgba(7, 123, 82, 0.07)";
+      ctx.strokeStyle = isUp ? "#c82534" : "#077b52"; ctx.lineWidth = 1.3;
+      ctx.fillRect(left, top, w, h);
+      ctx.strokeRect(left, top, w, h);
+
+      // Embedded Box VPVR aligned to right edge extending left
+      const iStart = Math.min(d.p1.idx, d.p2.idx), iEnd = Math.max(d.p1.idx, d.p2.idx);
+      const bins = 12;
+      const buyVol = new Array(bins).fill(0), sellVol = new Array(bins).fill(0);
+      const pLo = Math.min(d.p1.price, d.p2.price), pHi = Math.max(d.p1.price, d.p2.price);
+      for (let i = iStart; i <= iEnd; i++) {
+        const b = bars[i]; if (!b) continue;
+        const bi = Math.max(0, Math.min(bins - 1, Math.floor(((b.close - pLo) / Math.max(0.01, pHi - pLo)) * bins)));
+        if (b.close >= b.open) buyVol[bi] += b.volume; else sellVol[bi] += b.volume;
+      }
+      const totVol = buyVol.map((v, k) => v + sellVol[k]);
+      const maxBin = Math.max(...totVol, 1);
+      const pocIdx = totVol.indexOf(maxBin);
+      const bh = h / bins;
+      for (let bi = 0; bi < bins; bi++) {
+        const inVA = Math.abs(bi - pocIdx) <= 3;
+        const alpha = inVA ? 0.65 : 0.25;
+        const bw = (totVol[bi] / maxBin) * (w * 0.42);
+        const buyW = totVol[bi] ? (buyVol[bi] / totVol[bi]) * bw : 0;
+        const sellW = bw - buyW;
+        const yy = bot - (bi + 1) * bh;
+        ctx.fillStyle = `rgba(200, 37, 52, ${alpha})`;
+        ctx.fillRect(right - bw, yy + 1, buyW, Math.max(2, bh - 2));
+        ctx.fillStyle = `rgba(7, 123, 82, ${alpha})`;
+        ctx.fillRect(right - sellW, yy + 1, sellW, Math.max(2, bh - 2));
+      }
+      // Magenta POC & Cyan VAH/VAL
+      const pocY = bot - (pocIdx + 0.5) * bh;
+      const vahY = Math.max(top + 4, bot - (Math.min(bins - 1, pocIdx + 3) + 0.5) * bh);
+      const valY = Math.min(bot - 4, bot - (Math.max(0, pocIdx - 3) + 0.5) * bh);
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = "#c026d3"; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(left, pocY); ctx.lineTo(right, pocY); ctx.stroke();
+      ctx.strokeStyle = "#0891b2"; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(left, vahY); ctx.lineTo(right, vahY); ctx.moveTo(left, valY); ctx.lineTo(right, valY); ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Box Header Badge
+      const diff = d.p2.price - d.p1.price;
+      const pct = (diff / d.p1.price) * 100;
+      const pocPx = pLo + ((pocIdx + 0.5) / bins) * (pHi - pLo);
+      const txt = `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}% (${diff >= 0 ? "+" : ""}${fmtPx(diff, inst.decimals)}) · ${iEnd - iStart + 1}根 · POC ${fmtPx(pocPx, inst.decimals)}`;
+      ctx.font = "bold 10px Segoe UI";
+      const tw = ctx.measureText(txt).width + 10;
+      ctx.fillStyle = isUp ? "#c82534" : "#077b52";
+      ctx.fillRect(left, Math.max(38, top - 18), tw, 17);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(txt, left + 5, Math.max(38, top - 18) + 12);
+      ctx.restore();
+    } else if (d.type === "wave3" || d.type === "wave5") {
+      // Elliott Wave 5-wave or 3-wave dashed projection
+      const isUp = d.p2.price >= d.p1.price;
+      const col = isUp ? "#c82534" : "#0891b2";
+      const dx = x2 - x1, dy = y2 - y1;
+      const pts = d.type === "wave3"
+        ? [
+            [x1, y1, "(0)"],
+            [x1 + dx * 0.32, y1 + dy * 0.45, "(1)"],
+            [x1 + dx * 0.48, y1 + dy * 0.24, "(2)"],
+            [x2, y2, "(3)"],
+            [x2 + dx * 0.24, y2 - dy * 0.26, "(4) 预测"],
+            [x2 + dx * 0.52, y2 + dy * 0.34, "(5) 预测"]
+          ]
+        : [
+            [x1, y1, "(0)"],
+            [x1 + dx * 0.22, y1 + dy * 0.38, "(1)"],
+            [x1 + dx * 0.34, y1 + dy * 0.18, "(2)"],
+            [x1 + dx * 0.64, y1 + dy * 0.78, "(3)"],
+            [x1 + dx * 0.78, y1 + dy * 0.56, "(4)"],
+            [x2, y2, "(5)"]
+          ];
+
+      ctx.save();
+      ctx.strokeStyle = col; ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      const solidEnd = d.type === "wave3" ? 4 : 6;
+      for (let k = 0; k < solidEnd; k++) k === 0 ? ctx.moveTo(pts[k][0], pts[k][1]) : ctx.lineTo(pts[k][0], pts[k][1]);
+      ctx.stroke();
+
+      if (d.type === "wave3") {
+        ctx.setLineDash([5, 4]); ctx.strokeStyle = "rgba(107, 52, 154, 0.8)";
+        ctx.beginPath(); ctx.moveTo(pts[3][0], pts[3][1]); ctx.lineTo(pts[4][0], pts[4][1]); ctx.lineTo(pts[5][0], pts[5][1]); ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.font = "bold 10px Segoe UI";
+      pts.forEach((pt, k) => {
+        ctx.fillStyle = k >= 4 && d.type === "wave3" ? "#6b349a" : col;
+        ctx.beginPath(); ctx.arc(pt[0], pt[1], 3.2, 0, Math.PI * 2); ctx.fill();
+        ctx.fillText(pt[2], pt[0] - 8, pt[1] + (k % 2 === 1 ? -7 : 13));
+      });
+      ctx.restore();
+    } else if (d.type === "fib_retrace") {
+      const left = Math.min(x1, x2), right = Math.max(x1, x2);
+      ctx.save();
+      [0, 0.382, 0.5, 0.618, 1].forEach(lv => {
+        const py = y1 + (y2 - y1) * lv;
+        ctx.strokeStyle = lv === 0.618 ? "#d97706" : "#6b349a";
+        ctx.setLineDash([4, 3]); ctx.lineWidth = 1.1;
+        ctx.beginPath(); ctx.moveTo(left, py); ctx.lineTo(right, py); ctx.stroke();
+        ctx.fillStyle = "#6b349a"; ctx.font = "10px Consolas, monospace";
+        ctx.fillText(`Fib ${(lv * 100).toFixed(1)}%`, left + 4, py - 2);
+      });
+      ctx.restore();
+    } else {
+      // Trendline / Ray / HLine / Position fallback
+      ctx.save();
+      ctx.strokeStyle = "#1756a5"; ctx.lineWidth = 1.7;
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+      [[x1, y1], [x2, y2]].forEach(([px, py]) => {
+        ctx.fillStyle = "#ffffff"; ctx.strokeStyle = "#1756a5"; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.arc(px, py, 3.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      });
+      ctx.fillStyle = "#1756a5"; ctx.font = "bold 10px Segoe UI";
+      ctx.fillText(d.label, (x1 + x2) / 2 - 20, (y1 + y2) / 2 - 6);
+      ctx.restore();
+    }
+  }
+
+  /* ================= 6. CALL AUCTION WORKSPACE RENDERER ================= */
+  function renderAuctionWorkspace() {
+    const wrap = document.getElementById("auctionWorkspace");
+    const inst = getActiveInst();
+    if (state.uiState === "loading") {
+      wrap.innerHTML = `<div class="state-overlay"><div class="skel-bar" style="width:70%;height:24px"></div><div class="skel-bar" style="width:70%;height:220px"></div><div>正在请求 ${inst.auctionRoute} 集合竞价明细…</div></div>`;
+      return;
+    }
+    if (state.uiState === "empty") {
+      wrap.innerHTML = `
+        <div class="state-overlay">
+          <div style="font-size:15px;font-weight:700;color:var(--text)">暂无当日集合竞价数据</div>
+          <div style="font-size:12px;max-width:440px">已按旧路由请求 <code>${inst.auctionRoute}</code>（时段 ${inst.auctionWindow}），当前休市或该标的未返回竞价撮合记录。</div>
+          <button type="button" class="btn-sm primary" id="auctionBackKlineBtn">返回日 K 线视图</button>
+        </div>
+      `;
+      document.getElementById("auctionBackKlineBtn").onclick = () => { state.viewMode = "kline"; syncToolbarUI(); renderMainStage(); };
+      return;
+    }
+
+    const rows = getAuctionData(inst);
+    const last = rows[rows.length - 1];
+    const firstLocked = rows.find(r => r.locked) || rows[0];
+    const lockDelta = ((last.price - firstLocked.price) / firstLocked.price) * 100;
+    const cls = last.chgPct > 0 ? "up" : last.chgPct < 0 ? "down" : "flat";
+    const sortedRows = state.auctionReverse ? [...rows].reverse() : rows;
+
+    wrap.innerHTML = `
+      <div class="auction-kpi-strip">
+        <div class="kpi-tile">
+          <span class="kpi-lbl">竞价路由（自动按市场分流）</span>
+          <span class="kpi-val" style="font-size:12.5px;color:var(--accent)">${inst.auctionRoute}</span>
+          <span class="kpi-sub">时段 ${inst.auctionWindow} · ${state.uiState === "degraded" ? "竞价已结束(只读)" : "实时撮合"}</span>
+        </div>
+        <div class="kpi-tile">
+          <span class="kpi-lbl">最新撮合价</span>
+          <span class="kpi-val num ${cls}">${inst.currency}${fmtPx(last.price, inst.decimals)}</span>
+          <span class="kpi-sub num ${cls}">较昨收 ${fmtSignedPct(last.chgPct)}</span>
+        </div>
+        <div class="kpi-tile">
+          <span class="kpi-lbl">累计匹配量</span>
+          <span class="kpi-val num">${last.matched.toLocaleString()} <span style="font-size:11px;font-weight:500">${inst.market === "HK" ? "股" : "手"}</span></span>
+          <span class="kpi-sub">终盘撮合成交量估算</span>
+        </div>
+        <div class="kpi-tile">
+          <span class="kpi-lbl">未匹配量与方向</span>
+          <span class="kpi-val num ${last.flagDir === "buy" ? "up" : "down"}">${last.flag} ${last.unmatchedAbs.toLocaleString()}</span>
+          <span class="kpi-sub">${last.flagDir === "buy" ? "买方未匹配占优（红柱）" : "卖方未匹配占优（绿柱）"}</span>
+        </div>
+        <div class="kpi-tile">
+          <span class="kpi-lbl">不可撤单后变动 (09:20+)</span>
+          <span class="kpi-val num ${lockDelta >= 0 ? "up" : "down"}">${fmtSignedPct(lockDelta)}</span>
+          <span class="kpi-sub">抢筹/砸盘真实性观察</span>
+        </div>
+      </div>
+      <div class="auction-body">
+        <div class="card-box">
+          <div class="card-head">
+            <span>集合竞价撮合曲线 · 匹配量 / 未匹配压力双柱</span>
+            <span style="font-size:11px;font-weight:500;color:var(--text-muted)">灰底=可撤单区 · 浅蓝底=不可撤单区</span>
+          </div>
+          <div style="flex:1;min-height:0;position:relative" id="auctionCanvasHost">
+            <canvas id="auctionCanvas" style="width:100%;height:100%;display:block"></canvas>
+          </div>
+        </div>
+        <div class="card-box">
+          <div class="card-head">
+            <span>竞价逐笔明细 (${rows.length} 条)</span>
+            <button type="button" class="btn-sm" style="height:21px;font-size:11px" id="toggleAuctionOrderBtn">
+              ${state.auctionReverse ? "倒序（最新在前）↓" : "正序（时间升序）↑"}
+            </button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-tbl">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th class="tr">撮合价</th>
+                  <th class="tr">涨跌%</th>
+                  <th class="tr">匹配量</th>
+                  <th class="tr">未匹配</th>
+                  <th>标志</th>
+                </tr>
+              </thead>
+              <tbody id="auctionTbody">
+                ${sortedRows.map(r => `
+                  <tr data-aidx="${r.idx}" class="${r.idx === state.hoverAuctionIdx ? "row-highlight" : ""}">
+                    <td class="mono">${r.time}${r.locked ? ' <span style="color:#1756a5;font-size:10px">锁</span>' : ""}</td>
+                    <td class="tr mono ${r.chgPct >= 0 ? "up" : "down"}">${fmtPx(r.price, inst.decimals)}</td>
+                    <td class="tr mono ${r.chgPct >= 0 ? "up" : "down"}">${fmtSignedPct(r.chgPct)}</td>
+                    <td class="tr mono">${r.matched.toLocaleString()}</td>
+                    <td class="tr mono ${r.flagDir === "buy" ? "up" : "down"}">${r.unmatchedAbs.toLocaleString()}</td>
+                    <td><span class="tag ${r.flagDir === "buy" ? "tag-buy" : "tag-sell"}">${r.flag}</span></td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById("toggleAuctionOrderBtn").onclick = () => {
+      state.auctionReverse = !state.auctionReverse;
+      renderAuctionWorkspace();
+    };
+    document.getElementById("auctionTbody").onmouseover = (e) => {
+      const tr = e.target.closest("tr[data-aidx]");
+      if (!tr) return;
+      state.hoverAuctionIdx = Number(tr.dataset.aidx);
+      drawAuctionCanvas(inst, rows);
+    };
+    requestAnimationFrame(() => drawAuctionCanvas(inst, rows));
+  }
+
+  function drawAuctionCanvas(inst, rows) {
+    const host = document.getElementById("auctionCanvasHost");
+    const cvs = document.getElementById("auctionCanvas");
+    if (!host || !cvs) return;
+    const rect = host.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 40) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    cvs.width = Math.round(rect.width * dpr);
+    cvs.height = Math.round(rect.height * dpr);
+    const ctx = cvs.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const W = rect.width, H = rect.height;
+    const padL = 14, padR = 56, padT = 18, padB = 22;
+    const plotW = W - padL - padR;
+    const topH = Math.round((H - padT - padB) * 0.56);
+    const botTop = padT + topH + 14;
+    const botH = H - botTop - padB;
+
+    const prices = rows.map(r => r.price).concat([inst.prevClose]);
+    let minP = Math.min(...prices), maxP = Math.max(...prices);
+    const padP = Math.max(0.02, (maxP - minP) * 0.2);
+    minP -= padP; maxP += padP;
+    const maxV = Math.max(...rows.map(r => Math.max(r.matched, r.unmatchedAbs)), 1);
+
+    const xOf = (i) => padL + (i / Math.max(1, rows.length - 1)) * plotW;
+    const yOf = (p) => padT + ((maxP - p) / (maxP - minP)) * topH;
+
+    // Withdrawable vs Locked background zones
+    const lockIdx = rows.findIndex(r => r.locked);
+    const lockX = lockIdx >= 0 ? xOf(lockIdx) : padL + plotW * 0.5;
+    ctx.fillStyle = "rgba(100, 116, 139, 0.06)";
+    ctx.fillRect(padL, padT, lockX - padL, topH);
+    ctx.fillStyle = "rgba(23, 86, 165, 0.06)";
+    ctx.fillRect(lockX, padT, padL + plotW - lockX, topH);
+
+    // 09:20 lock vertical divider
+    ctx.save(); ctx.setLineDash([4, 3]); ctx.strokeStyle = "#1756a5"; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(lockX, padT); ctx.lineTo(lockX, H - padB); ctx.stroke(); ctx.restore();
+    ctx.fillStyle = "#1756a5"; ctx.font = "bold 10px Segoe UI";
+    ctx.fillText(inst.market === "HK" ? "09:15 不可撤单" : "09:20 不可撤单", lockX + 4, padT + 12);
+
+    // PrevClose dashed reference
+    const prevY = yOf(inst.prevClose);
+    ctx.save(); ctx.setLineDash([3, 3]); ctx.strokeStyle = "#94a3b8";
+    ctx.beginPath(); ctx.moveTo(padL, prevY); ctx.lineTo(W - padR, prevY); ctx.stroke(); ctx.restore();
+    ctx.fillStyle = "#64748b"; ctx.font = "10px Consolas, monospace";
+    ctx.fillText(fmtPx(inst.prevClose, inst.decimals), W - padR + 5, prevY + 3);
+
+    // Match price curve
+    ctx.strokeStyle = "#1756a5"; ctx.lineWidth = 2;
+    ctx.beginPath();
+    rows.forEach((r, i) => { const x = xOf(i), y = yOf(r.price); i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); });
+    ctx.stroke();
+
+    // Bottom matched (slate blue) + unmatched (red buy / green sell) bars
+    const bw = Math.max(4, (plotW / rows.length) * 0.42);
+    const midY = botTop + botH * 0.55;
+    ctx.strokeStyle = "#e2e8f0";
+    ctx.beginPath(); ctx.moveTo(padL, midY); ctx.lineTo(W - padR, midY); ctx.stroke();
+    rows.forEach((r, i) => {
+      const x = xOf(i);
+      const mh = (r.matched / maxV) * (botH * 0.5);
+      ctx.fillStyle = "rgba(23, 86, 165, 0.55)";
+      ctx.fillRect(x - bw / 2, midY - mh, bw, mh);
+      const uh = (r.unmatchedAbs / maxV) * (botH * 0.42);
+      ctx.fillStyle = r.flagDir === "buy" ? "rgba(200, 37, 52, 0.78)" : "rgba(7, 123, 82, 0.78)";
+      ctx.fillRect(x - bw / 2, midY + 1, bw, uh);
+    });
+    ctx.fillStyle = "#64748b"; ctx.font = "10px Segoe UI";
+    ctx.fillText("上：匹配量 / 下：未匹配(红买余·绿卖余)", padL + 3, botTop + 8);
+
+    // Hover highlight
+    if (state.hoverAuctionIdx >= 0 && rows[state.hoverAuctionIdx]) {
+      const r = rows[state.hoverAuctionIdx];
+      const hx = xOf(r.idx), hy = yOf(r.price);
+      ctx.save(); ctx.strokeStyle = "#d97706"; ctx.setLineDash([3, 2]);
+      ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, H - padB); ctx.stroke(); ctx.restore();
+      ctx.fillStyle = "#d97706"; ctx.beginPath(); ctx.arc(hx, hy, 4.5, 0, Math.PI * 2); ctx.fill();
+    }
+    // X-axis times
+    ctx.fillStyle = "#728599"; ctx.font = "10px Consolas, monospace";
+    [0, Math.floor(rows.length / 2), rows.length - 1].forEach(idx => {
+      ctx.fillText(rows[idx].time, xOf(idx) - 20, H - 6);
+    });
+  }
+  /* ================= 7. SIGNAL MONITOR SLIDE-OVER DRAWER ================= */
+  function openMonitorDrawer(tab) {
+    if (tab) state.drawerTab = tab;
+    state.monitorOpen = true;
+    state.unreadSignals = 0; // Opening drawer clears unread badge per legacy spec
+    updateHeaderBadges();
+    document.getElementById("monitorDrawerBackdrop").classList.add("open");
+    renderDrawerTabs();
+    renderDrawerBody();
+  }
+  function closeMonitorDrawer() {
+    state.monitorOpen = false;
+    document.getElementById("monitorDrawerBackdrop").classList.remove("open");
+  }
+  function renderDrawerTabs() {
+    document.querySelectorAll("#drawerTabs .drawer-tab").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.dtab === state.drawerTab);
+    });
+    document.getElementById("dtabPoolCnt").textContent = `${state.monitorPool.length}/50`;
+    document.getElementById("dtabLedgerCnt").textContent = state.ledgerRows.length;
+    const badge = document.getElementById("drawerEngineBadge");
+    if (state.uiState === "empty" || !state.monitorConfig.enabled) {
+      badge.textContent = "后台监控已暂停";
+      badge.style.background = "rgba(148,163,184,0.22)";
+      badge.style.color = "#cbd5e1";
+    } else if (state.uiState === "degraded") {
+      badge.textContent = "休市待机（不取数）";
+      badge.style.background = "rgba(217,119,6,0.25)";
+      badge.style.color = "#fde68a";
+    } else {
+      badge.textContent = `后台 ${state.monitorConfig.intervalSec}s 轮询运行中`;
+      badge.style.background = "rgba(16,185,129,0.2)";
+      badge.style.color = "#a7f3d0";
+    }
+  }
+
+  function renderDrawerBody() {
+    const body = document.getElementById("drawerBody");
+    const cfg = state.monitorConfig;
+    if (state.drawerTab === "pool") {
+      if (state.uiState === "empty") {
+        body.innerHTML = `
+          <div class="card-box" style="padding:28px 18px;text-align:center;gap:10px;align-items:center">
+            <div style="font-size:15px;font-weight:700">独立信号监控池尚未开启</div>
+            <div style="font-size:12px;color:var(--text-secondary);max-width:440px">
+              监控池与自选股完全解耦（最多 50 只），支持全市场代码/名称/拼音搜索添加，并为每只标的勾选多个周期独立扫描（1m~周K，自动排除根数不足的月/季/年K）。
+            </div>
+            <button type="button" class="btn-sm primary" id="emptyStartMonitorBtn">开启后台 60s 信号监控并加载示例池</button>
+          </div>
+        `;
+        document.getElementById("emptyStartMonitorBtn").onclick = () => {
+          state.uiState = "live";
+          cfg.enabled = true;
+          syncStateButtons();
+          renderAll();
+        };
+        return;
+      }
+
+      const sensThresh = cfg.defaultPeriod === "day"
+        ? { sensitive: "灵敏 (5/19)", standard: "标准 (8/19)", strict: "严格 (9/19)" }
+        : { sensitive: "灵敏 (4/15)", standard: "标准 (6/15)", strict: "严格 (7/15)" };
+
+      body.innerHTML = `
+        <!-- Top Master Switch & Rotation Progress -->
+        <div class="card-box">
+          <div class="card-head">
+            <div style="display:flex;align-items:center;gap:10px">
+              <div class="switch ${cfg.enabled ? "on" : ""}" id="monMasterSwitch">
+                <span class="switch-track"></span>
+                <span>后台信号监控总开关</span>
+              </div>
+              <span class="tag ${cfg.enabled ? "tag-ok" : "tag-warn"}">${cfg.enabled ? "Rust 侧 60s 节拍 · 最小化/托盘照常" : "已关闭"}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;font-size:11.5px;font-weight:500">
+              <button type="button" class="btn-sm ${cfg.soundEnabled ? "active" : ""}" id="monSoundBtn">${cfg.soundEnabled ? "🔊 提示音: 开" : "🔇 提示音: 关"}</button>
+              <button type="button" class="btn-sm ${cfg.voiceEnabled && cfg.soundEnabled ? "active" : ""}" id="monVoiceBtn" ${cfg.soundEnabled ? "" : "disabled"}>🗣 语音念股名: ${cfg.voiceEnabled ? "开" : "关"}</button>
+            </div>
+          </div>
+          <div style="padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11.5px;color:var(--text-secondary)">
+            <span>本轮轮转覆盖：<strong class="mono" style="color:var(--text)">9 / 9 任务</strong>（6只标的 × 独立周期） · 下次扫描 <strong class="mono">42s</strong></span>
+            <span class="tag tag-info">仅消费匹配复权口径序列</span>
+          </div>
+        </div>
+
+        <!-- Independent Monitor Pool Card -->
+        <div class="card-box">
+          <div class="card-head">
+            <span>独立监控池（${state.monitorPool.length} / 50 · 与自选解耦）</span>
+            <div style="display:flex;align-items:center;gap:6px">
+              <select class="tool-select" id="poolQuickAddSelect" style="height:23px;font-size:11px">
+                <option value="">+ 全市场搜索添加标的…</option>
+                <option value="SH:stock:601318|601318.SH|中国平安|SH|保险 · 金融">601318.SH 中国平安（非自选）</option>
+                <option value="SZ:stock:002594|002594.SZ|比亚迪|SZ|新能源车 · 智驾">002594.SZ 比亚迪（非自选）</option>
+                <option value="US:stock:AAPL|AAPL.US|苹果|US|消费科技">AAPL.US 苹果（美股）</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap" style="max-height:220px">
+            <table class="data-tbl">
+              <thead>
+                <tr>
+                  <th>标的（点击看K线）</th>
+                  <th>独立周期（留空=继承默认 ${PERIOD_CN[cfg.defaultPeriod]}）</th>
+                  <th>最近扫描态</th>
+                  <th class="tr">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${state.monitorPool.map((item, idx) => `
+                  <tr>
+                    <td>
+                      <button type="button" style="font-weight:700;color:var(--accent)" data-jump-key="${item.key}" data-jump-period="${item.periods[0] || cfg.defaultPeriod}">${item.name}</button>
+                      <span class="mono" style="font-size:10.5px;color:var(--text-muted);margin-left:3px">${item.code}</span>
+                      ${item.inWatchlist ? "" : '<span class="tag" style="margin-left:4px;font-size:9.5px">非自选</span>'}
+                      ${item.adjWarn && state.uiState === "degraded" ? '<div style="font-size:10px;color:var(--warn-text)">⚠ MAC Ex 不支持前复权，已拒收降级序列</div>' : ""}
+                    </td>
+                    <td>
+                      <div class="period-pills">
+                        ${POOL_PERIODS.map(p => `
+                          <button type="button" class="p-pill ${item.periods.includes(p) ? "on" : ""}" data-pool-idx="${idx}" data-pool-p="${p}">${PERIOD_CN[p]}</button>
+                        `).join("")}
+                      </div>
+                    </td>
+                    <td style="font-size:11px;color:var(--text-secondary)">${item.status}</td>
+                    <td class="tr">
+                      <button type="button" class="btn-sm danger" style="height:20px;padding:0 6px;font-size:10.5px" data-rm-pool="${idx}">移除</button>
+                    </td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Detection Parameters & 15-Route Combination Matrix -->
+        <div class="card-box">
+          <div class="card-head">
+            <span>检测参数 · 15+4 路指标组合矩阵</span>
+            <span style="font-size:10.5px;font-weight:500;color:var(--text-muted)">修改配置自动重建基线，不补播历史信号</span>
+          </div>
+          <div style="padding:10px;display:flex;flex-direction:column;gap:9px">
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+              <div style="display:flex;align-items:center;gap:6px">
+                <span style="font-size:11.5px;font-weight:600">默认周期</span>
+                <div class="sim-seg" id="cfgDefPeriodSeg">
+                  ${POOL_PERIODS.map(p => `<button type="button" class="${cfg.defaultPeriod === p ? "active" : ""}" data-dp="${p}">${PERIOD_CN[p]}</button>`).join("")}
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px">
+                <span style="font-size:11.5px;font-weight:600">信号族</span>
+                <button type="button" class="btn-sm ${cfg.enableBuySell ? "active" : ""}" id="cfgBuySellToggle">✓ 买卖点共振</button>
+                <button type="button" class="btn-sm ${cfg.enableTema ? "active" : ""}" id="cfgTemaToggle">✓ TEMA转折(T确)</button>
+              </div>
+            </div>
+
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+              <div style="display:flex;align-items:center;gap:6px">
+                <span style="font-size:11.5px;font-weight:600">灵敏度</span>
+                <div class="sim-seg" id="cfgSensSeg">
+                  ${["sensitive", "standard", "strict"].map(s => `<button type="button" class="${cfg.sensitivity === s ? "active" : ""}" data-cs="${s}">${sensThresh[s]}</button>`).join("")}
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px">
+                <span style="font-size:11.5px;font-weight:600">触发模式</span>
+                <div class="sim-seg" id="cfgModeSeg">
+                  <button type="button" class="${cfg.scoreMode === "score" ? "active" : ""}" data-cm="score" title="滚动窗口共振分数与分组达标">score 共振分</button>
+                  <button type="button" class="${cfg.scoreMode === "any" ? "active" : ""}" data-cm="any" title="自选路由中任一路命中即触发">any 任一</button>
+                  <button type="button" class="${cfg.scoreMode === "all" ? "active" : ""}" data-cm="all" title="滚动窗口内全部自选路由齐备">all 全齐备</button>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px;font-size:11px">
+                <span style="color:var(--text-secondary)">自选参与路由（当前：<strong>${cfg.selectedRoutes.size ? `已选 ${cfg.selectedRoutes.size} 路` : "全部 15 路参与，日K自动含 4 路扩展共 19 路"}</strong>）</span>
+                ${cfg.selectedRoutes.size ? `<button type="button" style="color:var(--accent);font-weight:600" id="clearRoutesBtn">清空（恢复全部）</button>` : `<span style="color:var(--text-muted)">留空 = 全路参与</span>`}
+              </div>
+              <div class="route-groups">
+                ${SIGNAL_ROUTE_GROUPS.map(g => `
+                  <div class="route-group-box">
+                    <div class="route-group-title">${g.group}</div>
+                    ${g.routes.map(r => `
+                      <button type="button" class="route-btn ${cfg.selectedRoutes.has(r.id) ? "selected" : ""}" data-route="${r.id}">${r.label}</button>
+                    `).join("")}
+                  </div>
+                `).join("")}
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      // Bind pool tab controls
+      document.getElementById("monMasterSwitch").onclick = () => { cfg.enabled = !cfg.enabled; updateHeaderBadges(); renderDrawerTabs(); renderDrawerBody(); };
+      document.getElementById("monSoundBtn").onclick = () => { cfg.soundEnabled = !cfg.soundEnabled; renderDrawerBody(); };
+      document.getElementById("monVoiceBtn").onclick = () => { cfg.voiceEnabled = !cfg.voiceEnabled; renderDrawerBody(); };
+      document.getElementById("poolQuickAddSelect").onchange = (e) => {
+        if (!e.target.value) return;
+        const [key, code, name, market, board] = e.target.value.split("|");
+        if (!state.monitorPool.some(p => p.key === key)) {
+          state.monitorPool.unshift({ key, code, name, market, board, periods: [], status: "刚刚加入 · 继承默认周期", inWatchlist: false, adjWarn: false });
+          renderDrawerTabs(); renderDrawerBody(); renderQuotePanel(); updateHeaderBadges();
+        }
+      };
+      body.querySelectorAll("[data-pool-idx]").forEach(btn => {
+        btn.onclick = () => {
+          const item = state.monitorPool[Number(btn.dataset.poolIdx)];
+          const p = btn.dataset.poolP;
+          const pos = item.periods.indexOf(p);
+          if (pos >= 0) item.periods.splice(pos, 1); else item.periods.push(p);
+          item.status = item.periods.length ? `独立监控 ${item.periods.map(x => PERIOD_CN[x]).join("+")}` : `继承默认(${PERIOD_CN[cfg.defaultPeriod]})`;
+          renderDrawerBody();
+        };
+      });
+      body.querySelectorAll("[data-rm-pool]").forEach(btn => {
+        btn.onclick = () => {
+          state.monitorPool.splice(Number(btn.dataset.rmPool), 1);
+          renderDrawerTabs(); renderDrawerBody(); renderQuotePanel(); updateHeaderBadges();
+        };
+      });
+      body.querySelectorAll("[data-jump-key]").forEach(btn => {
+        btn.onclick = () => jumpToInstrumentSignal(btn.dataset.jumpKey, btn.dataset.jumpPeriod, 88, `已从监控池切换至 ${btn.textContent}（${PERIOD_CN[btn.dataset.jumpPeriod] || btn.dataset.jumpPeriod}）`);
+      });
+      document.getElementById("cfgDefPeriodSeg").onclick = (e) => {
+        const b = e.target.closest("button[data-dp]"); if (!b) return;
+        cfg.defaultPeriod = b.dataset.dp; renderDrawerBody();
+      };
+      document.getElementById("cfgBuySellToggle").onclick = () => { cfg.enableBuySell = !cfg.enableBuySell; renderDrawerBody(); };
+      document.getElementById("cfgTemaToggle").onclick = () => { cfg.enableTema = !cfg.enableTema; renderDrawerBody(); };
+      document.getElementById("cfgSensSeg").onclick = (e) => {
+        const b = e.target.closest("button[data-cs]"); if (!b) return;
+        cfg.sensitivity = b.dataset.cs; state.buySellSensitivity = b.dataset.cs;
+        renderDrawerBody(); renderIndicatorRail();
+      };
+      document.getElementById("cfgModeSeg").onclick = (e) => {
+        const b = e.target.closest("button[data-cm]"); if (!b) return;
+        cfg.scoreMode = b.dataset.cm; renderDrawerBody();
+      };
+      body.querySelectorAll("[data-route]").forEach(btn => {
+        btn.onclick = () => {
+          const id = btn.dataset.route;
+          if (cfg.selectedRoutes.has(id)) cfg.selectedRoutes.delete(id); else cfg.selectedRoutes.add(id);
+          renderDrawerBody();
+        };
+      });
+      const clr = document.getElementById("clearRoutesBtn");
+      if (clr) clr.onclick = () => { cfg.selectedRoutes.clear(); renderDrawerBody(); };
+
+    } else if (state.drawerTab === "ledger") {
+      const f = state.ledgerFilter;
+      const filtered = state.ledgerRows.filter(r => {
+        if (f.dir !== "all" && r.type !== f.dir) return false;
+        if (f.kw && !`${r.code} ${r.name}`.toLowerCase().includes(f.kw.toLowerCase())) return false;
+        if (f.boardKw && !r.board.toLowerCase().includes(f.boardKw.toLowerCase())) return false;
+        return true;
+      });
+      body.innerHTML = `
+        <div class="card-box" style="padding:9px 10px;gap:8px">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <input type="text" id="ledgerKwInput" value="${f.kw}" placeholder="代码 / 名称筛选" style="height:26px;padding:0 8px;border:1px solid var(--border);border-radius:4px;font-size:11.5px;width:130px" />
+            <input type="text" id="ledgerBoardInput" value="${f.boardKw}" placeholder="行业 / 概念即时过滤" style="height:26px;padding:0 8px;border:1px solid var(--border);border-radius:4px;font-size:11.5px;width:140px" />
+            <select id="ledgerDirSelect" class="tool-select" style="height:26px">
+              <option value="all" ${f.dir === "all" ? "selected" : ""}>全部方向</option>
+              <option value="buy" ${f.dir === "buy" ? "selected" : ""}>买点</option>
+              <option value="sell" ${f.dir === "sell" ? "selected" : ""}>卖点</option>
+              <option value="tema_buy" ${f.dir === "tema_buy" ? "selected" : ""}>T确买</option>
+              <option value="tema_sell" ${f.dir === "tema_sell" ? "selected" : ""}>T确卖</option>
+            </select>
+            <span class="tag tag-info" title="跨天常驻未改筛选时自动滚动至当前自然日，新信号实时并入首页">🕒 ${f.dateRange}</span>
+            <button type="button" class="btn-sm" id="ledgerResetBtn">重置</button>
+          </div>
+          <div style="font-size:11px;color:var(--text-muted);display:flex;justify-content:space-between">
+            <span>SQLite 持久化 · 时间按<strong>触发墙钟时间</strong>统一口径 · 共命中 ${filtered.length} 条</span>
+            <span>点击「看K线 ↗」直接切换标的/周期并高亮箭头</span>
+          </div>
+        </div>
+        <div class="card-box" style="flex:1">
+          <div class="table-wrap">
+            <table class="data-tbl">
+              <thead>
+                <tr>
+                  <th>类型</th>
+                  <th>标的</th>
+                  <th>板块 / 概念</th>
+                  <th>周期</th>
+                  <th>触发时间 (CST)</th>
+                  <th class="tr">信号价</th>
+                  <th>强度 / 模式</th>
+                  <th>去重与推送</th>
+                  <th class="tr">核对</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${filtered.map(r => {
+                  const tCls = r.type === "buy" ? "tag-buy" : r.type === "sell" ? "tag-sell" : r.type === "tema_buy" ? "tag-tema-buy" : "tag-tema-sell";
+                  return `
+                    <tr>
+                      <td><span class="tag ${tCls}">${r.typeLabel}</span></td>
+                      <td><strong>${r.name}</strong> <span class="mono" style="font-size:10.5px;color:var(--text-muted)">${r.code}</span></td>
+                      <td style="font-size:11px;color:var(--text-secondary)">${r.board}</td>
+                      <td><span class="tag">${PERIOD_CN[r.period] || r.period}</span></td>
+                      <td class="mono" style="font-size:11px">${r.triggerTime.slice(5)}</td>
+                      <td class="tr mono" style="font-weight:600">${fmtPx(r.price, r.decimals)}</td>
+                      <td class="mono" style="font-size:11px">${r.scoreText}</td>
+                      <td><span class="tag ${r.dedup.includes("抢占") ? "tag-purple" : "tag-ok"}">${r.dedup}</span></td>
+                      <td class="tr"><button type="button" class="btn-sm active" style="height:21px;font-size:10.5px" data-ledger-jump="${r.id}">看K线 ↗</button></td>
+                    </tr>
+                  `;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+      document.getElementById("ledgerKwInput").oninput = (e) => { f.kw = e.target.value; renderDrawerBody(); };
+      document.getElementById("ledgerBoardInput").oninput = (e) => { f.boardKw = e.target.value; renderDrawerBody(); };
+      document.getElementById("ledgerDirSelect").onchange = (e) => { f.dir = e.target.value; renderDrawerBody(); };
+      document.getElementById("ledgerResetBtn").onclick = () => { f.kw = ""; f.boardKw = ""; f.dir = "all"; renderDrawerBody(); };
+      body.querySelectorAll("[data-ledger-jump]").forEach(btn => {
+        btn.onclick = () => {
+          const row = state.ledgerRows.find(x => x.id === btn.dataset.ledgerJump);
+          if (!row) return;
+          const targetKey = INSTRUMENTS.some(i => i.key === row.key) ? row.key : "SZ:stock:002241";
+          jumpToInstrumentSignal(targetKey, row.period, row.barIdx, `已定位至 ${row.name}（${row.code}）${PERIOD_CN[row.period]} · ${row.barTime} ${row.typeLabel} ${row.scoreText}`);
+        };
+      });
+
+    } else if (state.drawerTab === "stats") {
+      const sd = state.statsData[state.statsRange] || state.statsData["10d"];
+      body.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+          <div class="sim-seg" id="statsRangeSeg">
+            ${[["1d", "今日"], ["5d", "近5日"], ["10d", "近10日"], ["20d", "近20日"]].map(([v, l]) => `
+              <button type="button" class="${state.statsRange === v ? "active" : ""}" data-sr="${v}">${l}</button>
+            `).join("")}
+          </div>
+          <span class="tag tag-warn">信号回测值 · 买点收盘开仓/卖点收盘平仓 · TEMA 不计入 · 平仓最多回看120天</span>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px">
+          <div class="kpi-tile">
+            <span class="kpi-lbl">累计信号收益</span>
+            <span class="kpi-val up num">${sd.ret}</span>
+            <span class="kpi-sub">逐笔收益率之和（未计佣金）</span>
+          </div>
+          <div class="kpi-tile">
+            <span class="kpi-lbl">配对胜率</span>
+            <span class="kpi-val num" style="color:var(--accent)">${sd.win}</span>
+            <span class="kpi-sub">盈利 / 已平仓：${sd.winSub}</span>
+          </div>
+          <div class="kpi-tile">
+            <span class="kpi-lbl">已平仓笔数</span>
+            <span class="kpi-val num">${sd.trades} 笔</span>
+            <span class="kpi-sub">同标的同周期独立成笔</span>
+          </div>
+          <div class="kpi-tile">
+            <span class="kpi-lbl">持仓中（未平仓）</span>
+            <span class="kpi-val num" style="color:var(--warn-text)">${sd.open} 笔</span>
+            <span class="kpi-sub">单独计数，不计入胜率</span>
+          </div>
+        </div>
+        <div class="card-box" style="flex:1">
+          <div class="card-head">
+            <span>按标的汇总明细（按收益率降序）</span>
+            <span style="font-size:11px;font-weight:500;color:var(--text-muted)">点击名称回看 K 线核对信号</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-tbl">
+              <thead>
+                <tr>
+                  <th>标的</th>
+                  <th>涉及周期</th>
+                  <th class="tr">已平仓笔数</th>
+                  <th class="tr">胜率</th>
+                  <th class="tr">累计收益率</th>
+                  <th class="tr">持仓中</th>
+                  <th class="tr">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${sd.rows.map(r => `
+                  <tr>
+                    <td><strong>${r.name}</strong> <span class="mono" style="font-size:10.5px;color:var(--text-muted)">${r.code}</span></td>
+                    <td><span class="tag">${r.periods}</span></td>
+                    <td class="tr mono">${r.trades}</td>
+                    <td class="tr mono">${r.winRate}</td>
+                    <td class="tr mono ${r.up === true ? "up" : r.up === false ? "down" : "flat"}" style="font-weight:700">${r.ret}</td>
+                    <td class="tr mono">${r.open}</td>
+                    <td class="tr"><button type="button" class="btn-sm" style="height:21px;font-size:10.5px" data-stat-jump="${r.key}">看K线 ↗</button></td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+      document.getElementById("statsRangeSeg").onclick = (e) => {
+        const b = e.target.closest("button[data-sr]"); if (!b) return;
+        state.statsRange = b.dataset.sr; renderDrawerBody();
+      };
+      body.querySelectorAll("[data-stat-jump]").forEach(btn => {
+        btn.onclick = () => {
+          const targetKey = INSTRUMENTS.some(i => i.key === btn.dataset.statJump) ? btn.dataset.statJump : "SZ:stock:002241";
+          jumpToInstrumentSignal(targetKey, "day", 88, "已从信号收益统计切回 K 线核对买卖配对位置");
+        };
+      });
+
+    } else if (state.drawerTab === "notify") {
+      const ch = cfg.channels;
+      body.innerHTML = `
+        <div class="card-box">
+          <div class="card-head">
+            <span>本地系统通知与提示音</span>
+            <button type="button" class="btn-sm active" id="testLocalNotifyBtn">🔔 发送本地测试通知</button>
+          </div>
+          <div style="padding:10px;display:flex;flex-direction:column;gap:8px;font-size:12px">
+            <div style="display:flex;align-items:center;justify-content:space-between">
+              <div class="switch ${ch.system ? "on" : ""}" id="chSysSwitch"><span class="switch-track"></span><span>Windows 原生通知 + 应用内合并横幅</span></div>
+              <span class="tag tag-ok">单轮多只合并推送 · 点击唤醒定位</span>
+            </div>
+            <div style="font-size:11.5px;color:var(--text-secondary)">
+              同一根 K 线、同一周期、同一类型信号与 K 线图表共享<strong>抢占式去重</strong>；开启语音后先播短音再由系统语音播报「股票名称 + 方向」。
+            </div>
+          </div>
+        </div>
+
+        <div class="card-box">
+          <div class="card-head">
+            <span>单向 Webhook 远程推送（飞书 / 钉钉）</span>
+            <span style="font-size:11px;font-weight:500;color:var(--text-muted)">默认 @所有人，无权限自动降级去 @ 重发</span>
+          </div>
+          <div style="padding:10px;display:flex;flex-direction:column;gap:10px;font-size:12px">
+            <div style="display:flex;flex-direction:column;gap:5px;padding-bottom:9px;border-bottom:1px solid var(--border-soft)">
+              <div style="display:flex;align-items:center;justify-content:space-between">
+                <div class="switch ${ch.feishu ? "on" : ""}" id="chFsSwitch"><span class="switch-track"></span><strong>飞书自定义机器人推送</strong></div>
+                <button type="button" class="btn-sm" id="testFsBtn">发送测试通知（用当前输入）</button>
+              </div>
+              <input type="text" value="${ch.feishuUrl}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." style="height:28px;padding:0 8px;border:1px solid var(--border);border-radius:4px;font-size:11.5px" />
+              <input type="password" value="${ch.feishuSecret}" placeholder="飞书签名校验 Secret（可选）" style="height:28px;padding:0 8px;border:1px solid var(--border);border-radius:4px;font-size:11.5px" />
+            </div>
+            <div style="display:flex;flex-direction:column;gap:5px">
+              <div style="display:flex;align-items:center;justify-content:space-between">
+                <div class="switch ${ch.dingtalk ? "on" : ""}" id="chDtSwitch"><span class="switch-track"></span><strong>钉钉自定义机器人推送</strong></div>
+                <button type="button" class="btn-sm" id="testDtBtn">发送测试通知</button>
+              </div>
+              <input type="text" value="${ch.dingtalkUrl}" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." style="height:28px;padding:0 8px;border:1px solid var(--border);border-radius:4px;font-size:11.5px" />
+            </div>
+            <div id="webhookTestFeedback" style="font-size:11.5px;color:var(--ok-text);display:none"></div>
+          </div>
+        </div>
+
+        <div class="card-box">
+          <div class="card-head">
+            <span>系统托盘与后台运行联调</span>
+            <button type="button" class="btn-sm primary" id="openTraySimFromDrawerBtn">🖥 模拟隐藏至托盘 & 通知回跳</button>
+          </div>
+          <div style="padding:10px;font-size:12px;color:var(--text-secondary);line-height:1.6">
+            • 点击窗口关闭（×）弹出三路后台任务确认框（信号监控池 + 价位预警 + 通达信异动）。<br/>
+            • 隐藏至托盘后，Rust 后台线程继续按 60s 节拍扫描监控池，托盘 Tooltip 实时汇总启用数与未读数；点击 Windows 系统通知直接唤醒并跳转至目标标的对应周期的信号箭头。
+          </div>
+        </div>
+      `;
+      document.getElementById("chSysSwitch").onclick = () => { ch.system = !ch.system; renderDrawerBody(); };
+      document.getElementById("chFsSwitch").onclick = () => { ch.feishu = !ch.feishu; renderDrawerBody(); };
+      document.getElementById("chDtSwitch").onclick = () => { ch.dingtalk = !ch.dingtalk; renderDrawerBody(); };
+      document.getElementById("testLocalNotifyBtn").onclick = () => triggerInAppSignalToast();
+      document.getElementById("testFsBtn").onclick = () => {
+        const fb = document.getElementById("webhookTestFeedback");
+        fb.style.display = "block";
+        fb.textContent = "✓ 已使用当前填写的飞书 Webhook 与签名 Secret 发送测试卡片（模拟成功）。";
+      };
+      document.getElementById("testDtBtn").onclick = () => {
+        const fb = document.getElementById("webhookTestFeedback");
+        fb.style.display = "block";
+        fb.style.color = "var(--warn-text)";
+        fb.textContent = "⚠ 请先填写钉钉机器人 Webhook 地址后再测试（不会误发旧保存地址）。";
+      };
+      document.getElementById("openTraySimFromDrawerBtn").onclick = () => {
+        closeMonitorDrawer();
+        document.getElementById("closeModalBackdrop").classList.add("open");
+      };
+    }
+  }
+
+  /* ================= 8. JUMP-TO-SIGNAL, NOTIFICATIONS & UI SYNC ================= */
+  function jumpToInstrumentSignal(key, period, barIdx, desc) {
+    state.activeKey = key;
+    state.viewMode = "kline";
+    state.period = period === "1m" ? "5m" : period;
+    state.highlightSignalIdx = barIdx;
+    state.indicators.add("BUYSELL");
+    state.indicators.add("TEMATURN");
+    closeMonitorDrawer();
+    document.getElementById("trayDesktopOverlay").classList.remove("open");
+    document.getElementById("signalToast").classList.remove("open");
+    const banner = document.getElementById("jumpBanner");
+    document.getElementById("jumpBannerText").textContent = desc;
+    banner.classList.add("visible");
+    renderAll();
+  }
+
+  function triggerInAppSignalToast() {
+    const toast = document.getElementById("signalToast");
+    const body = document.getElementById("signalToastBody");
+    body.innerHTML = `
+      <div class="sig-toast-row" data-tjump="SZ:stock:002241|day|88">
+        <div>
+          <div><span class="tag tag-buy">买点 9/19</span> <strong>歌尔股份</strong> <span class="mono" style="color:#9db7d4">002241.SZ · 日K</span></div>
+          <div style="font-size:10.5px;color:#9db7d4;margin-top:2px">触发价 24.68 · MACD金叉 / SMI底部转强 · 图表与后台已去重</div>
+        </div>
+        <span style="color:#60a5fa;font-size:11px;font-weight:600">定位 ↗</span>
+      </div>
+      <div class="sig-toast-row" data-tjump="HK:stock:00700|day|88">
+        <div>
+          <div><span class="tag tag-tema-buy">T确买</span> <strong>腾讯控股</strong> <span class="mono" style="color:#9db7d4">00700.HK · 日K</span></div>
+          <div style="font-size:10.5px;color:#9db7d4;margin-top:2px">触发价 418.60 · TEMA(21,5) 斜率确认 · 已同步推飞书</div>
+        </div>
+        <span style="color:#60a5fa;font-size:11px;font-weight:600">定位 ↗</span>
+      </div>
+    `;
+    toast.classList.add("open");
+    if (!state.monitorOpen) {
+      state.unreadSignals += 2;
+      updateHeaderBadges();
+    }
+    body.querySelectorAll("[data-tjump]").forEach(el => {
+      el.onclick = () => {
+        const [k, p, idx] = el.dataset.tjump.split("|");
+        const inst = INSTRUMENTS.find(x => x.key === k) || INSTRUMENTS[0];
+        jumpToInstrumentSignal(k, p, Number(idx), `已从合并提醒定位至 ${inst.name}（${inst.code}）${PERIOD_CN[p]} 信号箭头`);
+      };
+    });
+  }
+
+  function updateHeaderBadges() {
+    const cnt = state.monitorPool.length;
+    document.getElementById("headerMonitorCount").textContent = `${cnt}只`;
+    const ub = document.getElementById("headerUnreadBadge");
+    const eb = document.getElementById("edgeUnreadBadge");
+    ub.textContent = state.unreadSignals;
+    eb.textContent = state.unreadSignals;
+    ub.style.display = state.unreadSignals > 0 ? "inline-flex" : "none";
+    eb.style.display = state.unreadSignals > 0 ? "inline-flex" : "none";
+
+    const btn = document.getElementById("headerMonitorBtn");
+    btn.classList.toggle("monitor-on", state.monitorConfig.enabled && state.uiState === "live");
+    btn.classList.toggle("monitor-paused", !state.monitorConfig.enabled || state.uiState === "degraded");
+
+    const sess = document.getElementById("headerSessionPill");
+    if (state.uiState === "degraded") {
+      sess.innerHTML = `<i class="session-dot warn"></i> 休市待机 · 非交易时段`;
+    } else {
+      sess.innerHTML = `<i class="session-dot"></i> A股 盘中 14:32`;
+    }
+  }
+
+  function syncToolbarUI() {
+    const inst = getActiveInst();
+    document.querySelectorAll("#periodSeg button").forEach(btn => {
+      if (btn.dataset.view) {
+        btn.classList.toggle("active", state.viewMode === btn.dataset.view);
+      } else if (btn.dataset.period) {
+        btn.classList.toggle("active", state.viewMode === "kline" && state.period === btn.dataset.period);
+      }
+    });
+    const adjSeg = document.getElementById("adjustSeg");
+    adjSeg.style.display = (state.viewMode === "kline" && !inst.hideAdjust && !state.period.endsWith("m")) ? "inline-flex" : "none";
+    adjSeg.querySelectorAll("button").forEach(b => b.classList.toggle("active", b.dataset.adj === state.adjust));
+
+    document.getElementById("klineSubToolbar").style.display = state.viewMode === "kline" ? "flex" : "none";
+    document.getElementById("klineWorkspace").style.display = state.viewMode === "kline" ? "flex" : "none";
+    document.getElementById("auctionWorkspace").style.display = state.viewMode === "auction" ? "flex" : "none";
+
+    // Provenance pill & Chart Notice
+    const prov = document.getElementById("chartProvenance");
+    const provText = document.getElementById("chartProvenanceText");
+    const notice = document.getElementById("chartNotice");
+    const noticeText = document.getElementById("chartNoticeText");
+    prov.className = "provenance-pill";
+    notice.className = "chart-notice";
+
+    if (state.viewMode === "auction") {
+      prov.classList.add("info");
+      provText.textContent = `${inst.auctionRoute} · ${inst.auctionWindow}`;
+    } else if (state.viewMode === "timeshare") {
+      provText.textContent = `Phase 3C 分时与全量分笔（已保留 K 线与 ${ (state.drawingsByKey[state.activeKey]||[]).length } 条画线）`;
+    } else {
+      const adjLbl = state.adjust === "qfq" ? "前复权" : state.adjust === "hfq" ? "后复权" : "不复权";
+      if (state.uiState === "degraded" || (inst.market === "HK" && state.adjust === "qfq")) {
+        prov.classList.add("warn");
+        provText.textContent = `${inst.klineSource} · 复权回退不复权 · ${PERIOD_CN[state.period]}`;
+        notice.classList.add("visible");
+        noticeText.textContent = "⚠ 当前主源不支持所选复权，图表已标注展示不复权回退结果；后台信号监控严格拒收不匹配复权口径序列。";
+      } else {
+        provText.textContent = `${inst.klineSource} · ${inst.hideAdjust ? "不复权(ETF)" : adjLbl} · ${PERIOD_CN[state.period]} · 2026-11-30`;
+      }
+    }
+
+    // Mutually exclusive draw tool highlight
+    document.querySelectorAll("#drawToolSeg .tool-btn").forEach(b => {
+      b.classList.remove("active", "wave-active", "measure-active");
+      if (b.dataset.tool === state.activeTool) {
+        b.classList.add(state.activeTool === "measure" ? "measure-active" : state.activeTool.startsWith("wave") ? "wave-active" : "active");
+      }
+    });
+    const proSel = document.getElementById("proDrawSelect");
+    const isPro = !["cursor", "measure", "wave5", "wave3"].includes(state.activeTool);
+    proSel.classList.toggle("active", isPro);
+    if (!isPro) proSel.value = "";
+
+    const hint = document.getElementById("drawHintPill");
+    if (state.activeTool !== "cursor" && state.viewMode === "kline") {
+      hint.classList.add("visible");
+      const names = { measure: "测量画框 + 框内 VPVR", wave5: "5浪绘图", wave3: "3浪预测绘图" };
+      const label = names[state.activeTool] || proSel.options[proSel.selectedIndex]?.text || state.activeTool;
+      document.getElementById("drawHintText").textContent = state.pendingAnchor
+        ? `${label}：请点击主图第 2 个锚点完成并落库 SQLite`
+        : `${label}：请在主图点击第 1 个锚点`;
+    } else {
+      hint.classList.remove("visible");
+    }
+  }
+
+  function renderMainStage() {
+    if (state.viewMode === "auction") {
+      renderAuctionWorkspace();
+    } else if (state.viewMode === "timeshare") {
+      // Lightweight placeholder referencing completed Phase 3C while keeping K-line/drawings state intact
+      document.getElementById("klineWorkspace").style.display = "none";
+      const auc = document.getElementById("auctionWorkspace");
+      auc.style.display = "flex";
+      auc.innerHTML = `
+        <div class="state-overlay">
+          <div class="tag tag-ok" style="font-size:12px">Phase 3C 已交付组件 · 分时与全量分笔</div>
+          <div style="font-size:15px;font-weight:700;color:var(--text)">切至「分时」保留已加载 K 线、指标开关与 SQLite 画线状态</div>
+          <div style="font-size:12px;max-width:460px">本原型聚焦 Phase 4C 新增的「竞价」视图、左侧技术指标栏、画线工具箱与独立信号监控抽屉。</div>
+          <div style="display:flex;gap:8px;margin-top:4px">
+            <button type="button" class="btn-sm primary" id="tsToKlineBtn">返回 K 线（指标与画线）</button>
+            <button type="button" class="btn-sm active" id="tsToAuctionBtn">进入 Phase 4C 集合竞价</button>
+          </div>
+        </div>
+      `;
+      document.getElementById("tsToKlineBtn").onclick = () => { state.viewMode = "kline"; syncToolbarUI(); renderMainStage(); };
+      document.getElementById("tsToAuctionBtn").onclick = () => { state.viewMode = "auction"; syncToolbarUI(); renderMainStage(); };
+    } else {
+      renderIndicatorRail();
+      renderSavedDrawingsPopover();
+      requestAnimationFrame(renderKlineCanvas);
+    }
+  }
+
+  function renderAll() {
+    renderWatchlist();
+    renderQuotePanel();
+    updateHeaderBadges();
+    syncToolbarUI();
+    renderMainStage();
+    if (state.monitorOpen) { renderDrawerTabs(); renderDrawerBody(); }
+  }
+
+  function syncStateButtons() {
+    document.querySelectorAll("#stateControl button").forEach(b => {
+      b.classList.toggle("active", b.dataset.state === state.uiState);
+    });
+  }
+
+  /* ================= 9. GLOBAL EVENT WIRING ================= */
+  // Prototype top tabs
+  document.getElementById("designTabs").onclick = (e) => {
+    const btn = e.target.closest(".design-tab"); if (!btn) return;
+    document.querySelectorAll("#designTabs .design-tab").forEach(b => b.classList.toggle("active", b === btn));
+    document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === `tab-${btn.dataset.tab}`));
+    if (btn.dataset.tab === "proto") requestAnimationFrame(() => renderMainStage());
+  };
+  // Viewport switcher
+  document.getElementById("vpControl").onclick = (e) => {
+    const btn = e.target.closest("button[data-vp]"); if (!btn) return;
+    document.querySelectorAll("#vpControl button").forEach(b => b.classList.toggle("active", b === btn));
+    const win = document.getElementById("appWindow");
+    win.classList.remove("vp-1280", "vp-fluid");
+    if (btn.dataset.vp === "1280") win.classList.add("vp-1280");
+    if (btn.dataset.vp === "fluid") win.classList.add("vp-fluid");
+    setTimeout(() => renderMainStage(), 210);
+  };
+  // Interface state simulator
+  document.getElementById("stateControl").onclick = (e) => {
+    const btn = e.target.closest("button[data-state]"); if (!btn) return;
+    state.uiState = btn.dataset.state;
+    syncStateButtons();
+    renderAll();
+  };
+  // Simulator action buttons
+  document.getElementById("simTriggerSignalBtn").onclick = () => triggerInAppSignalToast();
+  document.getElementById("simTrayFlowBtn").onclick = () => document.getElementById("closeModalBackdrop").classList.add("open");
+  document.getElementById("simOpenMonitorBtn").onclick = () => openMonitorDrawer("pool");
+
+  // App header buttons
+  document.getElementById("headerMonitorBtn").onclick = () => openMonitorDrawer();
+  document.getElementById("edgeTriggerBtn").onclick = () => openMonitorDrawer();
+  document.getElementById("headerHideTrayBtn").onclick = () => document.getElementById("closeModalBackdrop").classList.add("open");
+  document.getElementById("headerPriceAlertBtn").onclick = () => openMonitorDrawer("notify");
+
+  // Watchlist selection
+  document.getElementById("watchlistBody").onclick = (e) => {
+    const row = e.target.closest(".watch-row[data-key]"); if (!row) return;
+    state.activeKey = row.dataset.key;
+    const inst = getActiveInst();
+    state.adjust = inst.defaultAdj;
+    state.pendingAnchor = null;
+    state.highlightSignalIdx = -1;
+    renderAll();
+  };
+
+  // Period & View switcher
+  document.getElementById("periodSeg").onclick = (e) => {
+    const btn = e.target.closest("button"); if (!btn) return;
+    if (btn.dataset.view) {
+      state.viewMode = btn.dataset.view;
+    } else if (btn.dataset.period) {
+      state.viewMode = "kline";
+      state.period = btn.dataset.period;
+    }
+    state.pendingAnchor = null;
+    syncToolbarUI();
+    renderMainStage();
+  };
+  document.getElementById("adjustSeg").onclick = (e) => {
+    const btn = e.target.closest("button[data-adj]"); if (!btn) return;
+    state.adjust = btn.dataset.adj;
+    syncToolbarUI();
+    renderMainStage();
+  };
+
+  // Indicator Rail toggle & clicks
+  const toggleRail = () => { state.railCollapsed = !state.railCollapsed; renderIndicatorRail(); setTimeout(renderKlineCanvas, 180); };
+  document.getElementById("toggleIndRailBtn").onclick = toggleRail;
+  document.getElementById("collapseRailInnerBtn").onclick = toggleRail;
+  document.getElementById("resetIndBtn").onclick = () => {
+    state.indicators = new Set(["MA", "BBI", "VPVR", "SMIZONE", "BUYSELL", "TEMATURN", "VOL", "MACD"]);
+    renderIndicatorRail(); renderKlineCanvas();
+  };
+  document.getElementById("indRailBody").onclick = (e) => {
+    const chip = e.target.closest(".ind-chip[data-ind]");
+    if (chip) {
+      const id = chip.dataset.ind;
+      if (state.indicators.has(id)) state.indicators.delete(id); else state.indicators.add(id);
+      renderIndicatorRail(); renderKlineCanvas(); return;
+    }
+    const sens = e.target.closest("button[data-sens]");
+    if (sens) { state.buySellSensitivity = sens.dataset.sens; state.monitorConfig.sensitivity = sens.dataset.sens; renderIndicatorRail(); renderKlineCanvas(); return; }
+    const dv = e.target.closest("button[data-div]");
+    if (dv) { state.divSource = dv.dataset.div; state.indicators.add("DIV"); renderIndicatorRail(); renderKlineCanvas(); }
+  };
+
+  // Mutually Exclusive Drawing Tools
+  document.getElementById("drawToolSeg").onclick = (e) => {
+    const btn = e.target.closest(".tool-btn[data-tool]"); if (!btn) return;
+    state.activeTool = btn.dataset.tool;
+    state.pendingAnchor = null;
+    syncToolbarUI(); renderKlineCanvas();
+  };
+  document.getElementById("proDrawSelect").onchange = (e) => {
+    state.activeTool = e.target.value || "cursor";
+    state.pendingAnchor = null;
+    syncToolbarUI(); renderKlineCanvas();
+  };
+  document.getElementById("undoDrawBtn").onclick = () => {
+    const arr = state.drawingsByKey[state.activeKey];
+    if (arr && arr.length) { arr.pop(); renderSavedDrawingsPopover(); renderKlineCanvas(); }
+  };
+  document.getElementById("drawManagerBtn").onclick = () => {
+    document.getElementById("drawingsPopover").classList.toggle("open");
+    renderSavedDrawingsPopover();
+  };
+  document.getElementById("closeDrawPopoverBtn").onclick = () => document.getElementById("drawingsPopover").classList.remove("open");
+  document.getElementById("clearAllDrawingsBtn").onclick = () => {
+    state.drawingsByKey[state.activeKey] = [];
+    renderSavedDrawingsPopover(); renderKlineCanvas();
+  };
+  document.getElementById("drawingsListBody").onclick = (e) => {
+    const del = e.target.closest("button[data-del-draw]"); if (!del) return;
+    state.drawingsByKey[state.activeKey] = (state.drawingsByKey[state.activeKey] || []).filter(d => d.id !== del.dataset.delDraw);
+    renderSavedDrawingsPopover(); renderKlineCanvas();
+  };
+  document.getElementById("chartAlertSoundBtn").onclick = (e) => {
+    state.chartSound = !state.chartSound;
+    e.currentTarget.textContent = state.chartSound ? "🔊 图表音: 开" : "🔇 图表音: 关";
+  };
+
+  // Interactive Canvas Click-to-Draw & Hover
+  const canvasHost = document.getElementById("klineCanvasHost");
+  canvasHost.onmousemove = (e) => {
+    if (!lastChartGeom || state.viewMode !== "kline") return;
+    const rect = canvasHost.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const idx = lastChartGeom.idxOfX(x);
+    if (idx !== state.hoverBarIdx) { state.hoverBarIdx = idx; renderKlineCanvas(); }
+  };
+  canvasHost.onmouseleave = () => { state.hoverBarIdx = -1; renderKlineCanvas(); };
+  canvasHost.onclick = (e) => {
+    if (!lastChartGeom || state.viewMode !== "kline" || state.activeTool === "cursor") return;
+    const rect = canvasHost.getBoundingClientRect();
+    const idx = lastChartGeom.idxOfX(e.clientX - rect.left);
+    const bar = lastChartGeom.bars[idx];
+    const price = state.activeTool.startsWith("wave") ? bar.close : lastChartGeom.priceOfY(e.clientY - rect.top);
+    if (!state.pendingAnchor) {
+      state.pendingAnchor = { idx, price };
+      syncToolbarUI(); renderKlineCanvas();
+    } else {
+      const proSel = document.getElementById("proDrawSelect");
+      const labelMap = { measure: "测量画框 + VPVR", wave5: "波浪 5浪结构", wave3: "波浪 3浪预测 (1-3实/4-5虚)" };
+      const label = labelMap[state.activeTool] || proSel.options[proSel.selectedIndex]?.text || state.activeTool;
+      if (!state.drawingsByKey[state.activeKey]) state.drawingsByKey[state.activeKey] = [];
+      state.drawingsByKey[state.activeKey].push({
+        id: "d" + Date.now(), type: state.activeTool, label,
+        p1: state.pendingAnchor, p2: { idx, price }, savedAt: "刚刚存库"
+      });
+      state.pendingAnchor = null;
+      syncToolbarUI(); renderSavedDrawingsPopover(); renderKlineCanvas();
+    }
+  };
+
+  // Keyboard shortcuts: Esc cancels draw / closes drawer, Ctrl+Z undoes last drawing
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (state.pendingAnchor || state.activeTool !== "cursor") {
+        state.pendingAnchor = null; state.activeTool = "cursor"; syncToolbarUI(); renderKlineCanvas();
+      } else if (state.monitorOpen) { closeMonitorDrawer(); }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && state.viewMode === "kline") {
+      const arr = state.drawingsByKey[state.activeKey];
+      if (arr && arr.length) { arr.pop(); renderSavedDrawingsPopover(); renderKlineCanvas(); }
+    }
+  });
+
+  // Drawer, Toast, Jump Banner & Tray Modal Controls
+  document.getElementById("closeDrawerBtn").onclick = closeMonitorDrawer;
+  document.getElementById("monitorDrawerBackdrop").onclick = (e) => { if (e.target.id === "monitorDrawerBackdrop") closeMonitorDrawer(); };
+  document.getElementById("drawerTabs").onclick = (e) => {
+    const b = e.target.closest(".drawer-tab[data-dtab]"); if (!b) return;
+    state.drawerTab = b.dataset.dtab; renderDrawerTabs(); renderDrawerBody();
+  };
+  document.getElementById("drawerScanNowBtn").onclick = () => triggerInAppSignalToast();
+  document.getElementById("closeSignalToastBtn").onclick = () => document.getElementById("signalToast").classList.remove("open");
+  document.getElementById("jumpReturnMonitorBtn").onclick = () => openMonitorDrawer("ledger");
+  document.getElementById("jumpBannerCloseBtn").onclick = () => {
+    document.getElementById("jumpBanner").classList.remove("visible");
+    state.highlightSignalIdx = -1; renderKlineCanvas();
+  };
+  document.getElementById("chartNoticeAction").onclick = () => openMonitorDrawer("pool");
+
+  // Close Confirm & Tray Desktop Simulation
+  const hideCloseModal = () => document.getElementById("closeModalBackdrop").classList.remove("open");
+  document.getElementById("closeModalCancelX").onclick = hideCloseModal;
+  document.getElementById("closeModalCancelBtn").onclick = hideCloseModal;
+  document.getElementById("closeModalHideBtn").onclick = () => {
+    hideCloseModal();
+    document.getElementById("winNativeToast").style.opacity = "1";
+    document.getElementById("trayDesktopOverlay").classList.add("open");
+  };
+  document.getElementById("closeModalQuitBtn").onclick = () => {
+    hideCloseModal();
+    state.monitorConfig.enabled = false;
+    updateHeaderBadges();
+    alert("模拟已确认退出：Rust 后台信号监控池、价位预警与通达信异动轮询均已停止，SQLite 状态已安全落盘。");
+  };
+  document.getElementById("winToastJumpBtn").onclick = () => {
+    jumpToInstrumentSignal("SZ:stock:002241", "day", 88, "已从 Windows 系统通知唤醒主窗口，定位至 歌尔股份 日K 买点共振（9/19）");
+  };
+  document.getElementById("winToastDismissBtn").onclick = () => {
+    document.getElementById("winNativeToast").style.opacity = "0.35";
+  };
+  document.getElementById("trayMenuJumpBtn").onclick = () => {
+    jumpToInstrumentSignal("SZ:stock:002241", "day", 88, "已从系统托盘菜单唤醒主窗口，定位至 歌尔股份 日K 买点共振（9/19）");
+  };
+  document.getElementById("trayMenuOpenMonitorBtn").onclick = () => {
+    document.getElementById("trayDesktopOverlay").classList.remove("open");
+    openMonitorDrawer("ledger");
+  };
+  document.getElementById("trayMenuShowBtn").onclick = () => {
+    document.getElementById("trayDesktopOverlay").classList.remove("open");
+  };
+  document.getElementById("trayMenuQuitBtn").onclick = () => {
+    document.getElementById("trayDesktopOverlay").classList.remove("open");
+    state.monitorConfig.enabled = false;
+    updateHeaderBadges();
+  };
+
+  // Boot & Resize
+  window.addEventListener("resize", () => renderMainStage());
+  renderAll();
+})();
+</script>
+</body>
+</html>
