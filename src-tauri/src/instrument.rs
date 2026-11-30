@@ -333,7 +333,7 @@ fn index() -> &'static InstrumentIndex {
             ));
         }
 
-        // 5. US stocks (14,500)
+        // 5. US stocks
         for line in US_STOCKS_TSV.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -1262,6 +1262,20 @@ mod tests {
         assert!(only_us.iter().any(|item| item.symbol == "AAPL"));
 
         assert!(Instrument::search("   ", 10).is_empty());
+    }
+
+    #[test]
+    fn finds_anthropic_by_name_or_ticker() {
+        for query in ["Anthropic", "ANT", "ANT.US", "gb_ant"] {
+            let results = Instrument::search(query, 1);
+            assert_eq!(
+                results.first().map(Instrument::storage_key).as_deref(),
+                Some("US:stock:ANT"),
+                "search query: {query}"
+            );
+            assert_eq!(results[0].name, "Anthropic, PBC");
+            assert_eq!(Instrument::lookup(query).unwrap(), results[0]);
+        }
     }
 
     #[test]
