@@ -1,6 +1,8 @@
 export type CloseConfirmModalProps = {
   open: boolean;
   enabledAlertCount: number;
+  signalCount: number;
+  unusualCount: number;
   busy: boolean;
   onCancel: () => void;
   onHideToTray: () => Promise<void>;
@@ -10,6 +12,8 @@ export type CloseConfirmModalProps = {
 export function CloseConfirmModal({
   open,
   enabledAlertCount,
+  signalCount,
+  unusualCount,
   busy,
   onCancel,
   onHideToTray,
@@ -43,15 +47,12 @@ export function CloseConfirmModal({
           </button>
         </div>
         <div className="modal-body">
-          <p className="close-modal-copy">
-            隐藏到系统托盘后，后台会继续监控
-            {enabledAlertCount > 0 ? (
-              <strong> {enabledAlertCount} 条已启用价位预警</strong>
-            ) : (
-              "自选行情与价位预警"
-            )}
-            并发送 Windows 系统通知；选择确认退出将停止全部后台监控任务。
-          </p>
+          <p className="close-modal-copy">隐藏到系统托盘后继续运行后台任务。确认退出会停止监控。</p>
+          <dl className="close-monitor-counts">
+            <div><dt>信号监控池</dt><dd>{signalCount} 只</dd></div>
+            <div><dt>价位预警</dt><dd>{enabledAlertCount} 条</dd></div>
+            <div><dt>通达信异动</dt><dd>{unusualCount} 路市场</dd></div>
+          </dl>
         </div>
         <div className="modal-foot">
           <button

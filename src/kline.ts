@@ -112,7 +112,7 @@ export type VolumePoint = {
 
 export type KlineUpdateMeta = {
   seq: number;
-  kind: "initial" | "prepend";
+  kind: "initial" | "prepend" | "refresh";
   prependedCount: number;
   origin: "drag" | "button";
 };
@@ -585,6 +585,31 @@ export function applyEarlierKlineSuccess(
           type: "exhausted",
           text: `✓ 已追加 ${merged.addedCount} 根至最早记录（${merged.oldestTradingDate}，共 ${merged.bars.length} 根）`,
         },
+  };
+}
+
+export function applyLiveKlineSuccess(prev: KlineViewState, page: DailyKLinePage): KlineViewState {
+  const loaded = prev.loaded;
+  if (!loaded || !checkPageAppendCompatibility(loaded, page).compatible ||
+      page.timezone !== loaded.timezone || !page.bars.length || prev.loadingInitial || prev.loadingMore) return prev;
+  const newest = prev.bars[prev.bars.length - 1]?.tradingDate;
+  if (newest && page.bars[page.bars.length - 1].tradingDate < newest) return prev;
+  const oldest = prev.bars[0]?.tradingDate;
+  const fresh = oldest ? page.bars.filter((bar) => bar.tradingDate >= oldest) : page.bars;
+  const merged = mergeDailyBars(fresh, prev.bars);
+  if (merged.bars.length > 8000) return prev;
+  if (merged.bars.length === prev.bars.length) {
+    if (merged.bars.every((row, i) => {
+      const old = prev.bars[i];
+      return row === old || (row.tradingDate === old.tradingDate && row.open === old.open && row.high === old.high &&
+        row.low === old.low && row.close === old.close && row.volume === old.volume && row.amount === old.amount &&
+        row.turnoverRate === old.turnoverRate);
+    })) return prev;
+  }
+  return {
+    ...prev, bars: merged.bars, initialError: "",
+    loaded: { ...loaded, latestTradingDate: merged.latestTradingDate, host: page.host },
+    updateMeta: { ...prev.updateMeta, seq: prev.updateMeta.seq + 1, kind: "refresh" },
   };
 }
 

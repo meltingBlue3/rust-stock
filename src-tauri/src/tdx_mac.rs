@@ -1812,6 +1812,40 @@ where
     Err(last_error.unwrap_or_else(|| MacError::Connect("无可用的通达信 MAC 主站。".into())))
 }
 
+pub(crate) async fn fetch_auction(
+    market: u16,
+    symbol: &str,
+    config: &MacClientConfig,
+) -> Result<(Vec<crate::auction::AuctionRow>, String), MacError> {
+    const METHOD: u16 = 0x123d;
+    if !matches!(market, 3 | 4) || symbol.is_empty() || !symbol.is_ascii() || symbol.len() > 22 {
+        return Err(MacError::InvalidParameter(symbol.into()));
+    }
+    let mut request = [0u8; 54];
+    request[0] = 0x01;
+    request[5] = 0x01;
+    request[6..8].copy_from_slice(&44u16.to_le_bytes());
+    request[8..10].copy_from_slice(&44u16.to_le_bytes());
+    request[10..12].copy_from_slice(&METHOD.to_le_bytes());
+    request[12..14].copy_from_slice(&market.to_le_bytes());
+    request[14..14 + symbol.len()].copy_from_slice(symbol.as_bytes());
+    request[40..44].copy_from_slice(&500u32.to_le_bytes());
+    run_mac_on_candidates(config, |mut stream, _| async move {
+        let payload = exchange_mac_frame(&mut stream, &request, METHOD).await?;
+        let count = read_u32_le(&payload, 24)?;
+        if u16::from_le_bytes([payload[0], payload[1]]) != market
+            || !decode_gbk_field(&payload[2..24]).eq_ignore_ascii_case(symbol)
+        {
+            return Err(MacError::InvalidParameter(
+                "竞价响应标的与请求不同。".into(),
+            ));
+        }
+        crate::auction::parse_rows(&payload, 36, count as usize, true)
+            .map_err(|_| MacError::Truncated)
+    })
+    .await
+}
+
 /// Fetches 1..=5 trading days of timeshare data via `MACTickCharts` (`0x123e`) for `SH/SZ/BJ`.
 pub async fn fetch_tick_charts(
     market: Market,

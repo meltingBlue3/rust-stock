@@ -198,7 +198,7 @@ export type DailyKLinePage = {
 
 export type KLinePage = DailyKLinePage;
 
-export type ChartViewMode = "kline" | "timeshare";
+export type ChartViewMode = "kline" | "timeshare" | "auction";
 
 export type TimeshareMode = "today" | "history" | "multi3" | "multi5";
 

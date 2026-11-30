@@ -56,6 +56,7 @@ export type TimesharePanelProps = {
   activeAlertCount: number;
   hasTriggeredAlert: boolean;
   onSelectKlinePeriod: (period: PeriodCode) => void;
+  onSwitchToAuction?: () => void;
   onModeChange: (mode: TimeshareMode, tradeDate?: string) => void;
   onForceRefresh: () => void;
   onRefresh: () => void;
@@ -76,6 +77,7 @@ export function TimesharePanel({
   activeAlertCount,
   hasTriggeredAlert,
   onSelectKlinePeriod,
+  onSwitchToAuction,
   onModeChange,
   onForceRefresh,
   onRefresh,
@@ -627,6 +629,7 @@ export function TimesharePanel({
             >
               分时
             </button>
+            {onSwitchToAuction ? <button type="button" onClick={onSwitchToAuction}>竞价</button> : null}
             <span className="period-seg-sep" aria-hidden="true" />
             {MINUTE_OPTIONS.map((opt) => (
               <button

@@ -328,7 +328,27 @@ pub(crate) struct Collector {
     config: TdxStdConfig,
     calendar: HolidayCache,
     eastmoney_snapshot: Mutex<Option<EastmoneySnapshot>>,
-    metadata: Mutex<Option<(Instant, Metadata)>>,
+    metadata: Mutex<Option<(Instant, Arc<Metadata>)>>,
+}
+
+impl Collector {
+    pub(crate) async fn stock_metadata(
+        &self,
+        client: &reqwest::Client,
+    ) -> (Option<Arc<Metadata>>, Option<anyhow::Error>) {
+        let mut cache = self.metadata.lock().await;
+        let mut error = None;
+        if cache
+            .as_ref()
+            .is_none_or(|(loaded, _)| loaded.elapsed() >= Duration::from_hours(6))
+        {
+            match eastmoney_metadata(client).await {
+                Ok(data) => *cache = Some((Instant::now(), Arc::new(data))),
+                Err(reason) => error = Some(reason),
+            }
+        }
+        (cache.as_ref().map(|(_, data)| Arc::clone(data)), error)
+    }
 }
 
 impl Collector {
@@ -936,7 +956,7 @@ struct EastmoneySnapshot {
     rows: Vec<Event>,
 }
 
-type Metadata = HashMap<String, (String, Vec<String>)>;
+pub(crate) type Metadata = HashMap<String, (String, Vec<String>)>;
 
 async fn eastmoney_metadata(client: &reqwest::Client) -> Result<Metadata> {
     const SIZE: usize = 500;
@@ -1192,21 +1212,13 @@ async fn eastmoney(
     drop(snapshot);
     let mut warning = None;
     if !rows.is_empty() {
-        let mut metadata = state.metadata.lock().await;
-        if metadata
-            .as_ref()
-            .is_none_or(|(loaded, _)| loaded.elapsed() >= Duration::from_hours(6))
-        {
-            match eastmoney_metadata(client).await {
-                Ok(data) => *metadata = Some((Instant::now(), data)),
-                Err(error) => {
-                    warning = Some(format!(
-                        "行业与概念数据更新失败，仍已保存异动明细。{error:#}"
-                    ))
-                }
-            }
+        let (metadata, error) = state.stock_metadata(client).await;
+        if let Some(error) = error {
+            warning = Some(format!(
+                "行业与概念数据更新失败，仍已保存异动明细。{error:#}"
+            ));
         }
-        if let Some((_, data)) = metadata.as_ref() {
+        if let Some(data) = metadata.as_ref() {
             for row in &mut rows {
                 enrich(row, data);
             }

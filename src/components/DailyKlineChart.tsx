@@ -46,6 +46,9 @@ import {
   type PageFeedback,
 } from "../kline.ts";
 import { formatProvenanceTimezoneShort, instrumentKey } from "../quotes.ts";
+import { barTimeInTimezone, drawingTools, signalLabels, type SignalEvent, type SignalSettings } from "../chartStudies.ts";
+import { ChartStudySidebar, ChartStudyToolbar } from "./ChartStudyControls.tsx";
+import { useChartStudies } from "./useChartStudies.ts";
 import type {
   Adjust,
   AlertEvent,
@@ -83,7 +86,13 @@ export type DailyKlineChartProps = {
   onLoadEarlier: (origin: "drag" | "button") => void;
   onOpenAlerts: () => void;
   onSwitchToTimeshare?: () => void;
+  onSwitchToAuction?: () => void;
   onExitQuickIndex?: () => void;
+  active?: boolean;
+  signalSettings?: SignalSettings;
+  onSignalSettings?: (settings: SignalSettings) => void;
+  signalFocus?: SignalEvent | null;
+  recentSignals?: SignalEvent[];
 };
 
 type RibbonState = {
@@ -127,7 +136,13 @@ export function DailyKlineChart({
   onLoadEarlier,
   onOpenAlerts,
   onSwitchToTimeshare,
+  onSwitchToAuction,
   onExitQuickIndex,
+  active = true,
+  signalSettings,
+  onSignalSettings,
+  signalFocus,
+  recentSignals,
 }: DailyKlineChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -444,6 +459,7 @@ export function DailyKlineChart({
   const seriesData = useMemo(() => toChartSeriesData(bars), [bars]);
 
   useEffect(() => {
+    const previousCount = barByDateRef.current.size;
     barByDateRef.current = seriesData.barByDate;
     const chart = chartRef.current;
     const candleSeries = candleSeriesRef.current;
@@ -505,6 +521,9 @@ export function DailyKlineChart({
 
       if (savedViewport?.seq === updateMeta.seq) {
         chart.timeScale().setVisibleLogicalRange(savedViewport.range);
+      } else if (updateMeta.kind === "refresh" && previousRange) {
+        const advance = previousRange.to >= previousCount - 1 ? Math.max(0, seriesData.candles.length - previousCount) : 0;
+        chart.timeScale().setVisibleLogicalRange({ from: previousRange.from + advance, to: previousRange.to + advance });
       } else if (updateMeta.kind === "prepend" && updateMeta.prependedCount > 0) {
         const nextRange = computeNextLogicalRangeAfterPrepend(
           previousRange,
@@ -533,6 +552,37 @@ export function DailyKlineChart({
     updateMeta.prependedCount,
     updateMeta.origin,
   ]);
+
+  const times = useMemo(() => seriesData.candles.map((bar) => bar.time as Time), [seriesData]);
+  const focus = useMemo(() => {
+    if (!signalFocus || signalFocus.instrumentKey !== activeKey || signalFocus.period !== activePeriodCode) return null;
+    if (!isMinuteSeries || !loaded?.timezone) return signalFocus;
+    try {
+      return { ...signalFocus, signal: { ...signalFocus.signal, time: barTimeInTimezone(signalFocus.barEpoch, loaded.timezone) } };
+    } catch { return signalFocus; }
+  }, [signalFocus, activeKey, activePeriodCode, isMinuteSeries, loaded?.timezone]);
+  const controls = useChartStudies({
+    chartRef, candleRef: candleSeriesRef, volumeRef: volumeSeriesRef, hostRef: containerRef,
+    bars, times, period: activePeriodCode as PeriodCode, instrumentKey: activeKey, loaded,
+    settings: signalSettings, focus, active, chartSeq: updateMeta.seq,
+    allowObserve: !loadingInitial && !initialError && !focus && updateMeta.kind !== "prepend" && loaded?.instrumentKey === activeKey,
+  });
+  const lastFocusLoad = useRef("");
+  useEffect(() => {
+    if (!focus || !active || loadingInitial || loadingMore || loaded?.instrumentKey !== activeKey || !bars.length) return;
+    const chart = chartRef.current;
+    const index = bars.findIndex((bar) => bar.tradingDate === focus.signal.time);
+    if (index >= 0 && chart) {
+      lastFocusLoad.current = "";
+      runProgrammaticRange(() => chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, index - 34), to: index + 34 }));
+      return;
+    }
+    const key = `${focus.id}|${bars[0].tradingDate}`;
+    if (hasMore && !pageError && bars[0].tradingDate > focus.signal.time && lastFocusLoad.current !== key) {
+      lastFocusLoad.current = key;
+      onLoadEarlier("button");
+    }
+  }, [focus, active, loadingInitial, loadingMore, loaded?.instrumentKey, activeKey, bars, hasMore, pageError, onLoadEarlier]);
 
   // Keep candlestick price axis precision aligned with active instrument (e.g. 3 decimals for ETFs/HK penny).
   useEffect(() => {
@@ -689,6 +739,7 @@ export function DailyKlineChart({
                 >
                   分时
                 </button>
+                {onSwitchToAuction ? <button type="button" onClick={onSwitchToAuction}>竞价</button> : null}
                 <span className="period-seg-sep" aria-hidden="true" />
               </>
             ) : null}
@@ -888,7 +939,7 @@ export function DailyKlineChart({
             <span>
               当前请求「{formatAdjustLabel(loaded.requestedAdjust)}」，数据源「
               {loaded.sourceLabel}」实际返回「
-              {formatAdjustLabel(loaded.actualAdjust)}」。
+              {formatAdjustLabel(loaded.actualAdjust)}」。当前序列用于图表展示，信号监控要求复权口径一致。
             </span>
           </div>
           {canSwitchExToEastMoneyAdjust ? (
@@ -965,13 +1016,22 @@ export function DailyKlineChart({
         </div>
       ) : null}
 
-      {/* Main Lightweight Charts Canvas Stage */}
-      <div className="chart-stage">
+      <ChartStudyToolbar controls={controls} settings={signalSettings} decimals={effectiveDecimals} onSettings={onSignalSettings} canDraw={hasBars && !loadingInitial} />
+      {controls.error || controls.analysisError ? <div className="chart-notice visible error" role="alert">{controls.error || controls.analysisError}</div> : null}
+      <div className="chart-study-layout">
+        <ChartStudySidebar controls={controls} period={activePeriodCode as PeriodCode} settings={signalSettings} onSettings={onSignalSettings} />
+        <div className={`chart-stage ${controls.tool !== "cursor" ? "drawing-active" : ""}`}>
         <div
           ref={containerRef}
           className="lwc-host"
           aria-label={`${code} ${periodLabel}图`}
         />
+        {controls.tool !== "cursor" ? <span className="chart-drawing-guide" title="测量框红绿成交量按 K 线方向估算">
+          {drawingTools[controls.tool][0]} · 点击第 {controls.anchorCount + 1}/{drawingTools[controls.tool][1]} 个锚点 · Esc 取消 · Ctrl+Z 撤销
+        </span> : null}
+        {focus && !loadingInitial && !loadingMore && !bars.some((bar) => bar.tradingDate === focus.signal.time) &&
+          (!hasMore || Boolean(pageError) || bars[0]?.tradingDate <= focus.signal.time) ?
+          <span className="chart-drawing-guide">当前数据源没有 {focus.signal.time} 的目标 K 线</span> : null}
 
         {/* Pinned Top-Left OHLCV Readout */}
         {activeBar ? (
@@ -1058,11 +1118,19 @@ export function DailyKlineChart({
                 </span>
               </span>
             ) : null}
+            {isHovering ? (controls.analysis?.signals ?? []).filter((signal) =>
+              signal.time === activeBar.tradingDate && controls.studies.includes(signal.kind.startsWith("tema") ? "tema" : "signal"),
+            ).map((signal) => {
+              const event = recentSignals?.find((event) => event.instrumentKey === activeKey && event.period === activePeriodCode && event.signal.time === signal.time && event.signal.kind === signal.kind);
+              return <span className="signal-hud" key={signal.kind} title={event?.delivery}>
+                {signalLabels[signal.kind]} · {signal.reasons.join(" · ")}{event ? ` · ${event.origin === "chart" ? "图表" : "后台"}已登记去重` : ""}
+              </span>;
+            }) : null}
           </div>
         ) : null}
 
         {/* Subtle volume pane unit tag positioned cleanly inside the lower volume pane */}
-        {hasBars && volumeTagTop !== null ? (
+        {hasBars && volumeTagTop !== null && controls.studies.includes("volume") ? (
           <div
             className="volume-pane-tag"
             style={{ top: `${volumeTagTop}px` }}
@@ -1117,6 +1185,7 @@ export function DailyKlineChart({
             </button>
           </div>
         ) : null}
+        </div>
       </div>
 
       {/* Secondary Chart Footer: Protected History Range + Loaded Source Metadata + Hint */}

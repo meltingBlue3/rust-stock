@@ -1284,6 +1284,33 @@ where
     Err(last_error.unwrap_or_else(|| TdxStdError::Connect("无可用的通达信标准主站。".into())))
 }
 
+pub(crate) async fn fetch_auction(
+    market: Market,
+    symbol: &str,
+    config: &TdxStdConfig,
+) -> Result<(Vec<crate::auction::AuctionRow>, String), TdxStdError> {
+    const METHOD: u16 = 0x056a;
+    let symbol = validate_std_symbol(symbol)?;
+    let mut request = [0u8; 40];
+    request[0] = 0x0c;
+    request[1..5].copy_from_slice(&next_seq_id().to_le_bytes());
+    request[6..8].copy_from_slice(&30u16.to_le_bytes());
+    request[8..10].copy_from_slice(&30u16.to_le_bytes());
+    request[10..12].copy_from_slice(&METHOD.to_le_bytes());
+    request[12..14].copy_from_slice(&market.code_u16().to_le_bytes());
+    request[14..20].copy_from_slice(symbol.as_bytes());
+    request[24..28].copy_from_slice(&3u32.to_le_bytes());
+    request[36..40].copy_from_slice(&500u32.to_le_bytes());
+    run_std_on_candidates(config, |mut stream, _| async move {
+        handshake_hello1(&mut stream).await?;
+        let payload = exchange_frame(&mut stream, &request, METHOD).await?;
+        let count = read_u16_le(&payload, &mut 0)?;
+        crate::auction::parse_rows(&payload, 2, usize::from(count), false)
+            .map_err(TdxStdError::Truncated)
+    })
+    .await
+}
+
 pub async fn fetch_minute_time_data(
     market: Market,
     symbol: &str,

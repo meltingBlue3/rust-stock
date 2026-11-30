@@ -10,11 +10,17 @@ import {
 import { CloseConfirmModal } from "./components/CloseConfirmModal.tsx";
 import { DailyKlineChart } from "./components/DailyKlineChart.tsx";
 import { TimesharePanel } from "./components/TimesharePanel.tsx";
+import { AuctionPanel } from "./components/AuctionPanel.tsx";
+import type { SignalTab } from "./components/SignalMonitorDrawer.tsx";
+import { useSignalMonitor } from "./components/useSignalMonitor.ts";
+import { signalColors, signalLabels, signalPrice, type SignalEvent } from "./chartStudies.ts";
+import "./components/Phase4C.css";
 import {
   DEFAULT_PAGE_LIMIT,
   applyEarlierKlineSuccess,
   applyInitialKlineFailure,
   applyInitialKlineSuccess,
+  applyLiveKlineSuccess,
   beginInitialKlineRequest,
   beginStockSwitchKlineRequest,
   computeNextBeforeCursor,
@@ -93,6 +99,7 @@ import "./components/ResearchWorkbench.css";
 const FundWorkbench = lazy(() => import("./components/FundWorkbench.tsx"));
 const MarketBoard = lazy(() => import("./components/MarketBoard.tsx"));
 const ResearchWorkbench = lazy(() => import("./components/ResearchWorkbench.tsx"));
+const SignalMonitorDrawer = lazy(() => import("./components/SignalMonitorDrawer.tsx").then((module) => ({ default: module.SignalMonitorDrawer })));
 
 const quantityFormat = new Intl.NumberFormat("zh-CN");
 const levelNames = ["一", "二", "三", "四", "五"];
@@ -290,6 +297,11 @@ function App() {
   const [closeBusy, setCloseBusy] = useState(false);
 
   const [chartView, setChartView] = useState<ChartViewMode>("kline");
+  const [auctionOpened, setAuctionOpened] = useState(false);
+  const [signalTab, setSignalTab] = useState<SignalTab>("pool");
+  const [signalFocus, setSignalFocus] = useState<SignalEvent | null>(null);
+  const [signalReturn, setSignalReturn] = useState<SignalTab | null>(null);
+  const [signalJumpError, setSignalJumpError] = useState("");
   const [kline, setKline] = useState<KlineViewState>(() =>
     createEmptyKlineState("qfq"),
   );
@@ -298,7 +310,7 @@ function App() {
   );
   const [watchlistFilter, setWatchlistFilter] =
     useState<WatchlistFilter>("ALL");
-  const [watchlistWidth, setWatchlistWidth] = useState(264);
+  const [watchlistWidth, setWatchlistWidth] = useState(() => window.innerWidth <= 1280 ? 208 : 236);
   const [resizingPane, setResizingPane] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -561,17 +573,20 @@ function App() {
   );
 
   const selectInstrument = useCallback(
-    (target: Instrument, resolvedQuote?: { quote: Quote; startedAt: number }) => {
+    (target: Instrument, resolvedQuote?: { quote: Quote; startedAt: number }, periodOverride?: PeriodCode) => {
       const targetKey = instrumentKey(target);
       const targetCode = instrumentDisplayCode(target);
       const selectionId = ++selectionSeqRef.current;
-      const currentPeriod = klineStateRef.current.requestedPeriod;
+      const currentPeriod = periodOverride ?? klineStateRef.current.requestedPeriod;
       const adjust = instrumentHidesAdjust(target, currentPeriod)
         ? "none"
         : instrumentDefaultAdjust(target);
 
       setBoardContext(null);
       setResearchContext(null);
+      setSignalFocus(null);
+      setSignalReturn(null);
+      setSignalJumpError("");
       setQuickIndexOverride(null);
       setActiveInstrument(target);
       setOrderbookOpen(false);
@@ -614,6 +629,25 @@ function App() {
     },
     [loadQuote, loadInitialKline, loadTimeshareAndTicks],
   );
+
+  function openSignalChart(key: string, period: PeriodCode, event?: SignalEvent, from = signalTab) {
+    const selection = selectionSeqRef.current;
+    setSignalJumpError("");
+    void invoke<Instrument>("signal_instrument", { instrumentKey: key }).then((instrument) => {
+      if (selectionSeqRef.current !== selection) return;
+      chartViewRef.current = "kline";
+      setChartView("kline");
+      setMode("stock");
+      selectInstrument(instrument, undefined, period);
+      setSignalFocus(event ?? null);
+      setSignalReturn(from);
+      signals.setOpen(false);
+      signals.setBanner([]);
+    }).catch((error: unknown) => setSignalJumpError(String(error)));
+  }
+  const signals = useSignalMonitor(isTauriRuntime(), (event) => openSignalChart(event.instrumentKey, event.period, event, "feed"));
+  const signalCount = signals.settings?.enabled ? signals.pool.length : 0;
+  const signalWaiting = signals.settings?.enabled && (signals.status?.state === "idle" || signals.status?.state === "empty");
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -1323,6 +1357,35 @@ function App() {
     }
   }
 
+  function handleSwitchToAuction() {
+    if (!displayInstrument || !activeKey) return;
+    setAuctionOpened(true);
+    setChartView("auction");
+  }
+
+  const chartMonitorInterval = signals.settings?.chartSound ? signals.settings.interval : 0;
+  useEffect(() => {
+    if (!chartMonitorInterval || mode !== "stock" || chartView !== "kline" || !activeSession?.isTrading || !activeKey || signalFocus) return;
+    let pending = false;
+    let active = true;
+    const refresh = async () => {
+      const { loaded, loadingInitial, loadingMore } = klineStateRef.current;
+      if (pending || !loaded || loadingInitial || loadingMore || loaded.instrumentKey !== activeKey) return;
+      const request = klineReqSeqRef.current;
+      const selection = selectionSeqRef.current;
+      pending = true;
+      try {
+        const page = await invoke<DailyKLinePage>("kline_page", {
+          input: activeKey, period: loaded.period, adjust: loaded.requestedAdjust, limit: defaultLimitForPeriod(loaded.period), source: loaded.source,
+        });
+        if (active && request === klineReqSeqRef.current && selection === selectionSeqRef.current) setKline((state) => applyLiveKlineSuccess(state, page));
+      } catch { /* The last successful series remains visible through upstream errors. */ }
+      finally { pending = false; }
+    };
+    const interval = window.setInterval(() => void refresh(), chartMonitorInterval * 1000);
+    return () => { active = false; window.clearInterval(interval); };
+  }, [chartMonitorInterval, mode, chartView, activeSession?.isTrading, activeKey, signalFocus]);
+
   function handleSelectKlinePeriodFromTimeshare(nextPeriod: PeriodCode) {
     if (!displayInstrument || !activeKey || !code) return;
     setChartView("kline");
@@ -1819,6 +1882,10 @@ function App() {
               <span>{headerSession?.label ?? "交易时段未知"}</span>
             </span>
           ) : null}
+          <button type="button" className={`header-signal-btn ${signalWaiting ? "waiting" : signalCount ? "running" : ""}`}
+            onClick={() => signals.setOpen(true)} title={signalWaiting ? "休市待机或监控池为空" : "打开独立信号监控"}>
+            ◉ 信号监控 {signals.pool.length} 只{signals.unread ? <span aria-label={`${signals.unread} 条未读`} className="signal-unread" /> : null}
+          </button>
           <button
             type="button"
             className={`header-alert-pill ${
@@ -1838,16 +1905,16 @@ function App() {
             title="打开价位预警管理面板"
           >
             {unackEventsByKey.size > 0
-              ? `⚡ 预警：${unackEventsByKey.size} 条已触发`
-              : `🔔 预警：${enabledAlertCount} 条运行中`}
+              ? `⚡ 价位预警 ${unackEventsByKey.size}`
+              : `🔔 价位预警 ${enabledAlertCount}`}
           </button>
           <button
             type="button"
             className="header-tray-btn"
             onClick={() => void handleHideToTray()}
-            title="隐藏主窗口至系统托盘，后台继续监控价位预警"
+            title="隐藏主窗口至系统托盘，后台继续运行"
           >
-            ▾ 隐藏至托盘
+            ▾ 托盘
           </button>
           {mode === "stock" ? <span className="header-tag mono">{headerStatusText}</span> : null}
         </div>
@@ -2083,6 +2150,11 @@ function App() {
         {/* Right Detail Area: Quote on Top + Max-Space K-Line Chart */}
         <section className="detail-area" aria-label="行情与 K 线主区">
           {researchContext ? <div className="board-return"><button type="button" onClick={openResearch}>← 返回 资讯 · 异动 · {researchContext}</button></div> : null}
+          {signalReturn ? <div className="board-return"><button type="button" onClick={() => {
+            setSignalTab(signalReturn); setSignalFocus(null); setSignalReturn(null); signals.setOpen(true);
+          }}>← 返回{signalReturn === "stats" ? "信号收益统计" : signalReturn === "pool" ? "信号监控池" : "信号流水"}</button>
+            {signalFocus ? <span> {signalLabels[signalFocus.signal.kind]} · {signalFocus.signal.time}</span> : null}</div> : null}
+          {signalJumpError ? <div className="board-return" role="alert">{signalJumpError}</div> : null}
           {boardContext ? (
             <div className="board-return">
               <button type="button" onClick={() => setMode("board")}>← 返回 市场看板 · {boardContext}</button>
@@ -2423,6 +2495,7 @@ function App() {
                   activeAlertCount={activeEnabledAlertsCount}
                   hasTriggeredAlert={unackEventsByKey.has(activeKey)}
                   onSelectKlinePeriod={handleSelectKlinePeriodFromTimeshare}
+                  onSwitchToAuction={handleSwitchToAuction}
                   onModeChange={handleTimeshareModeChange}
                   onForceRefresh={() => handleTimeshareRefresh(true)}
                   onRefresh={() => handleTimeshareRefresh(false)}
@@ -2462,7 +2535,15 @@ function App() {
                       : undefined
                   }
                 />
-              ) : (
+              ) : null}
+              {auctionOpened && displayInstrument ? <div className="kline-preserved" hidden={chartView !== "auction"}>
+                <AuctionPanel key={activeKey} instrumentKey={activeKey} market={displayInstrument.market}
+                  active={chartView === "auction"} decimals={activeDecimals} previousClose={quote?.previousClose ?? null}
+                  onTimeshare={handleSwitchToTimeshare} onPeriod={handleSelectKlinePeriodFromTimeshare}
+                  onReturnIndex={quickIndexOverride ? () => handleToggleQuickIndex(quickIndexOverride) : undefined}
+                />
+              </div> : null}
+              <div className="kline-preserved" hidden={chartView !== "kline"}>
                 <DailyKlineChart
                   code={code}
                   activeKey={activeKey}
@@ -2492,6 +2573,12 @@ function App() {
                   onPeriodChange={handlePeriodChange}
                   onAdjustChange={handleAdjustChange}
                   onSwitchToTimeshare={handleSwitchToTimeshare}
+                  onSwitchToAuction={handleSwitchToAuction}
+                  active={chartView === "kline"}
+                  signalSettings={signals.settings}
+                  onSignalSettings={(settings) => void signals.saveSettings(settings)}
+                  signalFocus={signalFocus}
+                  recentSignals={signals.recent}
                   onExitQuickIndex={
                     quickIndexOverride
                       ? () => handleToggleQuickIndex(quickIndexOverride)
@@ -2535,7 +2622,7 @@ function App() {
                     setAlertModalOpen(true);
                   }}
                 />
-              )}
+              </div>
             </div>
           ) : (
             <div className="startup-panel">
@@ -2606,6 +2693,23 @@ function App() {
         }} key={eventKey(row)}>{row.time}　{row.code}　{row.name}　{row.typeName}　{row.value}</button>)}</div>
       </aside> : null}
 
+      <button type="button" className="signal-edge" onClick={() => signals.setOpen(true)}>信号监控{signals.unread ? <span className="signal-unread" /> : null}</button>
+      {signals.banner.length ? <aside className="signal-banner" aria-label="技术信号提醒">
+        <header><strong>技术信号 · {signals.banner.length} 条</strong><button type="button" onClick={() => {
+          setSignalTab("feed"); signals.setBanner([]); signals.setOpen(true);
+        }}>信号流水</button><button type="button" onClick={() => signals.setBanner([])} aria-label="关闭技术信号提醒">×</button></header>
+        {signals.banner.map((row) => <button type="button" key={row.id} onClick={() => openSignalChart(row.instrumentKey, row.period, row, "feed")}>
+          <span className="signal-kind" style={{ background: signalColors[row.signal.kind] }}>{signalLabels[row.signal.kind]}</span>
+          <span>{row.name} · {row.periodLabel} · {signalPrice(row.signal.price)}　看 K 线 ↗</span>
+        </button>)}
+      </aside> : null}
+      {signals.opened ? <Suspense fallback={<div className="signal-loading" role="status">正在打开信号监控…</div>}>
+        <SignalMonitorDrawer monitor={signals} tab={signalTab} onTab={setSignalTab} onOpen={openSignalChart} />
+      </Suspense> : null}
+      {signals.testBanner ? <aside className="signal-banner signal-test-banner" role="status">
+        <header><strong>本地信号通知测试</strong><button type="button" onClick={() => signals.setTestBanner(false)} aria-label="关闭本地测试提示">×</button></header>
+      </aside> : null}
+
       {displayInstrument ? (
         <AlertModal
           open={alertModalOpen}
@@ -2629,6 +2733,8 @@ function App() {
       <CloseConfirmModal
         open={closeModalOpen}
         enabledAlertCount={enabledAlertCount}
+        signalCount={signalCount}
+        unusualCount={tdxStatus?.enabled ? tdxStatus.markets.length : 0}
         busy={closeBusy}
         onCancel={() => setCloseModalOpen(false)}
         onHideToTray={handleHideToTray}

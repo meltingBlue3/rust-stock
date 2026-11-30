@@ -1,5 +1,9 @@
 pub mod alerts;
+mod auction;
+mod chart_analysis;
+mod chart_indicators;
 mod commands;
+mod drawings;
 pub mod eastmoney;
 mod fund;
 mod fund_flow;
@@ -10,6 +14,8 @@ pub mod kline_router;
 mod market_board;
 mod monitor;
 mod research;
+mod signal_delivery;
+mod signal_monitor;
 pub mod sina_kline;
 pub mod sina_quote;
 pub mod tdx_mac;
@@ -44,6 +50,10 @@ pub fn run() {
             let tdx_mac_cfg = tdx_mac::MacClientConfig::default();
             let tdx_mac_ex_cfg = tdx_mac_ex::MacExClientConfig::default();
             let tdx_std_cfg = tdx_std::TdxStdConfig::default();
+            app.manage(auction::AuctionRouter {
+                std: tdx_std_cfg.clone(),
+                mac: tdx_mac_cfg.clone(),
+            });
 
             let kline_router = Arc::new(kline_router::KlineRouter::live(
                 tdx_mac_cfg.clone(),
@@ -82,6 +92,13 @@ pub fn run() {
                 .unwrap_or((0, None));
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let signals = Arc::new(signal_monitor::Monitor::new(
+                database_path.clone(),
+                kline_router.clone(),
+                signal_delivery::client()?,
+            )?);
+            app.manage(signals.clone());
+            signals.spawn(app.handle().clone(), shutdown_rx.clone());
             let research_client = research::client()?;
             let unusual = Arc::new(research::unusual::Collector::new(
                 database_path.clone(),
@@ -155,6 +172,20 @@ pub fn run() {
             commands::kline_page,
             commands::timeshare_series,
             commands::tick_transactions,
+            auction::auction_series,
+            chart_analysis::chart_analysis,
+            drawings::chart_drawings,
+            drawings::chart_save_drawing,
+            drawings::chart_delete_drawings,
+            signal_monitor::signal_snapshot,
+            signal_monitor::signal_instrument,
+            signal_monitor::signal_settings,
+            signal_monitor::signal_pool_change,
+            signal_monitor::signal_scan_now,
+            signal_monitor::signal_chart_observe,
+            signal_monitor::signal_test_channel,
+            signal_monitor::signal_events,
+            signal_monitor::signal_stats,
             commands::market_snapshot_refresh,
             commands::market_snapshot_by_date,
             commands::market_snapshot_dates,

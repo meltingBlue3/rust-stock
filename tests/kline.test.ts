@@ -11,6 +11,7 @@ import {
   applyEarlierKlineSuccess,
   applyInitialKlineFailure,
   applyInitialKlineSuccess,
+  applyLiveKlineSuccess,
   barKeyToChartTime,
   beginInitialKlineRequest,
   beginStockSwitchKlineRequest,
@@ -103,6 +104,25 @@ function makePage(
     ...overrides,
   };
 }
+
+test("live K-line refresh replaces the current candle and keeps paged history", () => {
+  const bar = (tradingDate: string, close: number): DailyBar => ({
+    tradingDate, open: 10, high: 15, low: 9, close, volume: 100,
+    amount: 1000, turnoverRate: null, changeValue: null, changePercent: null,
+    amplitude: null, volumeRatio: null,
+  });
+  const timezone = "Asia/Shanghai";
+  const state = applyInitialKlineSuccess(createEmptyKlineState("qfq"), makePage([
+    bar("2026-11-25", 11), bar("2026-11-26", 12),
+  ], { timezone }));
+  const page = makePage([bar("2026-11-26", 13), bar("2026-11-27", 14)], { timezone });
+  const refreshed = applyLiveKlineSuccess(state, page);
+  assert.deepEqual(refreshed.bars.map((row) => row.close), [11, 13, 14]);
+  assert.equal(refreshed.updateMeta.kind, "refresh");
+  assert.equal(refreshed.loaded?.oldestTradingDate, "2026-11-25");
+  assert.equal(applyLiveKlineSuccess(refreshed, page), refreshed);
+  assert.equal(applyLiveKlineSuccess(refreshed, makePage([bar("2026-11-26", 12)], { timezone })), refreshed);
+});
 
 test("an explicit source pin survives pagination and empty fallback pages keep the displayed provenance", () => {
   const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8")) as {

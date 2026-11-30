@@ -1,4 +1,4 @@
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 
 use serde::Serialize;
 use tauri::{
@@ -8,12 +8,13 @@ use tauri::{
 };
 use tauri_plugin_notification::NotificationExt;
 
-use crate::{alerts::AlertEvent, commands::AppState};
+use crate::{alerts::AlertEvent, commands::AppState, signal_monitor};
 
 pub const TRAY_ID: &str = "main-tray";
 const MENU_STATUS: &str = "tray-status";
 const MENU_SHOW: &str = "tray-show";
 const MENU_JUMP_ALERT: &str = "tray-jump-alert";
+const MENU_JUMP_SIGNAL: &str = "tray-jump-signal";
 const MENU_QUIT: &str = "tray-quit";
 
 #[derive(Clone, Serialize)]
@@ -58,9 +59,12 @@ pub fn shutdown_and_exit(app: &AppHandle) {
     app.exit(0);
 }
 
-fn tooltip_text(enabled_alert_count: usize) -> String {
-    if enabled_alert_count > 0 {
-        format!("Rust Stock · 监控 {enabled_alert_count} 条预警")
+fn tooltip_text(app: &AppHandle, enabled_alert_count: usize) -> String {
+    let count = app
+        .try_state::<Arc<signal_monitor::Monitor>>()
+        .map_or(0, |m| m.tray_state().0);
+    if enabled_alert_count > 0 || count > 0 {
+        format!("Rust Stock · 信号 {count} 只 · 价位预警 {enabled_alert_count} 条")
     } else {
         "Rust Stock · 多市场看盘（后台运行中）".to_string()
     }
@@ -71,38 +75,61 @@ fn build_tray_menu(
     enabled_alert_count: usize,
     latest_event: Option<&AlertEvent>,
 ) -> tauri::Result<Menu<tauri::Wry>> {
-    let status_label = tooltip_text(enabled_alert_count);
+    let status_label = tooltip_text(app, enabled_alert_count);
     let status_item = MenuItem::with_id(app, MENU_STATUS, status_label, false, None::<&str>)?;
     let show_item = MenuItem::with_id(app, MENU_SHOW, "打开主窗口", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT, "确认退出（停止监控）", true, None::<&str>)?;
     let sep_top = PredefinedMenuItem::separator(app)?;
     let sep_bottom = PredefinedMenuItem::separator(app)?;
 
-    if let Some(event) = latest_event {
+    let alert_item = if let Some(event) = latest_event {
         let jump_label = format!(
             "⚡ {} ({}) {} · 定位",
             event.name,
             event.ts_code,
             event.formatted_threshold()
         );
-        let jump_item = MenuItem::with_id(app, MENU_JUMP_ALERT, jump_label, true, None::<&str>)?;
-        Menu::with_items(
+        Some(MenuItem::with_id(
             app,
-            &[
-                &status_item,
-                &sep_top,
-                &show_item,
-                &jump_item,
-                &sep_bottom,
-                &quit_item,
-            ],
-        )
+            MENU_JUMP_ALERT,
+            jump_label,
+            true,
+            None::<&str>,
+        )?)
     } else {
-        Menu::with_items(
-            app,
-            &[&status_item, &sep_top, &show_item, &sep_bottom, &quit_item],
-        )
+        None
+    };
+    let signal_item = app
+        .try_state::<Arc<signal_monitor::Monitor>>()
+        .and_then(|m| m.tray_state().1)
+        .map(|event| {
+            MenuItem::with_id(
+                app,
+                MENU_JUMP_SIGNAL,
+                format!(
+                    "最近信号 · {} {} {}",
+                    event.name,
+                    event.period_label,
+                    event.signal.kind.label()
+                ),
+                true,
+                None::<&str>,
+            )
+        })
+        .transpose()?;
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> =
+        vec![&status_item, &sep_top, &show_item];
+    if let Some(item) = &alert_item {
+        items.push(item);
     }
+    if let Some(item) = &signal_item {
+        items.push(item);
+    }
+    items.extend([
+        &sep_bottom as &dyn tauri::menu::IsMenuItem<tauri::Wry>,
+        &quit_item,
+    ]);
+    Menu::with_items(app, &items)
 }
 
 pub fn setup_tray(
@@ -112,6 +139,23 @@ pub fn setup_tray(
 ) -> tauri::Result<()> {
     let action_handle = app.clone();
     let _ = app.notification().on_action(move |performed| {
+        if performed
+            .notification()
+            .and_then(|n| n.extra().get("signalTest"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            show_and_focus_main_window(&action_handle);
+            return;
+        }
+        if let Some(id) = performed
+            .notification()
+            .and_then(|n| n.extra().get("signalEventId"))
+            .and_then(|v| v.as_i64())
+        {
+            signal_monitor::focus(&action_handle, Some(id));
+            return;
+        }
         let extra_ts_code = performed
             .notification()
             .and_then(|n| n.extra().get("tsCode"))
@@ -146,7 +190,7 @@ pub fn setup_tray(
 
     let menu = build_tray_menu(app, enabled_alert_count, latest_event)?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip(tooltip_text(enabled_alert_count))
+        .tooltip(tooltip_text(app, enabled_alert_count))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
@@ -165,6 +209,7 @@ pub fn setup_tray(
         })
         .on_menu_event(|app, event| match event.id().as_ref() {
             MENU_SHOW => show_and_focus_main_window(app),
+            MENU_JUMP_SIGNAL => signal_monitor::focus(app, None),
             MENU_JUMP_ALERT => {
                 let target = app
                     .try_state::<AppState>()
@@ -200,7 +245,7 @@ pub fn refresh_tray(
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
-    let _ = tray.set_tooltip(Some(tooltip_text(enabled_alert_count)));
+    let _ = tray.set_tooltip(Some(tooltip_text(app, enabled_alert_count)));
     if let Ok(menu) = build_tray_menu(app, enabled_alert_count, latest_event) {
         let _ = tray.set_menu(Some(menu));
     }
