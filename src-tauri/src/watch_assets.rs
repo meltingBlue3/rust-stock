@@ -72,6 +72,10 @@ pub(crate) enum Change {
     Holding {
         key: String,
         holding: Holding,
+        #[serde(default)]
+        update_change_alert: bool,
+        #[serde(default)]
+        update_price_alert: bool,
     },
     Reorder {
         keys: Vec<String>,
@@ -209,7 +213,12 @@ fn shortcut(
 fn apply(conn: &mut Connection, change: Change) -> Result<Snapshot> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match change {
-        Change::Holding { key, holding: h } => {
+        Change::Holding {
+            key,
+            holding: h,
+            update_change_alert,
+            update_price_alert,
+        } => {
             ensure!(
                 h.shares >= 0
                     && h.sort_order >= 0
@@ -231,19 +240,23 @@ fn apply(conn: &mut Connection, change: Change) -> Result<Snapshot> {
                 "UPDATE watchlist SET cost_price=?, shares=?, entry_price=?, take_profit=?, stop_loss=?, sort_order=? WHERE id=?",
                 params![h.cost_price, h.shares, h.entry_price, h.take_profit, h.stop_loss, h.sort_order, id],
             )?;
-            shortcut(&tx, &inst, "change_up", "change_pct_up", h.change_alert)?;
-            shortcut(&tx, &inst, "change_down", "change_pct_down", h.change_alert)?;
-            shortcut(
-                &tx,
-                &inst,
-                "price",
-                if h.price_below {
-                    "price_below"
-                } else {
-                    "price_above"
-                },
-                h.price_alert,
-            )?;
+            if update_change_alert {
+                shortcut(&tx, &inst, "change_up", "change_pct_up", h.change_alert)?;
+                shortcut(&tx, &inst, "change_down", "change_pct_down", h.change_alert)?;
+            }
+            if update_price_alert {
+                shortcut(
+                    &tx,
+                    &inst,
+                    "price",
+                    if h.price_below {
+                        "price_below"
+                    } else {
+                        "price_above"
+                    },
+                    h.price_alert,
+                )?;
+            }
         }
         Change::Reorder { keys } => {
             let ids = keys
@@ -457,6 +470,8 @@ mod tests {
             &mut conn,
             Change::Holding {
                 key: key.clone(),
+                update_change_alert: true,
+                update_price_alert: true,
                 holding: Holding {
                     cost_price: 12.5,
                     shares: 100,
@@ -495,6 +510,38 @@ mod tests {
                 .alerts
                 .iter()
                 .any(|rule| rule.rule_type == alerts::AlertRuleType::PriceBelow)
+        );
+        let up = saved
+            .alerts
+            .iter()
+            .find(|rule| rule.rule_type == alerts::AlertRuleType::ChangePctUp)
+            .unwrap();
+        alerts::delete_alert(&mut conn, up.id).unwrap();
+        let edited = apply(
+            &mut conn,
+            Change::Holding {
+                key: key.clone(),
+                holding: Holding {
+                    cost_price: 12.5,
+                    shares: 200,
+                    sort_order: saved.assets[2].holding.sort_order,
+                    change_alert: 3.0,
+                    price_alert: 10.0,
+                    price_below: true,
+                    ..Holding::default()
+                },
+                update_change_alert: false,
+                update_price_alert: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(edited.assets[2].holding.shares, 200);
+        assert_eq!(edited.alerts.len(), 2);
+        assert!(
+            !edited
+                .alerts
+                .iter()
+                .any(|rule| rule.rule_type == alerts::AlertRuleType::ChangePctUp)
         );
         let group = saved
             .labels

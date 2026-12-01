@@ -19,17 +19,21 @@ export type PlanAction = "buy" | "wait" | "observe" | "stop_loss";
 export const planActions: Record<PlanAction, string> = { buy: "买入", wait: "观望", observe: "观察", stop_loss: "止损" };
 export type Rule = "stop_loss" | "trigger" | "first" | "second";
 export const ruleLabels: Record<Rule, string> = { stop_loss: "止损预警", trigger: "情景触发", first: "第一目标", second: "第二目标" };
+const thresholdKeys = ["triggerMin", "triggerMax", "stopLoss", "firstMin", "firstMax", "secondMin", "secondMax"] as const;
+type ThresholdKey = typeof thresholdKeys[number];
+
 export type Scenario = {
   title: string; actionType: PlanAction; ideal: boolean; condition: string; action: string; position: string;
   buyRange: string; stopLossText: string; firstTargetText: string; secondTargetText: string; notes: string;
   triggerMin: number; triggerMax: number; stopLoss: number; firstMin: number; firstMax: number; secondMin: number; secondMax: number;
+  manualThresholds?: ThresholdKey[];
 };
 export type PlanDetails = {
   assessment: string; channels: PlanChannel[]; scenarios: Scenario[]; disciplines: { principle: string; description: string }[];
   summary: string; risk: string; notes: string;
 };
 export type PlanInput = { id: number | null; instrumentKey: string; startDate: string; endDate: string | null;
-  status: PlanState; enableAlert: boolean; details: PlanDetails };
+  status: PlanState; enableAlert: boolean; details: PlanDetails; revision?: number };
 export type Plan = Omit<PlanInput, "id" | "instrumentKey"> & {
   id: number; instrument: Instrument; softDeleted: boolean; revision: number;
   rules?: Record<number, { insideTrigger: boolean; stopAt: number | null; firstDate: string | null; secondDate: string | null }>;
@@ -80,7 +84,7 @@ export function bestScenario(plan: Plan, price: number | null) {
 }
 
 const priceMatch = /(?<![\d.,])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\d.,])\s*(?![ \t]*%)/g;
-export function fillThresholds(s: Scenario): Scenario {
+function derivedThresholds(s: Scenario): Record<ThresholdKey, number> {
   const prices = (text: string) => [...text.matchAll(priceMatch)].map((m) => Number(m[0].replace(/,/g, ""))).filter((value) => value > 0);
   const range = (text: string) => {
     const [first = 0, second = 0] = prices(text);
@@ -89,7 +93,17 @@ export function fillThresholds(s: Scenario): Scenario {
   const [triggerMin, triggerMax] = range(s.buyRange.trim() || s.condition);
   const [firstMin, firstMax] = range(s.firstTargetText);
   const [secondMin, secondMax] = range(s.secondTargetText);
-  return { ...s, triggerMin: s.triggerMin || triggerMin, triggerMax: s.triggerMax || triggerMax,
-    stopLoss: s.stopLoss || prices(s.stopLossText)[0] || 0, firstMin: s.firstMin || firstMin, firstMax: s.firstMax || firstMax,
-    secondMin: s.secondMin || secondMin, secondMax: s.secondMax || secondMax };
+  return { triggerMin, triggerMax, stopLoss: prices(s.stopLossText)[0] ?? 0, firstMin, firstMax, secondMin, secondMax };
+}
+
+export function legacyThresholdOverrides(s: Scenario): ThresholdKey[] {
+  const inferred = derivedThresholds(s);
+  return thresholdKeys.filter((key) => s[key] !== 0 && s[key] !== inferred[key]);
+}
+
+export function fillThresholds(s: Scenario): Scenario {
+  const derived = derivedThresholds(s);
+  const manual = s.manualThresholds ?? thresholdKeys.filter((key) => s[key] !== 0);
+  for (const key of manual) derived[key] = s[key];
+  return { ...s, ...derived };
 }

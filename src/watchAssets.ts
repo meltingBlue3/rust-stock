@@ -11,7 +11,7 @@ export type Holding = {
 export type Asset = Holding & { key: string; labels: number[] };
 export type WatchAssets = { labels: Label[]; assets: Asset[]; alerts: PriceAlert[] };
 export type WatchChange =
-  | { type: "holding"; key: string; holding: Holding }
+  | { type: "holding"; key: string; holding: Holding; updateChangeAlert: boolean; updatePriceAlert: boolean }
   | { type: "reorder"; keys: string[] }
   | { type: "save_label"; id?: number; kind: LabelKind; name: string; sortOrder: number; attach?: string }
   | { type: "delete_label"; id: number }

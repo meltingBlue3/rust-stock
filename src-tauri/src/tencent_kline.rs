@@ -64,7 +64,9 @@ struct TencentStockPayload {
     #[serde(default)]
     qfqday: Vec<Vec<Value>>,
     #[serde(default)]
-    day: Vec<Vec<Value>>,
+    day: Option<Vec<Vec<Value>>>,
+    #[serde(default)]
+    qt: Value,
     #[serde(default)]
     qfqweek: Vec<Vec<Value>>,
     #[serde(default)]
@@ -153,6 +155,11 @@ pub async fn fetch_kline(
         ));
     }
     let req = build_request(client, instrument, period, limit)?;
+    let text = request_body(client, req).await?;
+    parse_response_for_period(&text, instrument, period, requested_adjust, limit)
+}
+
+async fn request_body(client: &Client, req: Request) -> Result<String, TencentKlineError> {
     let resp = client.execute(req).await.map_err(|e| {
         if e.is_timeout() {
             TencentKlineError::Timeout
@@ -163,11 +170,83 @@ pub async fn fetch_kline(
     if !resp.status().is_success() {
         return Err(TencentKlineError::HttpStatus(resp.status().as_u16()));
     }
-    let text = resp
-        .text()
+    resp.text()
         .await
-        .map_err(|e| TencentKlineError::Network(e.to_string()))?;
-    parse_response_for_period(&text, instrument, period, requested_adjust, limit)
+        .map_err(|e| TencentKlineError::Network(e.to_string()))
+}
+
+fn legacy_close_request(
+    client: &Client,
+    code: &str,
+    limit: usize,
+) -> Result<Request, TencentKlineError> {
+    client
+        .get(ENDPOINT)
+        .query(&[("param", format!("{code},day,,,{limit},qfq"))])
+        .header(header::USER_AGENT, USER_AGENT)
+        .build()
+        .map_err(|e| TencentKlineError::Network(e.to_string()))
+}
+
+pub(crate) async fn fetch_legacy_close(
+    client: &Client,
+    instrument: &Instrument,
+    day: NaiveDate,
+    today: NaiveDate,
+) -> Result<Option<f64>, TencentKlineError> {
+    let lookback = ((today - day).num_days() + 10).clamp(30, 1000) as usize;
+    let codes: Vec<String> = match instrument.market.as_ref() {
+        "HK" => vec![format!("hk{}", instrument.symbol)],
+        "US" => crate::tencent::tencent_minute_candidates(instrument)
+            .into_iter()
+            .map(|(_, code)| code)
+            .collect(),
+        _ => instrument.tencent_kline_code().into_iter().collect(),
+    };
+    for code in codes {
+        let req = legacy_close_request(client, &code, lookback)?;
+        let text = request_body(client, req).await?;
+        match parse_legacy_close(&text, &code, day) {
+            found @ Ok(Some(_)) => return found,
+            Ok(None) | Err(TencentKlineError::WrongInstrument) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+fn parse_legacy_close(
+    body: &str,
+    code: &str,
+    day: NaiveDate,
+) -> Result<Option<f64>, TencentKlineError> {
+    let response: TencentKlineResponse =
+        serde_json::from_str(body).map_err(|e| TencentKlineError::Decode(e.to_string()))?;
+    if response.code != 0 {
+        return Err(TencentKlineError::ApiError {
+            code: response.code,
+            msg: response.msg,
+        });
+    }
+    let data = response
+        .data
+        .get(code)
+        .ok_or(TencentKlineError::WrongInstrument)?;
+    // Tencent can echo a wrong US exchange code while returning a one-row quote for the real listing.
+    if let Some(requested) = code.strip_prefix("us")
+        && let Some(actual) = data.qt[code].get(2).and_then(Value::as_str)
+        && !actual.eq_ignore_ascii_case(requested)
+    {
+        return Err(TencentKlineError::WrongInstrument);
+    }
+    let rows = data.day.as_ref().unwrap_or(&data.qfqday);
+    let day = day.to_string();
+    Ok(rows.iter().find_map(|row| {
+        if row.first()?.as_str()? != day {
+            return None;
+        }
+        value_as_f64(row.get(2)?).filter(|price| *price > 0.0)
+    }))
 }
 
 fn value_as_f64(val: &Value) -> Option<f64> {
@@ -235,12 +314,12 @@ pub fn parse_response_for_period(
     let Some(stock_data) = parsed.data.get(&expected_key) else {
         return Err(TencentKlineError::WrongInstrument);
     };
-    let rows = match period {
+    let rows: &[Vec<Value>] = match period {
         KlinePeriod::Day => {
             if !stock_data.qfqday.is_empty() {
                 &stock_data.qfqday
             } else {
-                &stock_data.day
+                stock_data.day.as_deref().unwrap_or_default()
             }
         }
         KlinePeriod::Week => {
@@ -406,6 +485,62 @@ mod tests {
             parse_response(CAPTURED_BODY, &moutai, Adjust::Qfq, 30).unwrap_err(),
             TencentKlineError::WrongInstrument
         );
+    }
+
+    #[test]
+    fn legacy_journal_close_preserves_source_precedence_and_matches_exact_day() {
+        let http = client().unwrap();
+        let req = legacy_close_request(&http, "sz000001", 1000).unwrap();
+        assert_eq!(
+            req.url().as_str(),
+            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sz000001%2Cday%2C%2C%2C1000%2Cqfq"
+        );
+        let day = "2026-11-27".parse().unwrap();
+        let both = r#"{"data":{"sz000001":{"day":[["2026-11-27","12","13"]],"qfqday":[["2026-11-27","10","11"]]}}}"#;
+        let qfq = r#"{"data":{"sz000001":{"qfqday":[["2026-11-27","10","11"],["2026-11-30","11","12"]]}}}"#;
+        assert_eq!(
+            parse_legacy_close(both, "sz000001", day).unwrap(),
+            Some(13.0)
+        );
+        assert_eq!(
+            parse_legacy_close(qfq, "sz000001", day).unwrap(),
+            Some(11.0)
+        );
+        assert_eq!(
+            parse_legacy_close(qfq, "sz000001", day.succ_opt().unwrap()).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_legacy_close(qfq, "sz002202", day),
+            Err(TencentKlineError::WrongInstrument)
+        );
+        let wrong_exchange = r#"{"data":{"usIBM.OQ":{"day":[["2026-11-27","10","11"]],"qt":{"usIBM.OQ":["real","IBM","IBM.N"]}}}}"#;
+        assert_eq!(
+            parse_legacy_close(wrong_exchange, "usIBM.OQ", day),
+            Err(TencentKlineError::WrongInstrument)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "read-only Tencent journal close requests"]
+    async fn live_legacy_journal_closes() {
+        let http = client().unwrap();
+        let day = "2026-11-30".parse().unwrap();
+        for symbol in ["000001.SZ", "02202.HK", "AAPL.US", "IBM.US"] {
+            let instrument = Instrument::lookup(symbol).unwrap();
+            let close = fetch_legacy_close(
+                &http,
+                &instrument,
+                day,
+                crate::alerts::beijing_now().date_naive(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                close.is_some_and(|price| price > 0.0),
+                "{symbol}: {close:?}"
+            );
+        }
     }
 
     #[tokio::test]

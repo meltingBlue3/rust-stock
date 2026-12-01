@@ -10,7 +10,9 @@ use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 
 use super::{Direction, Trade, insert};
-use crate::{commands::AppState, scan::export::save_path, watchlist::with_database};
+use crate::{
+    commands::AppState, instrument::Instrument, scan::export::save_path, watchlist::with_database,
+};
 
 const HEADERS: [&str; 11] = [
     "成交日期",
@@ -130,35 +132,56 @@ fn file_rows(path: &Path) -> Result<Vec<Vec<String>>> {
     Ok(rows)
 }
 
-fn stock_code(code: &str, market: &str) -> String {
+fn import_instrument(code: &str, market: &str) -> Result<Instrument> {
     let upper = market.to_ascii_uppercase();
-    let suffix = if market.contains("上海") || upper == "SH" {
-        "SH"
-    } else if market.contains("深圳") || upper == "SZ" {
-        "SZ"
-    } else if market.contains("北京") || upper == "BJ" {
-        "BJ"
-    } else if market.contains('港') || upper == "HK" {
-        "HK"
-    } else if market.contains('美') || upper == "US" || upper == "NASDAQ" || upper == "NYSE" {
-        "US"
+    let exchange = if market.contains('沪')
+        || market.contains("上海")
+        || matches!(upper.as_str(), "SH" | "SS" | "SSE")
+    {
+        Some("SH")
+    } else if market.contains('深') || matches!(upper.as_str(), "SZ" | "SZSE") {
+        Some("SZ")
+    } else if market.contains("北京")
+        || market.contains("北交")
+        || matches!(upper.as_str(), "BJ" | "BSE")
+    {
+        Some("BJ")
+    } else if market.contains('港') || matches!(upper.as_str(), "HK" | "HKEX" | "SEHK") {
+        Some("HK")
+    } else if market.contains('美') || matches!(upper.as_str(), "US" | "NASDAQ" | "NYSE" | "AMEX")
+    {
+        Some("US")
     } else {
-        ""
+        None
     };
-    if suffix == "US" {
-        return format!("{}.US", code.strip_suffix(".US").unwrap_or(code));
-    }
-    let code = code.strip_suffix(".0").unwrap_or(code);
-    if code.bytes().all(|b| b.is_ascii_digit()) && !code.is_empty() {
-        if suffix == "HK" {
-            return format!("{code:0>5}.HK");
+    ensure!(
+        market.is_empty() || exchange.is_some(),
+        "无法识别交易市场「{market}」。"
+    );
+    let code = code
+        .strip_suffix(".0")
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or(code);
+    ensure!(!code.is_empty(), "证券代码为空。");
+    let instrument = match exchange {
+        Some(market) if code.bytes().all(|b| b.is_ascii_digit()) && market != "US" => {
+            let width = if market == "HK" { 5 } else { 6 };
+            ensure!(code.len() <= width, "证券代码「{code}」与交易市场不符。");
+            Instrument::from_parts(market, &format!("{code:0>width$}"))
         }
-        if !suffix.is_empty() {
-            return format!("{code:0>6}.{suffix}");
+        Some("US") => {
+            let upper = code.to_ascii_uppercase();
+            let symbol = upper.strip_suffix(".US").unwrap_or(&upper);
+            Instrument::from_parts("US", symbol).or_else(|| Instrument::lookup(code).ok())
         }
-        return format!("{code:0>6}");
+        _ => Instrument::lookup(code).ok(),
     }
-    code.to_string()
+    .with_context(|| format!("无法识别证券代码「{code}」。"))?;
+    ensure!(
+        exchange.is_none_or(|market| instrument.market == market),
+        "证券代码「{code}」与交易市场不符。"
+    );
+    Ok(instrument)
 }
 
 fn trade_time(date: &str, time: &str) -> Result<NaiveDateTime> {
@@ -252,7 +275,8 @@ fn parse_row(header: &[String], row: &[String]) -> Result<Option<Trade>> {
     };
     let mut trade = Trade {
         id: None,
-        instrument_key: stock_code(cell(CODES), cell(&["市场名称", "交易市场", "市场"])),
+        instrument_key: import_instrument(cell(CODES), cell(&["市场名称", "交易市场", "市场"]))?
+            .storage_key(),
         direction,
         price,
         quantity: amount.abs() as i64,
@@ -262,7 +286,7 @@ fn parse_row(header: &[String], row: &[String]) -> Result<Option<Trade>> {
         take_profit: 0.0,
         reason: String::new(),
         notes: String::new(),
-        execution_id: cell(&["成交编号", "合同编号", "成交序号"]).to_string(),
+        execution_id: cell(&["成交编号", "合同编号", "成交序号", "委托编号"]).to_string(),
     };
     trade.validate()?;
     Ok(Some(trade))
@@ -462,6 +486,48 @@ mod tests {
             (second.total, second.imported, second.skipped, second.failed),
             (3, 0, 3, 0)
         );
+    }
+
+    #[test]
+    fn broker_import_preserves_market_identity_and_order_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fills.csv");
+        fs::write(
+            &file,
+            concat!(
+                "成交日期,证券代码,交易市场,业务名称,成交价格,成交数量,委托编号\n",
+                "2026-11-30,02202,HKEX,证券买入,10,100,A\n",
+                "2026-11-30,02202,,证券买入,10,100,B\n",
+                "2026-11-30,002202,深圳,证券买入,10,100,C\n",
+                "2026-11-30,02202,未知市场,证券买入,10,100,D\n",
+                "2026-11-30,02202.HK,深圳,证券买入,10,100,E\n",
+            ),
+        )
+        .unwrap();
+        let mut conn = watchlist::open(&dir.path().join("fills.sqlite3")).unwrap();
+        let first = import_rows(&mut conn, file_rows(&file).unwrap()).unwrap();
+        assert_eq!((first.imported, first.skipped, first.failed), (3, 0, 2));
+        let journal = super::super::read(&conn, "2026-12-01".parse().unwrap()).unwrap();
+        let identities: Vec<_> = journal
+            .records
+            .iter()
+            .map(|row| {
+                (
+                    row.input.instrument_key.as_str(),
+                    row.input.execution_id.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            identities,
+            [
+                ("HK:stock:02202", "A"),
+                ("HK:stock:02202", "B"),
+                ("SZ:stock:002202", "C")
+            ]
+        );
+        let second = import_rows(&mut conn, file_rows(&file).unwrap()).unwrap();
+        assert_eq!((second.imported, second.skipped, second.failed), (0, 3, 2));
     }
 
     #[test]

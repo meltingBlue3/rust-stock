@@ -8,7 +8,7 @@ export default function TradingWorkbench({ enabled, visible, tab, onTab, journal
   refreshPlans, openChannels, edit, jump }: {
   enabled: boolean; visible: boolean; tab: Tab; onTab: (value: Tab) => void; journalVersion: number; plans?: PlanSnapshot;
   error: string; sessions: AllMarketSessions | null; detailId: number | null; onDetail: (id: number | null) => void;
-  refreshPlans: () => void; openChannels: () => void; edit: (draft: Editor) => void; jump: (target: Jump) => void;
+  refreshPlans: () => Promise<void>; openChannels: () => void; edit: (draft: Editor) => void; jump: (target: Jump) => void;
 }) {
   return <main className="phase4e-workbench" hidden={!visible}>
     <nav className="phase4e-tabs" aria-label="交易计划页签">

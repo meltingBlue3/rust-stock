@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { instrumentCurrency, instrumentKey } from "../../quotes.ts";
-import { beijingDateTime, effectivePrice, fillThresholds, numeric, planActions, planChannels, planStates,
+import { beijingDateTime, effectivePrice, fillThresholds, legacyThresholdOverrides, numeric, planActions, planChannels, planStates,
   type Editor, type PlanAction, type PlanChannel, type PlanDetails, type PlanInput, type PlanState, type Scenario, type TradeInput } from "../../trading.ts";
 import type { Instrument, Quote } from "../../types.ts";
 import { Dialog, InstrumentPicker } from "./shared.tsx";
@@ -93,7 +93,7 @@ function TradeEditor({ draft, close, saved }: Omit<Props, "draft"> & { draft: Ex
 const emptyScenario = (): Scenario => ({
   title: "", actionType: "buy", ideal: false, condition: "", action: "", position: "", buyRange: "", stopLossText: "",
   firstTargetText: "", secondTargetText: "", notes: "", triggerMin: 0, triggerMax: 0, stopLoss: 0,
-  firstMin: 0, firstMax: 0, secondMin: 0, secondMax: 0,
+  firstMin: 0, firstMax: 0, secondMin: 0, secondMax: 0, manualThresholds: [],
 });
 const scenarioTexts = [
   ["title", "情景标题"], ["condition", "触发条件"], ["action", "动作建议"], ["position", "仓位"],
@@ -117,7 +117,10 @@ function PlanEditor({ draft, close, saved }: Omit<Props, "draft"> & { draft: Ext
     assessment: plan?.details.assessment ?? "", channels: plan?.details.channels ?? [],
     summary: plan?.details.summary ?? "", risk: plan?.details.risk ?? "", notes: plan?.details.notes ?? "",
   }));
-  const [scenarios, setScenarios] = useState<DraftScenario[]>(() => (plan?.details.scenarios ?? [emptyScenario()]).map((scenario, formKey) => ({ ...scenario, formKey })));
+  const [scenarios, setScenarios] = useState<DraftScenario[]>(() =>
+    (plan?.details.scenarios ?? [emptyScenario()]).map((scenario, formKey) => ({
+      ...scenario, formKey, manualThresholds: scenario.manualThresholds ?? legacyThresholdOverrides(scenario),
+    })));
   const [disciplines, setDisciplines] = useState<DraftDiscipline[]>(() => (plan?.details.disciplines ?? [{ principle: "", description: "" }]).map((rule, formKey) => ({ ...rule, formKey })));
   const [nextKey, setNextKey] = useState(scenarios.length + disciplines.length);
   const [busy, setBusy] = useState(false);
@@ -134,8 +137,8 @@ function PlanEditor({ draft, close, saved }: Omit<Props, "draft"> & { draft: Ext
     if (!stock) { setError("请选择标的。"); return; }
     setBusy(true); setError("");
     try {
-      const input: PlanInput = { id: plan?.id ?? null, instrumentKey: instrumentKey(stock), startDate, endDate: endDate || null, status,
-        enableAlert, details: { ...fields, scenarios: scenarios.map(({ formKey: _key, ...scenario }) => scenario),
+      const input: PlanInput = { id: plan?.id ?? null, revision: plan?.revision, instrumentKey: instrumentKey(stock), startDate, endDate: endDate || null, status,
+        enableAlert, details: { ...fields, scenarios: scenarios.map(({ formKey: _key, ...scenario }) => fillThresholds(scenario)),
           disciplines: disciplines.map(({ formKey: _key, ...item }) => item) } };
       await invoke("operation_plan_save", { plan: input });
       saved("plan");
@@ -180,7 +183,13 @@ function PlanEditor({ draft, close, saved }: Omit<Props, "draft"> & { draft: Ext
       </div>
       <details className="phase4e-thresholds"><summary>量化监控条件</summary>
         <div className="phase4e-form-grid three">{thresholdFields.map(([field, label]) => <label key={field}>{label}
-          <input type="number" min="0" step="any" value={s[field] || ""} onChange={(event) => patchScenario(s.formKey, { [field]: Number(event.target.value) })} />
+          <input type="number" min="0" step="any" value={s[field] || (s.manualThresholds?.includes(field) ? 0 : "")}
+            onChange={(event) => {
+              const raw = event.target.value;
+              const overrides = (s.manualThresholds ?? []).filter((key) => key !== field);
+              if (raw !== "") overrides.push(field);
+              patchScenario(s.formKey, { [field]: Number(raw), manualThresholds: overrides });
+            }} />
         </label>)}</div>
       </details>
     </section>)}

@@ -2942,7 +2942,7 @@ function App() {
       {tradingOpened ? <Suspense fallback={mode === "trading" ? <main className="workbench" role="status">正在打开交易与计划工作台…</main> : null}>
         <TradingWorkbench enabled={workspaceReady} visible={mode === "trading"} tab={tradingTab} onTab={setTradingTab} journalVersion={journalVersion}
           plans={planMonitor.data} error={planMonitor.error || startupError} sessions={marketSessions} detailId={planDetail} onDetail={setPlanDetail}
-          refreshPlans={() => void reloadPlans()} openChannels={() => { setSignalTab("channels"); signals.setOpen(true); }}
+          refreshPlans={reloadPlans} openChannels={() => { setSignalTab("channels"); signals.setOpen(true); }}
           edit={setTradingEditor} jump={openTradingStock} />
       </Suspense> : null}
       {tradingEditor ? <Suspense fallback={<div className="signal-loading" role="status">正在打开表单…</div>}>

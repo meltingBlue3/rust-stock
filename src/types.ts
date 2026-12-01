@@ -89,6 +89,8 @@ export type ExtendedQuote = {
   change: number | null;
   changePercent: number | null;
   time: string;
+  tradingDate?: string | null;
+  exchangeTime?: string | null;
 };
 
 export type Quote = {

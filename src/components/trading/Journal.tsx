@@ -179,7 +179,7 @@ export function Journal({ enabled, visible, version, sessions, edit, jump }: {
               <td><span className={"phase4e-tag " + row.direction}>{row.direction === "buy" ? "买入" : "卖出"}</span></td>
               <td><NumberCell value={row.price} decimals={decimals} /></td><td>{row.quantity.toLocaleString("zh-CN")}</td>
               <td><NumberCell value={row.price * row.quantity} /></td><td><NumberCell value={row.fee} /></td>
-              <td><NumberCell value={r.close} decimals={decimals} /> <span className={"phase4e-tag " + (historical ? "" : "live")} title={historical ? "历史交易日不复权收盘" : "实时报价"}>
+              <td><NumberCell value={r.close} decimals={decimals} /> <span className={"phase4e-tag " + (historical ? "" : "live")} title={historical ? "历史交易日收盘快照" : "实时报价"}>
                 {historical ? r.close === null ? "待补" : "快照" : live.stale.has(row.instrumentKey) ? "旧" : "实时"}
               </span></td>
               <td><NumberCell value={r.pnl} sign /> {row.direction === "buy" ? <small>{r.remaining ? "余 " + r.remaining + " 股" : "已清仓"}</small>

@@ -17,6 +17,7 @@ use crate::{
     kline::{KlineCutoff, KlinePeriod},
     kline_router::KlineRouter,
     tdx_mac::Adjust,
+    tencent_kline,
     watchlist::with_database,
 };
 
@@ -205,8 +206,9 @@ pub(crate) async fn trading_save(
     if day < beijing_now().date_naive() {
         let path = state.database_path.clone();
         let router = state.kline_router.clone();
+        let client = state.quote_client.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = backfill(path, &router).await;
+            let _ = backfill(path, &router, &client).await;
         });
     }
     Ok(())
@@ -242,7 +244,12 @@ pub(crate) async fn trading_frequency(
 
 #[tauri::command]
 pub(crate) async fn trading_backfill(state: State<'_, AppState>) -> Result<bool, String> {
-    backfill(state.database_path.clone(), &state.kline_router).await
+    backfill(
+        state.database_path.clone(),
+        &state.kline_router,
+        &state.quote_client,
+    )
+    .await
 }
 
 fn session_finished(instrument: &Instrument, day: NaiveDate, now: DateTime<Utc>) -> bool {
@@ -265,13 +272,17 @@ fn session_finished(instrument: &Instrument, day: NaiveDate, now: DateTime<Utc>)
     day < local.date_naive() || (day == local.date_naive() && local.time() >= close)
 }
 
-async fn backfill(path: PathBuf, router: &KlineRouter) -> Result<bool, String> {
+async fn backfill(
+    path: PathBuf,
+    router: &KlineRouter,
+    client: &reqwest::Client,
+) -> Result<bool, String> {
     let now = beijing_now();
     let today = now.date_naive();
     let stamp = now.timestamp();
     let (jobs, reused) = with_database(path.clone(), move |conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // A newly imported or edited row can reuse the exact same unadjusted close.
+        // Reuse a recorded close for the same instrument and exchange date.
         let reused = tx.execute(
             "UPDATE trading_records AS missing SET close_price = (
                 SELECT existing.close_price FROM trading_records AS existing
@@ -304,6 +315,19 @@ async fn backfill(path: PathBuf, router: &KlineRouter) -> Result<bool, String> {
             let instrument = Instrument::lookup(&key).ok()?;
             if !session_finished(&instrument, day, now.with_timezone(&Utc)) {
                 return None;
+            }
+            if instrument.supports_a_share_kline()
+                || matches!(instrument.market.as_ref(), "HK" | "US")
+            {
+                if let Ok(Some(price)) =
+                    tencent_kline::fetch_legacy_close(client, &instrument, day, today).await
+                {
+                    return Some((key, day, price));
+                }
+                // Older Tencent queries do not cover every US security. Keep the exchange-day fallback there.
+                if instrument.market != "US" {
+                    return None;
+                }
             }
             let cutoff = KlineCutoff::Date(day.succ_opt()?);
             let page = router

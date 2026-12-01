@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use futures_util::{StreamExt, stream};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -18,9 +18,7 @@ use crate::{
     commands::AppState,
     instrument::Instrument,
     signal_delivery::{self, Channel, Channels},
-    signal_monitor,
-    tencent::{self, Quote},
-    tray,
+    signal_monitor, tencent, tray,
     watchlist::with_database,
 };
 
@@ -66,6 +64,18 @@ enum Action {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+enum Threshold {
+    TriggerMin,
+    TriggerMax,
+    StopLoss,
+    FirstMin,
+    FirstMax,
+    SecondMin,
+    SecondMax,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Scenario {
     title: String,
     action_type: Action,
@@ -85,6 +95,8 @@ struct Scenario {
     first_max: f64,
     second_min: f64,
     second_max: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manual_thresholds: Option<Vec<Threshold>>,
 }
 
 impl Scenario {
@@ -123,6 +135,7 @@ struct Details {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlanInput {
     id: Option<i64>,
+    revision: Option<i64>,
     instrument_key: String,
     start_date: NaiveDate,
     end_date: Option<NaiveDate>,
@@ -384,47 +397,81 @@ pub(crate) async fn operation_plan_save(
     plan: PlanInput,
     state: State<'_, AppState>,
 ) -> Result<i64, String> {
-    with_database(state.database_path.clone(), move |conn| {
-        let key = Instrument::lookup(&plan.instrument_key).map_err(anyhow::Error::msg)?.storage_key();
-        ensure!(plan.end_date.is_none_or(|date| date >= plan.start_date), "结束日期不能早于开始日期。");
-        ensure!(!plan.details.scenarios.is_empty() && !plan.details.disciplines.is_empty(), "至少添加一个情景和一条操作纪律。");
-        for s in &plan.details.scenarios {
-            ensure!(s.thresholds()
-                .iter().all(|v| v.is_finite() && *v >= 0.0), "量化价位须为非负数。");
-            ensure!((s.trigger_min == 0.0 && s.trigger_max == 0.0) || (s.trigger_min > 0.0 && s.trigger_max >= s.trigger_min), "请填写有效的触发区间上下限。");
-            ensure!((s.first_max == 0.0 || (s.first_min > 0.0 && s.first_max >= s.first_min)) &&
-                (s.second_max == 0.0 || (s.second_min > 0.0 && s.second_max >= s.second_min)), "目标区间上限不得小于下限。");
-        }
-        let details = serde_json::to_string(&plan.details)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = if let Some(id) = plan.id {
-            let old: (String, NaiveDate, String) = tx.query_row(
-                "SELECT instrument_key,start_date,details FROM operation_plans WHERE id=? AND removed_at IS NULL", [id],
-                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-            )?;
+    with_database(state.database_path.clone(), move |conn| save(conn, plan)).await
+}
+
+fn save(conn: &mut Connection, plan: PlanInput) -> Result<i64> {
+    let key = Instrument::lookup(&plan.instrument_key)
+        .map_err(anyhow::Error::msg)?
+        .storage_key();
+    ensure!(
+        plan.end_date.is_none_or(|date| date >= plan.start_date),
+        "结束日期不能早于开始日期。"
+    );
+    ensure!(
+        !plan.details.scenarios.is_empty() && !plan.details.disciplines.is_empty(),
+        "至少添加一个情景和一条操作纪律。"
+    );
+    for s in &plan.details.scenarios {
+        ensure!(
+            s.thresholds().iter().all(|v| v.is_finite() && *v >= 0.0),
+            "量化价位须为非负数。"
+        );
+        ensure!(
+            (s.trigger_min == 0.0 && s.trigger_max == 0.0)
+                || (s.trigger_min > 0.0 && s.trigger_max >= s.trigger_min),
+            "请填写有效的触发区间上下限。"
+        );
+        ensure!(
+            (s.first_max == 0.0 || (s.first_min > 0.0 && s.first_max >= s.first_min))
+                && (s.second_max == 0.0 || (s.second_min > 0.0 && s.second_max >= s.second_min)),
+            "目标区间上限不得小于下限。"
+        );
+    }
+    let details = serde_json::to_string(&plan.details)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = if let Some(id) = plan.id {
+        let old: (String, NaiveDate, String, i64) = tx.query_row(
+            "SELECT instrument_key,start_date,details,revision FROM operation_plans WHERE id=? AND removed_at IS NULL", [id],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        )?;
+        ensure!(
+            plan.revision == Some(old.3),
+            "操作计划已更新，请重新打开编辑。"
+        );
+        tx.execute(
+            "UPDATE operation_plans SET instrument_key=?,start_date=?,end_date=?,status=?,enable_alert=?,details=?,revision=revision+1 WHERE id=?",
+            params![key,plan.start_date,plan.end_date,plan.status.as_str(),plan.enable_alert,details,id],
+        )?;
+        let old_details: Details = serde_json::from_str(&old.2)?;
+        if old.0 != key || old.1 != plan.start_date {
             tx.execute(
-                "UPDATE operation_plans SET instrument_key=?,start_date=?,end_date=?,status=?,enable_alert=?,details=?,revision=revision+1 WHERE id=?",
-                params![key,plan.start_date,plan.end_date,plan.status.as_str(),plan.enable_alert,details,id],
+                "DELETE FROM operation_plan_rule_state WHERE plan_id=?",
+                [id],
             )?;
-            let old_details: Details = serde_json::from_str(&old.2)?;
-            if old.0 != key || old.1 != plan.start_date {
-                tx.execute("DELETE FROM operation_plan_rule_state WHERE plan_id=?", [id])?;
-            } else {
-                for (index, previous) in old_details.scenarios.iter().enumerate() {
-                    if plan.details.scenarios.get(index).is_none_or(|scenario| scenario.thresholds() != previous.thresholds()) {
-                        tx.execute("DELETE FROM operation_plan_rule_state WHERE plan_id=? AND scenario=?", params![id, index as i64])?;
-                    }
+        } else {
+            for (index, previous) in old_details.scenarios.iter().enumerate() {
+                if plan
+                    .details
+                    .scenarios
+                    .get(index)
+                    .is_none_or(|scenario| scenario.thresholds() != previous.thresholds())
+                {
+                    tx.execute(
+                        "DELETE FROM operation_plan_rule_state WHERE plan_id=? AND scenario=?",
+                        params![id, index as i64],
+                    )?;
                 }
             }
-            id
-        } else {
-            tx.execute("INSERT INTO operation_plans(instrument_key,start_date,end_date,status,enable_alert,details) VALUES(?,?,?,?,?,?)",
-                params![key,plan.start_date,plan.end_date,plan.status.as_str(),plan.enable_alert,details])?;
-            tx.last_insert_rowid()
-        };
-        tx.commit()?;
-        Ok(id)
-    }).await
+        }
+        id
+    } else {
+        tx.execute("INSERT INTO operation_plans(instrument_key,start_date,end_date,status,enable_alert,details) VALUES(?,?,?,?,?,?)",
+            params![key,plan.start_date,plan.end_date,plan.status.as_str(),plan.enable_alert,details])?;
+        tx.last_insert_rowid()
+    };
+    tx.commit()?;
+    Ok(id)
 }
 
 #[tauri::command]
@@ -470,10 +517,15 @@ struct Delivery {
     channels: Vec<PlanChannel>,
 }
 
+struct PlanQuote {
+    price: f64,
+    exchange_day: NaiveDate,
+}
+
 fn record(
     conn: &mut Connection,
     active: HashMap<i64, i64>,
-    quotes: HashMap<String, Quote>,
+    quotes: HashMap<String, PlanQuote>,
     today: NaiveDate,
     stamp: i64,
 ) -> Result<(Vec<Delivery>, MonitorStatus, Channels)> {
@@ -486,13 +538,17 @@ fn record(
             continue;
         }
         let key = p.instrument.storage_key();
-        let Some(price) = quotes.get(&key).and_then(Quote::effective_price) else {
+        let Some(&PlanQuote {
+            price,
+            exchange_day,
+        }) = quotes.get(&key)
+        else {
             continue;
         };
         for (idx, scenario) in p.details.scenarios.iter().enumerate() {
             let state = p.rules.entry(idx).or_default();
             let before = *state;
-            let hits = evaluate(scenario, state, price, stamp, today);
+            let hits = evaluate(scenario, state, price, stamp, exchange_day);
             if before != *state {
                 tx.execute(
                     "INSERT INTO operation_plan_rule_state VALUES(?,?,?,?,?,?) ON CONFLICT(plan_id,scenario) DO UPDATE SET
@@ -553,6 +609,15 @@ fn record(
     Ok((outgoing, status, channels))
 }
 
+fn monitored_session(
+    instrument: &Instrument,
+    now: DateTime<Utc>,
+) -> Option<(MarketSessionKind, TradingPhase)> {
+    let kind = MarketSessionKind::from_instrument_parts(&instrument.market, &instrument.symbol)?;
+    let phase = alerts::market_trading_phase(kind, now, false);
+    alerts::is_phase_active(kind, phase).then_some((kind, phase))
+}
+
 async fn poll(
     app: &AppHandle,
     path: PathBuf,
@@ -568,12 +633,10 @@ async fn poll(
     let mut kinds = HashSet::new();
     for p in plans.iter().filter(|p| p.effective(today)) {
         let inst = &p.instrument;
-        if let Some(kind) = MarketSessionKind::from_instrument_parts(&inst.market, &inst.symbol)
-            && alerts::market_trading_phase(kind, now, false) == TradingPhase::Open
-        {
+        if let Some((kind, phase)) = monitored_session(inst, now) {
             kinds.insert(kind);
             active.insert(p.id, p.revision);
-            instruments.insert(inst.storage_key(), (inst.clone(), kind));
+            instruments.insert(inst.storage_key(), (inst.clone(), kind, phase));
         }
     }
     let closed = stream::iter(kinds)
@@ -592,10 +655,10 @@ async fn poll(
         .filter_map(|(kind, closed)| async move { closed.then_some(kind) })
         .collect::<HashSet<_>>()
         .await;
-    instruments.retain(|_, (_, kind)| !closed.contains(kind));
+    instruments.retain(|_, (_, kind, _)| !closed.contains(kind));
     let requested = instruments
         .values()
-        .map(|(inst, _)| inst.clone())
+        .map(|(inst, _, _)| inst.clone())
         .collect::<Vec<_>>();
     let mut quotes = HashMap::new();
     if !requested.is_empty()
@@ -603,11 +666,18 @@ async fn poll(
     {
         for quote in batch.quotes {
             let key = quote.storage_key();
-            if let Some((_, kind)) = instruments.get(&key) {
-                // Reject yesterday's quote when a market has just opened or its feed is stale.
-                let day = now.with_timezone(&kind.timezone()).date_naive().to_string();
-                if quote.trading_date.as_deref() == Some(&day) {
-                    quotes.insert(key, quote);
+            if let Some((_, kind, phase)) = instruments.get(&key) {
+                let exchange_day = now.with_timezone(&kind.timezone()).date_naive();
+                if let Some(price) =
+                    alerts::market_observation_price(&quote, *phase, &exchange_day.to_string())
+                {
+                    quotes.insert(
+                        key,
+                        PlanQuote {
+                            price,
+                            exchange_day,
+                        },
+                    );
                 }
             }
         }
@@ -701,9 +771,8 @@ pub(crate) fn focus(app: &AppHandle, id: Option<i64>, event: Option<i64>) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn stop_loss_short_circuits_and_targets_reset_only_on_the_next_day() {
-        let scenario = Scenario {
+    fn sample_scenario() -> Scenario {
+        Scenario {
             title: "回调".into(),
             action_type: Action::Buy,
             ideal: true,
@@ -722,7 +791,144 @@ mod tests {
             first_max: 12.5,
             second_min: 15.0,
             second_max: 16.0,
-        };
+            manual_thresholds: None,
+        }
+    }
+
+    fn sample_plan(today: NaiveDate) -> PlanInput {
+        PlanInput {
+            id: None,
+            revision: None,
+            instrument_key: "US:stock:AAPL".into(),
+            start_date: today,
+            end_date: Some(today.succ_opt().unwrap()),
+            status: Status::Pending,
+            enable_alert: true,
+            details: Details {
+                assessment: String::new(),
+                channels: vec![PlanChannel::App],
+                scenarios: vec![sample_scenario()],
+                disciplines: vec![Discipline {
+                    principle: "测试".into(),
+                    description: String::new(),
+                }],
+                summary: String::new(),
+                risk: String::new(),
+                notes: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn stale_plan_edit_cannot_restore_a_disabled_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::watchlist::open(&dir.path().join("plans.sqlite3")).unwrap();
+        let today = "2026-12-02".parse().unwrap();
+        let id = save(&mut conn, sample_plan(today)).unwrap();
+        conn.execute(
+            "UPDATE operation_plans SET enable_alert=0, revision=revision+1 WHERE id=?",
+            [id],
+        )
+        .unwrap();
+
+        let mut stale = sample_plan(today);
+        stale.id = Some(id);
+        stale.revision = Some(1);
+        stale.details.notes = "编辑备注".into();
+        assert!(save(&mut conn, stale).is_err());
+
+        let mut fresh = sample_plan(today);
+        fresh.id = Some(id);
+        fresh.revision = Some(2);
+        fresh.enable_alert = false;
+        fresh.details.notes = "编辑备注".into();
+        assert_eq!(save(&mut conn, fresh).unwrap(), id);
+        let plans = read_plans(&conn, false).unwrap();
+        assert!(!plans[0].enable_alert);
+        assert_eq!(plans[0].details.notes, "编辑备注");
+    }
+
+    #[test]
+    fn us_plan_uses_only_matching_extended_session_prices() {
+        let instrument = Instrument::lookup("AAPL.US").unwrap();
+        let captured = include_bytes!("../../tests/fixtures/sina-us-batch.gb18030");
+        let mut quote = crate::sina_quote::parse_single(captured, &instrument).unwrap();
+        let pre_time = "2026-11-27T10:03:00Z".parse().unwrap();
+        let post_time = "2026-11-27T22:03:00Z".parse().unwrap();
+        let pre_phase = monitored_session(&instrument, pre_time).unwrap().1;
+        let post_phase = monitored_session(&instrument, post_time).unwrap().1;
+        assert_eq!(pre_phase, TradingPhase::PreMarket);
+        assert_eq!(post_phase, TradingPhase::PostMarket);
+        assert!(monitored_session(&instrument, "2026-11-28T04:00:00Z".parse().unwrap()).is_none());
+        assert_eq!(
+            alerts::market_observation_price(&quote, pre_phase, "2026-11-27"),
+            Some(359.20)
+        );
+        assert_eq!(
+            alerts::market_observation_price(&quote, pre_phase, "2026-11-30"),
+            None
+        );
+        assert_eq!(
+            alerts::market_observation_price(&quote, post_phase, "2026-11-27"),
+            None
+        );
+        let extended = quote.extended_quote.as_mut().unwrap();
+        extended.session = "post";
+        extended.exchange_time = Some("17:02:00".into());
+        assert_eq!(
+            alerts::market_observation_price(&quote, post_phase, "2026-11-27"),
+            Some(359.20)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::watchlist::open(&dir.path().join("plans.sqlite3")).unwrap();
+        let exchange_day: NaiveDate = "2026-11-27".parse().unwrap();
+        let today = exchange_day.succ_opt().unwrap(); // Beijing date during the US after-hours session.
+        let mut plan = sample_plan(exchange_day);
+        let scenario = &mut plan.details.scenarios[0];
+        scenario.first_min = 358.0;
+        scenario.first_max = 360.0;
+        scenario.second_min = 370.0;
+        scenario.second_max = 375.0;
+        let id = save(&mut conn, plan).unwrap();
+        let price = alerts::market_observation_price(&quote, post_phase, "2026-11-27").unwrap();
+        let (deliveries, status, _) = record(
+            &mut conn,
+            HashMap::from([(id, 1)]),
+            HashMap::from([(
+                instrument.storage_key(),
+                PlanQuote {
+                    price,
+                    exchange_day,
+                },
+            )]),
+            exchange_day,
+            pre_time.timestamp(),
+        )
+        .unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].event.rule, "first");
+        assert_eq!(status.unread[0].price, 359.20);
+        let (at_night, _, _) = record(
+            &mut conn,
+            HashMap::from([(id, 1)]),
+            HashMap::from([(
+                instrument.storage_key(),
+                PlanQuote {
+                    price,
+                    exchange_day,
+                },
+            )]),
+            today,
+            post_time.timestamp(),
+        )
+        .unwrap();
+        assert!(at_night.is_empty());
+    }
+
+    #[test]
+    fn stop_loss_short_circuits_and_targets_reset_only_on_the_next_day() {
+        let scenario = sample_scenario();
         let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
         let mut state = RuleState::default();
         assert_eq!(

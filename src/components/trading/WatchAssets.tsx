@@ -77,22 +77,33 @@ const cashFields = [
 
 function HoldingEditor({ stock, asset, quote, change, close }: Common & { stock: Instrument; asset?: Asset; quote?: Quote | null }) {
   const [holding, setHolding] = useState<Holding>(() => asset ? { ...asset } : { ...defaults });
+  const [updateChangeAlert, setUpdateChangeAlert] = useState(false);
+  const [updatePriceAlert, setUpdatePriceAlert] = useState(false);
   const { busy, error, run } = useChange(change);
   const calc = calculateHolding(holding, quote);
   const currency = instrumentCurrency(stock);
   return <Dialog title="成本、持仓与提醒设置" close={close} busy={busy}>
     <form className="phase4e-dialog-form" onSubmit={(event) => {
       event.preventDefault();
-      void run({ type: "holding", key: instrumentKey(stock), holding }, close);
+      void run({ type: "holding", key: instrumentKey(stock), holding, updateChangeAlert, updatePriceAlert }, close);
     }}>
       <div className="phase4e-dialog-body">
         <StockLabel stock={stock} />
         <div className="phase4e-form-grid two">
           {cashFields.map(([field, label]) => <label key={field}>{label}{["costPrice", "entryPrice", "takeProfit", "stopLoss", "priceAlert"].includes(field) && currency ? " · " + currency : ""}
             <input type="number" min="0" step={["shares", "sortOrder"].includes(field) ? "1" : "any"} value={holding[field] || ""}
-              onChange={(event) => setHolding({ ...holding, [field]: Number(event.target.value) })} />
+              onChange={(event) => {
+                const value = Number(event.target.value);
+                setHolding((current) => ({ ...current, [field]: value }));
+                if (field === "changeAlert") setUpdateChangeAlert(true);
+                if (field === "priceAlert") setUpdatePriceAlert(true);
+              }} />
           </label>)}
-          <label>股价提醒方向<select value={holding.priceBelow ? "below" : "above"} onChange={(event) => setHolding({ ...holding, priceBelow: event.target.value === "below" })}>
+          <label>股价提醒方向<select value={holding.priceBelow ? "below" : "above"} onChange={(event) => {
+            const priceBelow = event.target.value === "below";
+            setHolding((current) => ({ ...current, priceBelow }));
+            setUpdatePriceAlert(true);
+          }}>
             <option value="above">现价 ≥ 提醒价</option><option value="below">现价 ≤ 提醒价</option></select></label>
         </div>
         <p className="phase4e-holding-strip">估算市值 <NumberCell value={calc.value} /> {currency} · 估算浮盈 <NumberCell value={calc.pnl} sign />（<NumberCell value={calc.rate} percent sign />）</p>

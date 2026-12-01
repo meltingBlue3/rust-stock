@@ -16,6 +16,25 @@ const empty = (): Stats => ({
   dayRealized: 0, dayFloating: 0, dayBuyFee: 0, daySoldCost: 0, pnl: 0, returnPct: 0, dayPnl: 0, dayReturnPct: 0, unpriced: 0,
 });
 
+const easternOffset = new Intl.DateTimeFormat("en", {
+  timeZone: "America/New_York", timeZoneName: "shortOffset", hour: "numeric",
+});
+const hourMs = 60 * 60 * 1000;
+
+function quoteMatchesBeijingDay(quote: Quote | undefined, today: string) {
+  if (!quote?.tradingDate) return false;
+  if (quote.market !== "US") return quote.tradingDate === today;
+  if (!quote.time) return false;
+
+  // US quotes are stamped in New York. The journal rolls over at midnight in Beijing.
+  const wallClock = new Date(quote.tradingDate + "T" + quote.time + "Z");
+  if (!Number.isFinite(wallClock.getTime())) return false;
+  const offset = easternOffset.formatToParts(wallClock).find((part) => part.type === "timeZoneName");
+  if (!offset) return false;
+  const beijing = new Date(wallClock.getTime() + (8 - Number(offset.value.slice(3))) * hourMs);
+  return beijing.toISOString().slice(0, 10) === today;
+}
+
 export function calculateFifo(records: TradeRow[], quotes: Record<string, Quote>, today: string) {
   const currencies = new Map<string, Stats>();
   const books = new Map<string, Book>();
@@ -72,6 +91,7 @@ export function calculateFifo(records: TradeRow[], quotes: Record<string, Quote>
   for (const [key, book] of books) {
     const quote = quotes[key];
     const mark = effectivePrice(quote);
+    const dayMark = quoteMatchesBeijingDay(quote, today) ? mark : null;
     for (const lot of book.lots) {
       const { record, remaining } = lot;
       const day = record.tradingTime.slice(0, 10);
@@ -89,9 +109,9 @@ export function calculateFifo(records: TradeRow[], quotes: Record<string, Quote>
       const valuation = mark ?? record.closePrice;
       if (valuation === null) stats.unpriced++;
       stats.value += (valuation ?? record.price) * remaining;
-      if (mark !== null) {
-        if (day === today) stats.dayFloating += (mark - record.price) * remaining;
-        else if (day < today && quote.previousClose && quote.previousClose > 0) stats.dayFloating += (mark - quote.previousClose) * remaining;
+      if (dayMark !== null) {
+        if (day === today) stats.dayFloating += (dayMark - record.price) * remaining;
+        else if (day < today && quote.previousClose && quote.previousClose > 0) stats.dayFloating += (dayMark - quote.previousClose) * remaining;
       }
       positions.push({ ...lot, mark: valuation, fee, pnl: valuation === null ? null : (valuation - record.price) * remaining - fee });
     }

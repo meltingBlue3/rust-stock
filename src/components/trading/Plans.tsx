@@ -108,8 +108,16 @@ function LevelScale({ scenario, price }: { scenario: Scenario; price: number | n
   </div>;
 }
 
-function PlanDetail({ plan, today, quote, close, edit, jump }: {
-  plan: Plan; today: string; quote?: Quote; close: () => void; edit: (draft: Editor) => void; jump: (target: Jump) => void;
+function planQuote(quote: Quote | undefined, sessions: AllMarketSessions | null) {
+  const us = sessions?.us;
+  if (quote?.market !== "US" || (us?.phase !== "pre" && us?.phase !== "post")) return quote;
+  const extended = quote.extendedQuote;
+  if (!extended || extended.session !== us.phase || extended.tradingDate !== us.exchangeDate || !extended.exchangeTime) return undefined;
+  return { ...quote, price: extended.price, changePercent: extended.changePercent, tradingDate: extended.tradingDate, time: extended.exchangeTime };
+}
+
+function PlanDetail({ plan, exchangeDate, quote, close, edit, jump, updating }: {
+  plan: Plan; exchangeDate: string; quote?: Quote; close: () => void; updating: boolean; edit: (draft: Editor) => void; jump: (target: Jump) => void;
 }) {
   const price = effectivePrice(quote);
   const scenario = bestScenario(plan, price);
@@ -144,8 +152,8 @@ function PlanDetail({ plan, today, quote, close, edit, jump }: {
             <div className="phase4e-rule-state">
               <span>止损 · {state?.stopAt ? "上次 " + new Date(state.stopAt * 1000).toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai" }) : "未触发"} / 30 分钟冷却</span>
               <span>情景 · {state?.insideTrigger ? "区间内已触发" : "等待进入区间"}</span>
-              <span>第一目标 · {state?.firstDate === today ? "今日已触发" : "今日未触发"}</span>
-              <span>第二目标 · {state?.secondDate === today ? "今日已触发" : "今日未触发"}</span>
+              <span>第一目标 · {state?.firstDate === exchangeDate ? "今日已触发" : "今日未触发"}</span>
+              <span>第二目标 · {state?.secondDate === exchangeDate ? "今日已触发" : "今日未触发"}</span>
             </div>
           </article>;
         })}
@@ -158,7 +166,7 @@ function PlanDetail({ plan, today, quote, close, edit, jump }: {
       <button type="button" className="btn-primary" onClick={() => edit({ type: "trade", seed: { instrument: plan.instrument, price: price ?? undefined,
         stopLoss: scenario.stopLoss, takeProfit: scenario.secondMin || scenario.firstMin, direction: scenario.actionType === "stop_loss" ? "sell" : "buy",
         reason: [scenario.title, scenario.action, scenario.position].filter(Boolean).join(" · ") } })}>按此计划记一笔交易</button>
-      <button type="button" className="btn-secondary" onClick={() => edit({ type: "plan", plan })}>编辑计划</button>
+      <button type="button" className="btn-secondary" disabled={updating} onClick={() => edit({ type: "plan", plan })}>编辑计划</button>
       <button type="button" className="btn-secondary" onClick={() => jump({ instrument: plan.instrument, from: "plans", lines: referenceLines("计划", { scenario }) })}>看K线 ↗</button>
     </footer>
   </Dialog>;
@@ -166,7 +174,7 @@ function PlanDetail({ plan, today, quote, close, edit, jump }: {
 
 export function Plans({ enabled, visible, data, loadError, sessions, detailId, onDetail, reload, settings, edit, jump }: {
   enabled: boolean; visible: boolean; data?: PlanSnapshot; loadError: string; sessions: AllMarketSessions | null;
-  detailId: number | null; onDetail: (id: number | null) => void; reload: () => void; settings: () => void;
+  detailId: number | null; onDetail: (id: number | null) => void; reload: () => Promise<void>; settings: () => void;
   edit: (draft: Editor) => void; jump: (target: Jump) => void;
 }) {
   const [refresh, setRefresh] = useState(0);
@@ -181,7 +189,7 @@ export function Plans({ enabled, visible, data, loadError, sessions, detailId, o
   const plans = data?.plans ?? emptyPlans;
   const current = data?.status;
   const today = current?.today ?? beijingDateTime().slice(0, 10);
-  const trading = [sessions?.cn, sessions?.hk, sessions?.us].some((s) => s?.phase === "open");
+  const trading = [sessions?.cn, sessions?.hk, sessions?.us].some((session) => session?.isTrading);
   const normalized = query.trim().toLowerCase();
   const filtered = plans.filter((p) => (!status || p.status === status) && (!alertOnly || p.enableAlert) &&
     (!date || (p.startDate <= date && date <= (p.endDate ?? p.startDate))) &&
@@ -197,13 +205,13 @@ export function Plans({ enabled, visible, data, loadError, sessions, detailId, o
     try {
       await invoke("operation_plan_" + kind, { id, ...patch });
       if (kind === "delete") { if (id === detailId) onDetail(null); setDeleteId(undefined); }
-      reload();
+      await reload();
     } catch (error) { setError(String(error)); }
     finally { setBusy(undefined); }
   }
   const add = () => edit({ type: "plan" });
   function openChart(p: Plan, timeshare = false) {
-    const scenario = bestScenario(p, effectivePrice(live.quotes[instrumentKey(p.instrument)]));
+    const scenario = bestScenario(p, effectivePrice(planQuote(live.quotes[instrumentKey(p.instrument)], sessions)));
     jump({ instrument: p.instrument, from: "plans", lines: referenceLines("计划", { scenario }), timeshare });
   }
   return <section className="phase4e-scroll" aria-label="操作计划与盘中提醒">
@@ -212,7 +220,7 @@ export function Plans({ enabled, visible, data, loadError, sessions, detailId, o
       <div><span>今日生效 <strong>{current?.active ?? 0}</strong> 份</span><span>今日触发 <strong>{current?.triggered ?? 0}</strong> 次</span></div>
       <div><span>软件内提醒{current?.feishu ? " / 飞书" : ""}{current?.dingtalk ? " / 钉钉" : ""}</span>
         <button type="button" className="phase4e-link" disabled={!enabled} onClick={settings}>通知配置 ↗</button>
-        <button type="button" className="btn-secondary" disabled={!enabled} onClick={() => { reload(); setRefresh((i) => i + 1); }}>刷新行情</button></div>
+        <button type="button" className="btn-secondary" disabled={!enabled} onClick={() => { void reload(); setRefresh((i) => i + 1); }}>刷新行情</button></div>
     </section>
     <section className="phase4e-card phase4e-records">
       <div className="phase4e-toolbar">
@@ -232,7 +240,7 @@ export function Plans({ enabled, visible, data, loadError, sessions, detailId, o
         <div className="phase4e-table-wrap"><table className="phase4e-table plans"><thead><tr>{planColumns.map((label) => <th key={label}>{label}</th>)}</tr></thead>
           <tbody>{slice.map((p) => {
             const key = instrumentKey(p.instrument);
-            const quote = live.quotes[key], price = effectivePrice(quote);
+            const quote = planQuote(live.quotes[key], sessions), price = effectivePrice(quote);
             const scenario = bestScenario(p, price);
             const dateEnd = p.endDate ?? p.startDate;
             const valid = p.startDate <= today && dateEnd >= today;
@@ -261,7 +269,7 @@ export function Plans({ enabled, visible, data, loadError, sessions, detailId, o
               <td className="phase4e-truncate" title={scenario.notes || p.details.assessment}>{scenario.notes || p.details.assessment || "—"}</td>
               <td className="phase4e-row-actions">
                 <button type="button" className="phase4e-link" onClick={() => onDetail(p.id)}>查看</button>
-                <button type="button" className="phase4e-link" onClick={() => edit({ type: "plan", plan: p })}>编辑</button>
+                <button type="button" className="phase4e-link" disabled={busy === p.id} onClick={() => edit({ type: "plan", plan: p })}>编辑</button>
                 <button type="button" className="phase4e-link" onClick={() => openChart(p)}>看K线 ↗</button>
                 <button type="button" className="phase4e-link" onClick={() => openChart(p, true)}>分时明细 ↗</button>
                 <button type="button" className="phase4e-link danger" onClick={() => { setDeleteId(p.id); setError(""); }}>删除</button>
@@ -275,7 +283,7 @@ export function Plans({ enabled, visible, data, loadError, sessions, detailId, o
         {!plans.length ? <><p>为不同价位设置操作情景，在交易时段接收触发、止损和目标提醒。</p>
           <button type="button" className="btn-primary" disabled={!enabled} onClick={add}>+ 新增操作计划</button></> : null}</div>}
     </section>
-    {visible && target ? <PlanDetail plan={target} today={today} quote={live.quotes[instrumentKey(target.instrument)]} close={() => onDetail(null)} edit={edit} jump={jump} /> : null}
+    {visible && target ? <PlanDetail plan={target} exchangeDate={selectMarketSessionForInstrument(sessions, target.instrument)?.exchangeDate ?? today} quote={planQuote(live.quotes[instrumentKey(target.instrument)], sessions)} close={() => onDetail(null)} edit={edit} jump={jump} updating={busy === target.id} /> : null}
     {visible && deleteId !== undefined ? <Dialog title="删除操作计划" close={() => setDeleteId(undefined)} busy={busy !== undefined}>
       <div className="phase4e-dialog-body"><p>删除计划后将停止该计划的盘中提醒。</p>{error ? <p role="alert">{error}</p> : null}</div>
       <footer><button className="btn-secondary" type="button" disabled={busy !== undefined} onClick={() => setDeleteId(undefined)}>取消</button>

@@ -858,6 +858,18 @@ fn observation_for_phase(quote: &Quote, phase: TradingPhase) -> Option<AlertObse
     })
 }
 
+pub(crate) fn market_observation_price(
+    quote: &Quote,
+    phase: TradingPhase,
+    exchange_day: &str,
+) -> Option<f64> {
+    let observation = observation_for_phase(quote, phase)?;
+    (observation.trading_date == exchange_day
+        && observation.price.is_finite()
+        && observation.price > 0.0)
+        .then_some(observation.price)
+}
+
 fn evaluate_observation(
     alert: &PriceAlert,
     observed: AlertObservation<'_>,
