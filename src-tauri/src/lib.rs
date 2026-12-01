@@ -14,6 +14,7 @@ pub mod kline_router;
 mod market_board;
 mod monitor;
 mod research;
+mod scan;
 mod signal_delivery;
 mod signal_monitor;
 pub mod sina_kline;
@@ -42,6 +43,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let database_path = app.path().app_local_data_dir()?.join("stock.sqlite3");
             let quote_client = tencent::client()?;
@@ -50,6 +52,11 @@ pub fn run() {
             let tdx_mac_cfg = tdx_mac::MacClientConfig::default();
             let tdx_mac_ex_cfg = tdx_mac_ex::MacExClientConfig::default();
             let tdx_std_cfg = tdx_std::TdxStdConfig::default();
+            app.manage(Arc::new(scan::Workbench::new(
+                database_path.clone(),
+                eastmoney_client.clone(),
+                tdx_std_cfg.clone(),
+            )));
             app.manage(auction::AuctionRouter {
                 std: tdx_std_cfg.clone(),
                 mac: tdx_mac_cfg.clone(),
@@ -186,6 +193,15 @@ pub fn run() {
             signal_monitor::signal_test_channel,
             signal_monitor::signal_events,
             signal_monitor::signal_stats,
+            scan::scan_start,
+            scan::scan_stop,
+            scan::scan_update,
+            scan::scan_screen,
+            scan::scan_snapshot,
+            scan::scan_mappings,
+            scan::scan_sparkline,
+            scan::export::scan_export,
+            scan::export::scan_export_screen,
             commands::market_snapshot_refresh,
             commands::market_snapshot_by_date,
             commands::market_snapshot_dates,

@@ -271,12 +271,12 @@ fn resonance(
     period: KlinePeriod,
     rules: &SignalRules,
     patterns: &[Option<(bool, &'static str)>],
+    extended: bool,
 ) -> Vec<ChartSignal> {
     if bars.len() < 30 {
         return vec![];
     }
     let intraday = period.is_minute();
-    let extended = period == KlinePeriod::Day;
     let maximum = if extended { 19 } else { 15 };
     let score_threshold = if extended {
         (f64::from(rules.sensitivity) * 19.0 / 15.0).round() as usize
@@ -467,10 +467,37 @@ fn signal_list(
     ind: &Indicators,
     patterns: &[Option<(bool, &'static str)>],
 ) -> Vec<ChartSignal> {
-    let mut result = resonance(bars, ind, period, rules, patterns);
+    let mut result = resonance(
+        bars,
+        ind,
+        period,
+        rules,
+        patterns,
+        period == KlinePeriod::Day,
+    );
     result.extend(tema_signals(bars, ind, period.is_minute()));
     result.sort_by(|a, b| a.time.cmp(&b.time));
     result
+}
+
+pub(crate) fn market_resonance(
+    bars: &[DailyBar],
+    period: KlinePeriod,
+    sensitivity: u8,
+) -> Vec<ChartSignal> {
+    let indicators = Indicators::calculate(bars, period.is_minute(), !period.is_minute());
+    let rules = SignalRules {
+        sensitivity,
+        ..SignalRules::default()
+    };
+    resonance(
+        bars,
+        &indicators,
+        period,
+        &rules,
+        &patterns(bars),
+        !period.is_minute(),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -786,6 +813,7 @@ pub(crate) async fn chart_analysis(
         let lines = [
             ("ma5", ind.ma5),
             ("ma20", ind.ma20),
+            ("ma60", sma(&ind.close, 60)),
             ("bollHigh", ind.boll_high),
             ("bollLow", ind.boll_low),
             ("ema", ind.ema21),
@@ -923,6 +951,14 @@ mod tests {
             };
             assert_eq!(actual(SignalKind::Buy), buys);
             assert_eq!(actual(SignalKind::Sell), sells);
+            assert_eq!(
+                market_resonance(&bars, period, 4),
+                result
+                    .iter()
+                    .filter(|signal| matches!(signal.kind, SignalKind::Buy | SignalKind::Sell))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
             let prefix = compute_signals(&bars[..260], period, &rules);
             assert_eq!(
                 prefix,

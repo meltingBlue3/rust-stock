@@ -9,6 +9,7 @@ export type SignalStatus = { state: "scanning" | "running" | "idle" | "empty" | 
 export type SignalPool = { instrument: Instrument; periods: PeriodCode[]; watched: boolean };
 export type SignalSnapshot = { settings: SignalSettings; pool: SignalPool[]; status: SignalStatus; recent: SignalEvent[] };
 export type ChartSignal = { time: string; kind: SignalKind; score: number; maximum: number; reasons: string[]; price: number; markerPrice: number };
+export type ChartHighlight = { id: string; time: string; signal?: ChartSignal; massEnd?: string };
 export type SignalEvent = {
   id: number; instrumentKey: string; name: string; period: PeriodCode; periodLabel: string; signal: ChartSignal;
   triggeredAt: number; barEpoch: number; mode: string; origin: string; source: string; industry: string; concepts: string; delivery: string;

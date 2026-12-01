@@ -1,7 +1,7 @@
 import type { CanvasRenderingTarget2D } from "fancy-canvas";
 import type { ISeriesPrimitive, SeriesAttachedParameter, Time } from "lightweight-charts";
 import { barKeyToChartTime, formatSignedPercent, formatVolumeAxis } from "../kline.ts";
-import { signalColors, signalLabels, type Anchor, type ChartAnalysis, type Drawing, type SignalEvent, type Tool } from "../chartStudies.ts";
+import { signalColors, signalLabels, type Anchor, type ChartAnalysis, type ChartHighlight, type Drawing, type Tool } from "../chartStudies.ts";
 import type { DailyBar } from "../types.ts";
 
 type Pixel = { x: number; y: number };
@@ -63,7 +63,7 @@ function text(ctx: CanvasRenderingContext2D, value: string, x: number, y: number
 
 export class ChartDrawingLayer implements ISeriesPrimitive<Time> {
   private attachedTo: SeriesAttachedParameter<Time> | null = null;
-  private data = { bars: [] as DailyBar[], analysis: null as ChartAnalysis | null, studies: [] as string[], drawings: [] as Drawing[], focus: null as SignalEvent | null };
+  private data = { bars: [] as DailyBar[], analysis: null as ChartAnalysis | null, studies: [] as string[], drawings: [] as Drawing[], focus: null as ChartHighlight | null };
   private draft: { tool: Tool; anchors: Anchor[] } | null = null;
   private profileCache = new Map<string, Profile | null>();
   private index = new Map<string, number>();
@@ -129,7 +129,8 @@ export class ChartDrawingLayer implements ISeriesPrimitive<Time> {
         const spacing = Math.max(2, axis.chart.timeScale().options().barSpacing);
         for (let i = start; i <= end; i++) {
           const smi = studies.includes("smi") ? analysis.smiZone[i] : 0;
-          const mass = studies.includes("mass") && analysis.massZone[i];
+          const mass = studies.includes("mass") && (focus?.massEnd
+            ? bars[i].tradingDate >= focus.time && bars[i].tradingDate <= focus.massEnd : analysis.massZone[i]);
           if (!smi && !mass) continue;
           const p = barPoint(i);
           if (!p) continue;
@@ -137,7 +138,13 @@ export class ChartDrawingLayer implements ISeriesPrimitive<Time> {
             ctx.fillStyle = smi > 0 ? "#077b5221" : "#c8253421";
             ctx.fillRect(p.x - spacing / 2, 0, spacing, height);
           }
-          if (mass) { ctx.fillStyle = "#d977062c"; ctx.fillRect(p.x - spacing / 2, 0, spacing, height); }
+          if (mass) {
+            ctx.fillStyle = "#d977062c"; ctx.fillRect(p.x - spacing / 2, 0, spacing, height);
+            if (focus?.massEnd && bars[i].tradingDate === focus.time) {
+              line(ctx, { x: p.x, y: 0 }, { x: p.x, y: height }, "#b87512", [4, 4]);
+              text(ctx, "MASS", p.x, 15, "#fff", "#ac6609");
+            }
+          }
         }
         const offsets = new Map<string, number>();
         const position = (i: number, buy: boolean, padding: number) => {
@@ -173,11 +180,11 @@ export class ChartDrawingLayer implements ISeriesPrimitive<Time> {
         let focusRendered = false;
         for (const signal of analysis.signals) {
           if (!studies.includes(signal.kind.startsWith("tema") ? "tema" : "signal")) continue;
-          const selected = focus?.signal.time === signal.time && focus.signal.kind === signal.kind;
+          const selected = focus?.signal?.time === signal.time && focus.signal.kind === signal.kind;
           if (selected) focusRendered = true;
-          plotSignal(signal, selected);
+          plotSignal(selected ? focus.signal! : signal, selected);
         }
-        if (focus && !focusRendered) plotSignal(focus.signal, true);
+        if (focus?.signal && !focusRendered) plotSignal(focus.signal, true);
         for (const item of analysis.annotations) {
           if (item.index < start || item.index > end || !studies.includes(item.study)) continue;
           const p = position(item.index, item.bullish, 11);

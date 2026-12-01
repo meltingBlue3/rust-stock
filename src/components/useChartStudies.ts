@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useEffectEvent, useMemo, useRef, useState, type RefObject } from "react";
 import { LineSeries, LineStyle, type IChartApi, type ISeriesApi, type MouseEventParams, type Time } from "lightweight-charts";
 import { chartTimeToBarKey, type LoadedSeriesMeta } from "../kline.ts";
-import { currentPriceLimits, defaultRules, drawingTools, studyGroups, type Anchor, type ChartAnalysis, type Drawing, type SignalEvent, type SignalSettings, type Tool } from "../chartStudies.ts";
+import { currentPriceLimits, defaultRules, drawingTools, studyGroups, type Anchor, type ChartAnalysis, type ChartHighlight, type Drawing, type SignalSettings, type Tool } from "../chartStudies.ts";
 import type { DailyBar, PeriodCode } from "../types.ts";
 import { ChartDrawingLayer } from "./ChartDrawingLayer.ts";
 
@@ -25,7 +25,7 @@ function loadPreferences(): Preferences {
   return fallback;
 }
 
-const overlays: Record<string, string[]> = { ma: ["ma5", "ma20"], boll: ["bollHigh", "ma20", "bollLow"], bbi: ["bbi"], ema: ["ema"], supertrend: ["supertrend"] };
+const overlays: Record<string, string[]> = { scanMas: ["ma20", "ma60"], ma: ["ma5", "ma20"], boll: ["bollHigh", "ma20", "bollLow"], bbi: ["bbi"], ema: ["ema"], supertrend: ["supertrend"] };
 const panes: Record<string, string[]> = { macd: ["dif", "dea", "macd"], kdj: ["kdjK", "kdjD", "kdjJ"], rsi: ["rsi"], weis: ["weis"], bias: ["bias"], profit: ["profit"], mtf: ["mtf"] };
 
 type ChartRef = RefObject<IChartApi | null>;
@@ -34,7 +34,7 @@ type VolumeRef = RefObject<ISeriesApi<"Histogram"> | null>;
 type Args = {
   chartRef: ChartRef; candleRef: CandleRef; volumeRef: VolumeRef; hostRef: RefObject<HTMLDivElement | null>;
   bars: DailyBar[]; times: Time[]; period: PeriodCode; instrumentKey?: string; stockName?: string; loaded: LoadedSeriesMeta | null;
-  settings?: SignalSettings; focus?: SignalEvent | null; active: boolean; chartSeq: number; allowObserve: boolean;
+  settings?: SignalSettings; focus?: ChartHighlight | null; active: boolean; chartSeq: number; allowObserve: boolean;
 };
 
 export function useChartStudies({ chartRef, candleRef, volumeRef, hostRef, bars, times, period, instrumentKey, stockName, loaded, settings, focus, active, chartSeq, allowObserve }: Args) {
@@ -60,7 +60,11 @@ export function useChartStudies({ chartRef, candleRef, volumeRef, hostRef, bars,
   const scope = `${instrumentKey}|${period}`;
   const drawings = saved?.key === instrumentKey ? saved?.drawings ?? [] : [];
   const scopedDrawings = useMemo(() => drawings.filter((row) => row.period === period), [drawings, period]);
-  const studies = useMemo(() => focus ? [...new Set([...prefs.studies, "signal", "tema"])] : prefs.studies, [prefs.studies, focus]);
+  const studies = useMemo(() => {
+    if (!focus) return prefs.studies;
+    const focused = focus.massEnd ? ["mass", "scanMas"] : focus.id.startsWith("scan:") ? ["signal"] : ["signal", "tema"];
+    return [...new Set([...prefs.studies, ...focused])];
+  }, [prefs.studies, focus]);
 
   useEffect(() => {
     try { localStorage.setItem(settingsKey, JSON.stringify(prefs)); } catch { /* Preferences remain available in this session. */ }
@@ -105,7 +109,7 @@ export function useChartStudies({ chartRef, candleRef, volumeRef, hostRef, bars,
     layer.setData({ bars, analysis, studies, drawings: scopedDrawings, focus: focus ?? null });
   }, [layer, bars, analysis, studies, scopedDrawings, focus, chartSeq]);
 
-  const focusTime = focus?.signal.time;
+  const focusTime = focus?.time;
   const focusVisible = Boolean(active && analysis && focusTime && bars.some((bar) => bar.tradingDate === focusTime));
   useEffect(() => {
     if (!focusVisible || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -133,7 +137,7 @@ export function useChartStudies({ chartRef, candleRef, volumeRef, hostRef, bars,
       });
       if (!data.length) return false;
       const series = chart.addSeries(LineSeries, {
-        color: chartColors[index % chartColors.length], lineWidth: 1, title: pane ? key.toUpperCase() : "",
+        color: chartColors[index % chartColors.length], lineWidth: 1, title: pane || key === "ma60" || (key === "ma20" && focus?.massEnd) ? key.toUpperCase() : "",
         lastValueVisible: pane > 0, priceLineVisible: false, crosshairMarkerVisible: false,
       }, pane);
       series.setData(data);
@@ -165,7 +169,7 @@ export function useChartStudies({ chartRef, candleRef, volumeRef, hostRef, bars,
       if (chartRef.current === chart) for (const series of seriesRef.current.values()) chart.removeSeries(series);
       seriesRef.current.clear();
     };
-  }, [chartRef, volumeRef, analysis, studies, times, chartSeq]);
+  }, [chartRef, volumeRef, analysis, studies, times, chartSeq, focus?.massEnd]);
 
   const showLimits = studies.includes("limit");
   useEffect(() => {

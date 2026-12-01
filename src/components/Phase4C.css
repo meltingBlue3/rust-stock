@@ -98,6 +98,8 @@
 .signal-drawer h2 { margin: 0; font-size: 16px; }
 .signal-drawer > header small { color: #bdcde0; }
 .signal-drawer > header button { font-size: 16px; min-width: 27px; }
+.signal-drawer-actions { display: flex; align-items: center; gap: 7px; }
+.signal-drawer-actions button:first-child { font-size: 12px; padding-inline: 8px; }
 .signal-tabs { display: flex; flex: none; gap: 12px; padding: 0 12px; background: #fff; border-bottom: 1px solid #d8e1eb; }
 .signal-tabs button { min-height: 36px; border: 0; border-bottom: 3px solid transparent; border-radius: 0; font-size: 12px; font-weight: 600; }
 .signal-tabs button[aria-selected="true"] { color: #1756a5; border-bottom-color: #1756a5; }

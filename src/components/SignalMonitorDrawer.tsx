@@ -8,7 +8,7 @@ import type { useSignalMonitor } from "./useSignalMonitor.ts";
 
 export type SignalTab = "pool" | "feed" | "stats" | "channels";
 type Monitor = ReturnType<typeof useSignalMonitor>;
-type Props = { monitor: Monitor; tab: SignalTab; onTab: (tab: SignalTab) => void; onClose: () => void; onOpen: (key: string, period: PeriodCode, event?: SignalEvent) => void };
+type Props = { monitor: Monitor; tab: SignalTab; onTab: (tab: SignalTab) => void; onClose: () => void; onOpen: (key: string, period: PeriodCode, event?: SignalEvent) => void; onOpenScan: () => void };
 const tabs: [SignalTab, string][] = [["pool", "监控池与参数"], ["feed", "信号流水"], ["stats", "信号收益统计"], ["channels", "通知渠道与托盘"]];
 const statusLabels = { scanning: "正在扫描", running: "运行中", idle: "休市待机", empty: "监控池为空", disabled: "已关闭", error: "读取失败" };
 
@@ -236,7 +236,7 @@ function Channels({ monitor, settings }: { monitor: Monitor; settings: SignalSet
   </div>;
 }
 
-export function SignalMonitorDrawer({ monitor, tab, onTab, onClose, onOpen }: Props) {
+export function SignalMonitorDrawer({ monitor, tab, onTab, onClose, onOpen, onOpenScan }: Props) {
   const close = useEffectEvent(onClose);
   useEffect(() => {
     if (!monitor.open) return;
@@ -247,7 +247,8 @@ export function SignalMonitorDrawer({ monitor, tab, onTab, onClose, onOpen }: Pr
   return <div className="signal-scrim" hidden={!monitor.open} onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
     <aside className="signal-drawer" role="dialog" aria-modal="true" aria-labelledby="signal-drawer-title">
       <header><div><h2 id="signal-drawer-title">信号监控</h2><small>独立监控池 · {monitor.pool.length} 只标的</small></div>
-        <button type="button" aria-label="关闭信号监控" onClick={onClose}>×</button></header>
+        <div className="signal-drawer-actions"><button type="button" onClick={onOpenScan}>全市场扫描与回测 ↗</button>
+          <button type="button" aria-label="关闭信号监控" onClick={onClose}>×</button></div></header>
       <div className="signal-tabs" role="tablist" aria-label="信号监控页签">{tabs.map(([key, label]) =>
         <button type="button" key={key} role="tab" aria-selected={tab === key} onClick={() => onTab(key)}>{label}</button>
       )}</div>

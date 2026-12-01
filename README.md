@@ -1,6 +1,6 @@
 # Rust Stock
 
-go-stock 重写 Spec 的 Phase 0、1、2、3A–3D 与 4A–4C 已实现。Windows 桌面应用基于 Tauri 2 + React + TypeScript + Lightweight Charts v5 构建。
+go-stock 重写 Spec 的 Phase 0、1、2、3A–3D 与 4A–4D 已实现。Windows 桌面应用基于 Tauri 2 + React + TypeScript + Lightweight Charts v5 构建。
 
 - **全量多市场基础资料与复合主键检索**：内嵌 **24,424** 条静态种子（沪深 A 股 5,151 + 北交所 267 + 港股 4,420 + 美股 14,501 + 沪深北/中证/海外指数与场内 ETF 85）并支持有效前缀动态兜底，采用 `(market, kind, symbol)` 复合主键彻底隔离同号碰撞（如 `000001.SZ` 平安银行 vs `000001.SH` 上证指数、`02202.HK` 万科企业 vs `002202.SZ` 金风科技），支持跨市场代码、别名（`bj830799` / `r_hk00700` / `gb_aapl` / `100.NDX`）、中文名称与拼音首字母联想搜索（`search_instruments`）。
 - **多市场并发批量实时报价与 5 秒定时推送**：
@@ -19,6 +19,7 @@ go-stock 重写 Spec 的 Phase 0、1、2、3A–3D 与 4A–4C 已实现。Windo
 - **市场看板**。顶部「市场看板」提供财联社市场快照、东方财富行业与概念资金流，以及新浪个股资金流。应用运行期间按北京时间盘中每分钟采集快照，SQLite v4 支持按交易日回放。可从指数、成分股及个股资金流跳到对应标的看盘，再返回原日期和详情。
 - **资讯与异动**。顶部「资讯 · 异动」提供财联社、新浪和彭博快讯、部委政策、东方财富公告与研报、龙虎榜与席位动向、自在复盘涨停梯队。东方财富异动可筛选、存入历史及统计，通达信在盘中独立追踪沪、深、北三市并发送应用内合并提醒。看盘后可回到原筛选和详情。
 - **图表与信号监控**。看盘提供集合竞价、可折叠技术指标栏和可恢复的专业画线。独立信号监控支持 50 只标的、组合规则、信号流水、收益统计和通知回跳，系统托盘隐藏期间继续扫描。
+- **扫描与回测**。顶部「扫描 · 回测」提供东方财富形态选股、SQLite 沪深北行情快照、全市场买卖点扫描、MASS 预警扫描和 9 种 MASS 卖出规则回测。任务可在其他工作台使用期间继续运行，停止后可筛选已有结果、定位 K 线和导出 Excel。
 - **多市场价位预警、SQLite v3 迁移与系统托盘运行**：SQLite 自动从 v1/v2 无损升级至 **v3**（`003_phase3_market_expansion.sql`：预建 `tick_cache_meta`、`tick_cache_rows`、`followed_funds`、`market_calendar_cache`），预警引擎基于 `chrono-tz` 分别判定沪深北（含午休 11:30–13:00 拦截）、港股（09:00–12:00 / 13:00–16:10 HKT，午休拦截）与美股（美东 04:00–20:00 含盘前盘后与夏令时自动切换）交易时段并按交易所本地日期重置「当日仅一次」额度，支持多币种（`¥` / `HK$` / `$` / `点`）通知与点击回跳定位。美股盘前盘后预警使用相应时段的有效报价和行情时间。缺少来源时间的行情显示「行情时间未知」，未覆盖的交易所显示「交易时段未知」，两类数据均跳过常规预警。
 
 ## 项目文档
@@ -30,6 +31,7 @@ go-stock 重写 Spec 的 Phase 0、1、2、3A–3D 与 4A–4C 已实现。Windo
 - [Phase 4A 市场看板设计](docs/design/PHASE4A-DESIGN.md) 包含来源、采集时段和回放细则（[交互原型](docs/design/phase4a-market-board.html)）
 - [Phase 4B 资讯与异动设计](docs/design/PHASE4B-DESIGN.md) 包含资讯来源、龙虎榜和双路异动交互（[交互原型](docs/design/phase4b-news-unusual.html)）
 - [Phase 4C 图表与信号监控设计](docs/design/PHASE4C-DESIGN.md) 包含集合竞价、指标、画线、独立监控池和托盘（[交互原型](docs/design/phase4c-chart-signal-monitor.html)）
+- [Phase 4D 扫描与回测设计](docs/design/PHASE4D-DESIGN.md) 包含四个视图、任务进度、回测矩阵和图表回跳（[交互原型](docs/design/phase4d-scan-backtest.html)）
 
 ## 开发和打包
 
@@ -41,7 +43,7 @@ npm run tauri dev
 npm run tauri build
 ```
 
-x64 NSIS 安装包输出到 `src-tauri/target/release/bundle/nsis`。应用首次启动会在 `%LOCALAPPDATA%\com.ruststock.desktop\stock.sqlite3` 初始化数据库，已有 v1–v5 数据库逐级升级至 v6。重启后可恢复自选、预警、设置、市场快照、异动历史、画线、监控池和信号流水。移除自选和删除预警均保留软删除时间 `removed_at`。
+x64 NSIS 安装包输出到 `src-tauri/target/release/bundle/nsis`。应用首次启动会在 `%LOCALAPPDATA%\com.ruststock.desktop\stock.sqlite3` 初始化数据库，已有 v1–v6 数据库逐级升级至 v7。重启后可恢复自选、预警、设置、市场与选股快照、异动历史、画线、监控池和信号流水。移除自选和删除预警均保留软删除时间 `removed_at`。
 
 ## 旧版回放和上游检查
 
@@ -186,6 +188,14 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --no-fail-fast --
 - `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 和 `cargo test --locked --all-targets` 通过，覆盖 109 项 Rust 离线测试。`npm test` 通过 22 项测试，`npm run build` 通过。
 - Review 修复后，后台监控至少使用 300 根 K 线，图表观察继续共享去重并仅触发提示音。系统通知和群推送按每批最多 8 条发送，流水按所属批次记录各渠道结果。涨跌停线在 A 股分钟 K 和日 K 中以上一交易日收盘价为基准，主板沿用旧版 ST 推断。
 - 浏览器 IPC 回放覆盖连续信号跳转、关闭后忽略迟到响应、行情更新后保留手动移动的图表视窗、日 K 涨跌停线以及慢请求下的竞价刷新。竞价页开盘前不显示主站上一批记录，进入竞价时段后提示上游记录日期未确认。
+
+### 11. Phase 4D 扫描与回测验收（2026-12-01）
+
+- 东方财富 `xuangu/list` 在线返回形态选股和全市场快照。Windows 开发版将 5,519 条返回记录完整同步到 SQLite。接口报告的总数以最终实际入库记录校正。离线测试覆盖字符串和数组概念字段、数值范围、取消后保留已写入页面以及同步完成后的快照更新。
+- 全市场任务使用单连接通达信标准行情，按沪深北市场和板块筛选 A 股个股。买卖点与 Phase 4C 共用信号算法，按实际 K 线交易日过滤。标准日 K 的成交股数与周 K 的成交手数分别转换后计算换手率。1 分钟扫描采用主站返回的 K 线序列，旧版另有从逐笔重建 09:30 柱的处理。
+- 固定 300 根样本对照 Go 版 MASS 扫描和回测，核对预警开始、P90、五路趋势分、4 次入场、36 笔策略配对和 45 个统计单元格。回测以任务启动时已收盘的日 K 为准。统计包含末根估算，逐笔表与 Excel 单独标记未平仓及估算收益。
+- Windows 开发版在 1280×720 验证后台进度、手动停止、部分样本统计、回测到 K 线的 MASS 标注与 MA20/MA60、返回后恢复视图，以及导出可读取的双工作表 `.xlsx`。测试导出含 9,000 笔策略明细与 45 个统计单元格。
+- 北京市场在线抽查中，两种扫描均完成 358 只标的的取数，买卖点命中 80 条，MASS 预警命中 8 只。测试命令为 `cargo test --locked`、`cargo test --locked live_phase4d_sources -- --ignored`、`npm test` 和 `npm run build`。
 
 ## Windows 安装版验收记录
 

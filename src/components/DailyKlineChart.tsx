@@ -46,7 +46,8 @@ import {
   type PageFeedback,
 } from "../kline.ts";
 import { formatProvenanceTimezoneShort, instrumentKey } from "../quotes.ts";
-import { barTimeInTimezone, drawingTools, signalLabels, type SignalEvent, type SignalSettings } from "../chartStudies.ts";
+import { barTimeInTimezone, drawingTools, signalLabels, type ChartHighlight, type SignalEvent, type SignalSettings } from "../chartStudies.ts";
+import type { ChartTarget } from "../scan.ts";
 import { ChartStudySidebar, ChartStudyToolbar } from "./ChartStudyControls.tsx";
 import { useChartStudies } from "./useChartStudies.ts";
 import type {
@@ -93,6 +94,7 @@ export type DailyKlineChartProps = {
   signalSettings?: SignalSettings;
   onSignalSettings?: (settings: SignalSettings) => void;
   signalFocus?: SignalEvent | null;
+  scanFocus?: (ChartTarget & { instrumentKey: string; id: number }) | null;
   recentSignals?: SignalEvent[];
 };
 
@@ -144,6 +146,7 @@ export function DailyKlineChart({
   signalSettings,
   onSignalSettings,
   signalFocus,
+  scanFocus,
   recentSignals,
 }: DailyKlineChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -556,13 +559,17 @@ export function DailyKlineChart({
   ]);
 
   const times = useMemo(() => seriesData.candles.map((bar) => bar.time as Time), [seriesData]);
-  const focus = useMemo(() => {
+  const focus = useMemo<ChartHighlight | null>(() => {
+    if (scanFocus && scanFocus.instrumentKey === activeKey && scanFocus.period === activePeriodCode) {
+      return { ...scanFocus, id: "scan:" + scanFocus.id };
+    }
     if (!signalFocus || signalFocus.instrumentKey !== activeKey || signalFocus.period !== activePeriodCode) return null;
-    if (!isMinuteSeries || !loaded?.timezone) return signalFocus;
-    try {
-      return { ...signalFocus, signal: { ...signalFocus.signal, time: barTimeInTimezone(signalFocus.barEpoch, loaded.timezone) } };
-    } catch { return signalFocus; }
-  }, [signalFocus, activeKey, activePeriodCode, isMinuteSeries, loaded?.timezone]);
+    let time = signalFocus.signal.time;
+    if (isMinuteSeries && loaded?.timezone) {
+      try { time = barTimeInTimezone(signalFocus.barEpoch, loaded.timezone); } catch { /* Use the event's original bar time. */ }
+    }
+    return { id: "signal:" + signalFocus.id, time, signal: { ...signalFocus.signal, time } };
+  }, [scanFocus, signalFocus, activeKey, activePeriodCode, isMinuteSeries, loaded?.timezone]);
   const controls = useChartStudies({
     chartRef, candleRef: candleSeriesRef, volumeRef: volumeSeriesRef, hostRef: containerRef,
     bars, times, period: activePeriodCode as PeriodCode, instrumentKey: activeKey, stockName, loaded,
@@ -584,7 +591,7 @@ export function DailyKlineChart({
     const focusKey = `${focus.id}|${focusSeries}`;
     if (centeredFocus.current === focusKey) return;
     const chart = chartRef.current;
-    const index = bars.findIndex((bar) => bar.tradingDate === focus.signal.time);
+    const index = bars.findIndex((bar) => bar.tradingDate === focus.time);
     if (index >= 0 && chart) {
       centeredFocus.current = focusKey;
       lastFocusLoad.current = "";
@@ -592,7 +599,7 @@ export function DailyKlineChart({
       return;
     }
     const key = `${focusKey}|${bars[0].tradingDate}`;
-    if (hasMore && !pageError && bars[0].tradingDate > focus.signal.time && lastFocusLoad.current !== key) {
+    if (hasMore && !pageError && bars[0].tradingDate > focus.time && lastFocusLoad.current !== key) {
       lastFocusLoad.current = key;
       onLoadEarlier("button");
     }
@@ -1043,9 +1050,9 @@ export function DailyKlineChart({
         {controls.tool !== "cursor" ? <span className="chart-drawing-guide" title="测量框红绿成交量按 K 线方向估算">
           {drawingTools[controls.tool][0]} · 点击第 {controls.anchorCount + 1}/{drawingTools[controls.tool][1]} 个锚点 · Esc 取消 · Ctrl+Z 撤销
         </span> : null}
-        {focus && !loadingInitial && !loadingMore && !bars.some((bar) => bar.tradingDate === focus.signal.time) &&
-          (!hasMore || Boolean(pageError) || bars[0]?.tradingDate <= focus.signal.time) ?
-          <span className="chart-drawing-guide">当前数据源没有 {focus.signal.time} 的目标 K 线</span> : null}
+        {focus && !loadingInitial && !loadingMore && !bars.some((bar) => bar.tradingDate === focus.time) &&
+          (!hasMore || Boolean(pageError) || bars[0]?.tradingDate <= focus.time) ?
+          <span className="chart-drawing-guide">当前数据源没有 {focus.time} 的目标 K 线</span> : null}
 
         {/* Pinned Top-Left OHLCV Readout */}
         {activeBar ? (

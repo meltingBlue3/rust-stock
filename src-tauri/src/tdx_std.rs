@@ -27,6 +27,8 @@ use crate::{
     },
 };
 
+pub(crate) mod scan;
+
 pub const SOURCE_ID: &str = "tdx";
 pub const SOURCE_LABEL: &str = "通达信标准";
 
@@ -652,16 +654,51 @@ where
         .await
         .map_err(|_| TdxStdError::Timeout)??;
 
-    let (base_period, tdx_period, agg_factor) = period.resolve_tdx_plan();
-    let effective_limit = limit.min(MAX_DEEP_BARS);
-    let needed_raw_matching = effective_limit
-        .saturating_mul(agg_factor)
-        .min(MAX_DEEP_BARS);
     let wire_adjust = if period.is_minute() {
         Adjust::None
     } else {
         adjust
     };
+    read_kline_from_stream(
+        stream,
+        addr,
+        market,
+        symbol,
+        instrument_key,
+        name,
+        period,
+        limit,
+        before,
+        adjust,
+        wire_adjust,
+        io_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_kline_from_stream<S>(
+    stream: &mut S,
+    addr: &str,
+    market: Market,
+    symbol: &str,
+    instrument_key: String,
+    name: &str,
+    period: KlinePeriod,
+    limit: usize,
+    before: Option<KlineCutoff>,
+    adjust: Adjust,
+    wire_adjust: Adjust,
+    io_timeout: Duration,
+) -> Result<DailyKLinePage, TdxStdError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (base_period, tdx_period, agg_factor) = period.resolve_tdx_plan();
+    let effective_limit = limit.min(MAX_DEEP_BARS);
+    let needed_raw_matching = effective_limit
+        .saturating_mul(agg_factor)
+        .min(MAX_DEEP_BARS);
     let price_decimals =
         if crate::instrument::on_exchange_fund_market(symbol) == Some(market.suffix()) {
             3

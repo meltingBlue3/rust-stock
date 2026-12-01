@@ -2,6 +2,7 @@ import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useS
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { eventKey, tone, type EventRow, type ResearchTab, type TdxStatus } from "./research.ts";
+import { stockKey, type ChartTarget, type Stock } from "./scan.ts";
 
 import {
   AlertModal,
@@ -99,6 +100,7 @@ import "./components/ResearchWorkbench.css";
 const FundWorkbench = lazy(() => import("./components/FundWorkbench.tsx"));
 const MarketBoard = lazy(() => import("./components/MarketBoard.tsx"));
 const ResearchWorkbench = lazy(() => import("./components/ResearchWorkbench.tsx"));
+const ScanWorkbench = lazy(() => import("./components/ScanWorkbench.tsx"));
 const SignalMonitorDrawer = lazy(() => import("./components/SignalMonitorDrawer.tsx").then((module) => ({ default: module.SignalMonitorDrawer })));
 
 const quantityFormat = new Intl.NumberFormat("zh-CN");
@@ -225,7 +227,12 @@ function OrderBookPopover({
 }
 
 function App() {
-  const [mode, setWorkbenchMode] = useState<"stock" | "fund" | "board" | "research">("stock");
+  const [mode, setWorkbenchMode] = useState<"stock" | "fund" | "board" | "research" | "scan">("stock");
+  const [scanOpened, setScanOpened] = useState(false);
+  const [scanProgress, setScanProgress] = useState<number | null>(null);
+  const [scanReturn, setScanReturn] = useState<string | null>(null);
+  const [scanFocus, setScanFocus] = useState<(ChartTarget & { instrumentKey: string; id: number }) | null>(null);
+  const [scanNavigationError, setScanNavigationError] = useState("");
   const [fundOpened, setFundOpened] = useState(false);
   const [boardOpened, setBoardOpened] = useState(false);
   const [boardContext, setBoardContext] = useState<string | null>(null);
@@ -590,6 +597,8 @@ function App() {
 
       setBoardContext(null);
       setResearchContext(null);
+      setScanReturn(null);
+      setScanFocus(null);
       setSignalFocus(null);
       setSignalReturn(null);
       setSignalJumpError("");
@@ -658,6 +667,29 @@ function App() {
   const signals = useSignalMonitor(isTauriRuntime(), (event) => openSignalChart(event.instrumentKey, event.period, event, "feed"));
   const signalCount = signals.settings?.enabled ? signals.pool.length : 0;
   const signalWaiting = signals.settings?.enabled && (signals.status?.state === "idle" || signals.status?.state === "empty");
+  const monitoredKeySet = useMemo(() => new Set(signals.pool.map((row) => instrumentKey(row.instrument))), [signals.pool]);
+
+  function openScan() {
+    setScanOpened(true);
+    setMode("scan");
+    signals.setOpen(false);
+  }
+
+  function openScanStock(stock: Stock, context: string, target?: ChartTarget) {
+    setScanNavigationError("");
+    const request = ++researchNavigationSeq.current;
+    const selection = selectionSeqRef.current;
+    const current = () => request === researchNavigationSeq.current && selection === selectionSeqRef.current;
+    void invoke<Instrument>("research_stock", { market: stock.market, code: stock.code }).then((instrument) => {
+      if (!current()) return;
+      chartViewRef.current = "kline";
+      setChartView("kline");
+      selectInstrument(instrument, undefined, target?.period);
+      setScanReturn(context);
+      if (target) setScanFocus({ ...target, instrumentKey: instrumentKey(instrument), id: request });
+      setMode("stock");
+    }).catch((reason: unknown) => { if (current()) setScanNavigationError(String(reason)); });
+  }
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -1378,7 +1410,7 @@ function App() {
 
   const chartMonitorInterval = signals.settings?.chartSound ? signals.settings.interval : 0;
   useEffect(() => {
-    if (!chartMonitorInterval || mode !== "stock" || chartView !== "kline" || !activeSession?.isTrading || !activeKey || signalFocus) return;
+    if (!chartMonitorInterval || mode !== "stock" || chartView !== "kline" || !activeSession?.isTrading || !activeKey || signalFocus || scanFocus) return;
     let pending = false;
     let active = true;
     const refresh = async () => {
@@ -1397,7 +1429,7 @@ function App() {
     };
     const interval = window.setInterval(() => void refresh(), chartMonitorInterval * 1000);
     return () => { active = false; window.clearInterval(interval); };
-  }, [chartMonitorInterval, mode, chartView, activeSession?.isTrading, activeKey, signalFocus]);
+  }, [chartMonitorInterval, mode, chartView, activeSession?.isTrading, activeKey, signalFocus, scanFocus]);
 
   function handleSelectKlinePeriodFromTimeshare(nextPeriod: PeriodCode) {
     if (!displayInstrument || !activeKey || !code) return;
@@ -1713,7 +1745,7 @@ function App() {
 
   const staleErrorText = activeQuoteEntry?.staleError ?? (quote ? quoteError : "");
 
-  const headerSession = mode === "board" || mode === "research" ? marketSessions?.cn : activeSession;
+  const headerSession = mode === "board" || mode === "research" || mode === "scan" ? marketSessions?.cn : activeSession;
   const headerStatusText =
     chartView === "timeshare"
       ? timeshare.bundle
@@ -1752,6 +1784,9 @@ function App() {
           }}>市场看板</button>
           <button type="button" aria-pressed={mode === "research"} onClick={openResearch}>资讯 · 异动
             {tdxStatus?.enabled ? <span className={`research-status-dot ${tdxStatus.markets.some((market) => market.error) ? "warning" : tdxStatus.trading ? "running" : ""}`} aria-label="通达信采集状态" /> : null}
+          </button>
+          <button type="button" aria-pressed={mode === "scan"} onClick={openScan}>扫描 · 回测
+            {scanProgress !== null ? <span className="scan-job-indicator"><i className="scan-running-dot" />{scanProgress}%</span> : null}
           </button>
         </div>
         {mode === "stock" ? <div className="search-wrap" ref={searchWrapRef}>
@@ -1882,7 +1917,7 @@ function App() {
         </div> : null}
 
         <div className={`header-meta ${mode !== "stock" ? "fund-header-meta" : ""}`}>
-          {(activeInstrument && mode === "stock") || mode === "board" || mode === "research" ? (
+          {(activeInstrument && mode === "stock") || mode === "board" || mode === "research" || mode === "scan" ? (
             <span
               className={`header-session-pill ${headerSession?.phase ?? "closed"}`}
               title={headerSession
@@ -2164,6 +2199,8 @@ function App() {
         {/* Right Detail Area: Quote on Top + Max-Space K-Line Chart */}
         <section className="detail-area" aria-label="行情与 K 线主区">
           {researchContext ? <div className="board-return"><button type="button" onClick={openResearch}>← 返回 资讯 · 异动 · {researchContext}</button></div> : null}
+          {scanReturn ? <div className="board-return"><button type="button" onClick={openScan}>← 返回 扫描 · 回测 · {scanReturn}</button>
+            {scanFocus ? <span>{scanFocus.time}</span> : null}</div> : null}
           {signalReturn ? <div className="board-return"><button type="button" onClick={() => {
             setSignalTab(signalReturn); setSignalFocus(null); setSignalReturn(null); signals.setOpen(true);
           }}>← 返回{signalReturn === "stats" ? "信号收益统计" : signalReturn === "pool" ? "信号监控池" : "信号流水"}</button>
@@ -2593,6 +2630,7 @@ function App() {
                   signalSettings={signals.settings}
                   onSignalSettings={(settings) => void signals.saveSettings(settings)}
                   signalFocus={signalFocus}
+                  scanFocus={scanFocus}
                   recentSignals={signals.recent}
                   onExitQuickIndex={
                     quickIndexOverride
@@ -2697,6 +2735,16 @@ function App() {
         </Suspense>
       </Activity> : null}
 
+      {scanOpened ? <Suspense fallback={<main className="workbench" role="status">正在打开扫描与回测工作台…</main>}>
+        <ScanWorkbench visible={mode === "scan"} enabled={isTauriRuntime()} open={openScanStock}
+          navigationError={scanNavigationError} onProgress={setScanProgress} followed={followedKeySet} monitored={monitoredKeySet}
+          follow={(stock) => followResearchStock(stock.market, stock.code)}
+          monitor={async (stock, period) => {
+            const added = await signals.changePool(stockKey(stock), [period]);
+            if (!added) throw new Error("添加监控标的失败，请在信号监控中查看状态。");
+          }} />
+      </Suspense> : null}
+
       {tdxEvents.length ? <aside className="research-toast" aria-label="通达信异动提醒">
         <header><strong>通达信异动（{tdxEvents.length} 条）</strong><span className="research-tag">通达信</span>
           <button type="button" className="research-toast-link" onClick={openTdxStats}>查看统计</button>
@@ -2728,7 +2776,7 @@ function App() {
         }} onClose={() => {
           cancelSignalNavigation();
           signals.setOpen(false);
-        }} onOpen={openSignalChart} />
+        }} onOpen={openSignalChart} onOpenScan={openScan} />
       </Suspense> : null}
       {signals.testBanner ? <aside className="signal-banner signal-test-banner" role="status">
         <header><strong>本地信号通知测试</strong><button type="button" onClick={() => signals.setTestBanner(false)} aria-label="关闭本地测试提示">×</button></header>
