@@ -1,5 +1,5 @@
-import type { Instrument, PeriodCode } from "./types.ts";
-import { formatPrice } from "./kline.ts";
+import type { DailyBar, Instrument, PeriodCode } from "./types.ts";
+import { formatPrice, isMinutePeriod } from "./kline.ts";
 
 export type SignalKind = "buy" | "sell" | "tema-buy" | "tema-sell";
 export type SignalRules = { sensitivity: 4 | 6 | 7; mode: "score" | "any" | "all"; routes: string[] };
@@ -32,7 +32,7 @@ export const routeGroups = [
 export const studyGroups = [
   { label: "主图叠加与形态", items: [
     ["ma", "MA均线", "5 / 20 根简单移动平均"], ["boll", "BOLL", "20 根均线 ± 2 倍标准差"],
-    ["bbi", "BBI多空", "3、6、12、24 根均线平均"], ["limit", "涨跌停线", "A 股股票按板块估算涨跌幅限制"],
+    ["bbi", "BBI多空", "3、6、12、24 根均线平均"], ["limit", "涨跌停线", "分钟 K 和日 K 按上一交易日收盘价估算"],
     ["vpvr", "VPVR分布", "可视区间成交量分布及 POC"], ["td", "神奇九转", "连续与前四根收盘价同向比较"],
     ["divergence", "自动背离", "枢轴确认后标注价格和指标背离"], ["smi", "SMI区域", "滚动 P20 / P80 低高位区域"],
     ["mass", "MASS预警", "MASS 越过 27 后监看回落至 26.5"], ["ema", "EMA", "21 根指数移动平均"],
@@ -66,6 +66,58 @@ export const drawingGroups: { label: string; tools: Tool[] }[] = [
   { label: "斐波那契", tools: ["retracement", "extension", "channel", "circle"] },
   { label: "预测与位置", tools: ["long", "short", "forecast", "gann"] },
 ];
+
+type TradingDay = { date: string; open: number; high: number; low: number; close: number };
+
+function mainBoardLimit(days: TradingDay[], name: string) {
+  const cents = (price: number) => Math.round(price * 100);
+  const evidence: { excursion: number; hitSt: boolean; ordinary: boolean }[] = [];
+  for (let i = 1; i < days.length; i += 1) {
+    const previous = days[i - 1].close;
+    const { open, high, low } = days[i];
+    if (!Number.isFinite(previous) || previous < 2 || Math.abs(open / previous - 1) > 0.12) continue;
+    const excursion = Math.max((high - previous) / previous, (previous - low) / previous);
+    if (!Number.isFinite(excursion) || excursion <= 0) continue;
+    const hitSt = cents(high) === cents(previous * 1.05) || cents(low) === cents(previous * 0.95);
+    const ordinary = !hitSt && ((excursion > 0.056 && excursion <= 0.12) ||
+      cents(high) === cents(previous * 1.1) || cents(low) === cents(previous * 0.9));
+    evidence.push({ excursion, hitSt, ordinary });
+  }
+  const recent = evidence.slice(-10).reverse().find((day) => day.ordinary || day.hitSt);
+  if (/^S?ST/i.test(name.replace(/[\s*]/g, ""))) return recent?.ordinary ? 0.1 : 0.05;
+  if (name.trim()) return 0.1;
+  const maxExcursion = evidence.reduce((max, day) => Math.max(max, day.excursion), 0);
+  const stDays = evidence.filter((day) => day.hitSt).length;
+  return recent?.hitSt || (evidence.length >= 20 && maxExcursion >= 0.02 &&
+    maxExcursion <= 0.056 && stDays >= 2) ? 0.05 : 0.1;
+}
+
+export function currentPriceLimits(bars: DailyBar[], period: PeriodCode, instrumentKey?: string, stockName = "") {
+  const match = /^(SH|SZ|BJ):stock:(\d{6})$/.exec(instrumentKey ?? "");
+  if (!match || (period !== "101" && !isMinutePeriod(period))) return null;
+  const days: TradingDay[] = [];
+  for (const bar of bars) {
+    const date = bar.tradingDate.slice(0, 10);
+    const last = days[days.length - 1];
+    if (last?.date === date) {
+      last.high = Math.max(last.high, bar.high);
+      last.low = Math.min(last.low, bar.low);
+      last.close = bar.close;
+    } else {
+      days.push({ date, open: bar.open, high: bar.high, low: bar.low, close: bar.close });
+    }
+  }
+  const previousClose = days[days.length - 2]?.close;
+  if (previousClose === undefined || !Number.isFinite(previousClose) || previousClose <= 0) return null;
+  const [, market, symbol] = match;
+  const rate = market === "BJ" ? 0.3 : /^(30|68)/.test(symbol) ? 0.2 : mainBoardLimit(days, stockName);
+  return {
+    previousClose,
+    rate,
+    up: Math.round(previousClose * (1 + rate) * 100) / 100,
+    down: Math.round(previousClose * (1 - rate) * 100) / 100,
+  };
+}
 
 const cstDate = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" });
 const cstTime = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "medium", hourCycle: "h23" });

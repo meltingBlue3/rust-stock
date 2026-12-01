@@ -60,6 +60,7 @@ import type {
 export type DailyKlineChartProps = {
   code: string;
   activeKey?: string;
+  stockName?: string;
   currency?: string;
   priceDecimals?: number;
   hideAdjust?: boolean;
@@ -110,6 +111,7 @@ const DAILY_OPTIONS = PRIMARY_PERIOD_OPTIONS.filter(
 export function DailyKlineChart({
   code,
   activeKey,
+  stockName,
   currency = "CNY",
   priceDecimals = 2,
   hideAdjust = false,
@@ -563,26 +565,38 @@ export function DailyKlineChart({
   }, [signalFocus, activeKey, activePeriodCode, isMinuteSeries, loaded?.timezone]);
   const controls = useChartStudies({
     chartRef, candleRef: candleSeriesRef, volumeRef: volumeSeriesRef, hostRef: containerRef,
-    bars, times, period: activePeriodCode as PeriodCode, instrumentKey: activeKey, loaded,
+    bars, times, period: activePeriodCode as PeriodCode, instrumentKey: activeKey, stockName, loaded,
     settings: signalSettings, focus, active, chartSeq: updateMeta.seq,
     allowObserve: !loadingInitial && !initialError && !focus && updateMeta.kind !== "prepend" && loaded?.instrumentKey === activeKey,
   });
   const lastFocusLoad = useRef("");
+  const centeredFocus = useRef("");
+  const focusSeries = loaded
+    ? JSON.stringify([loaded.instrumentKey, loaded.period, loaded.source, loaded.actualAdjust, loaded.timezone])
+    : "";
   useEffect(() => {
-    if (!focus || !active || loadingInitial || loadingMore || loaded?.instrumentKey !== activeKey || !bars.length) return;
+    if (!focus || loadingInitial) {
+      centeredFocus.current = "";
+      lastFocusLoad.current = "";
+      return;
+    }
+    if (!active || loadingMore || loaded?.instrumentKey !== activeKey || !bars.length) return;
+    const focusKey = `${focus.id}|${focusSeries}`;
+    if (centeredFocus.current === focusKey) return;
     const chart = chartRef.current;
     const index = bars.findIndex((bar) => bar.tradingDate === focus.signal.time);
     if (index >= 0 && chart) {
+      centeredFocus.current = focusKey;
       lastFocusLoad.current = "";
       runProgrammaticRange(() => chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, index - 34), to: index + 34 }));
       return;
     }
-    const key = `${focus.id}|${bars[0].tradingDate}`;
+    const key = `${focusKey}|${bars[0].tradingDate}`;
     if (hasMore && !pageError && bars[0].tradingDate > focus.signal.time && lastFocusLoad.current !== key) {
       lastFocusLoad.current = key;
       onLoadEarlier("button");
     }
-  }, [focus, active, loadingInitial, loadingMore, loaded?.instrumentKey, activeKey, bars, hasMore, pageError, onLoadEarlier]);
+  }, [focus, focusSeries, active, loadingInitial, loadingMore, loaded?.instrumentKey, activeKey, bars, hasMore, pageError, onLoadEarlier]);
 
   // Keep candlestick price axis precision aligned with active instrument (e.g. 3 decimals for ETFs/HK penny).
   useEffect(() => {

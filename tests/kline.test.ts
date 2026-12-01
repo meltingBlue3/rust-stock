@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { currentPriceLimits } from "../src/chartStudies.ts";
 import {
   PRIMARY_PERIOD_OPTIONS,
   aggregateKlineBars,
@@ -49,6 +50,35 @@ const fixturePath = path.resolve(
   __dirname,
   "../src-tauri/tests/fixtures/mac-sz002241-daily-qfq-expected.json",
 );
+
+test("price limits use the previous trading day across minute bars and honor stock regimes", () => {
+  const bars = [
+    { tradingDate: "2026-11-27 14:55", open: 9.9, high: 10, low: 9.8, close: 9.9 },
+    { tradingDate: "2026-11-27 15:00", open: 9.9, high: 10, low: 9.9, close: 10 },
+    { tradingDate: "2026-11-30 09:35", open: 10.1, high: 10.5, low: 10, close: 10.3 },
+    { tradingDate: "2026-11-30 09:40", open: 10.3, high: 10.4, low: 10.2, close: 10.2 },
+  ].map((bar): DailyBar => ({
+    ...bar, volume: 1, amount: 1, turnoverRate: null, changeValue: null,
+    changePercent: null, amplitude: null, volumeRatio: null,
+  }));
+  const st = { previousClose: 10, rate: 0.05, up: 10.5, down: 9.5 };
+  assert.deepEqual(currentPriceLimits(bars, "5", "SH:stock:600519", "S * ST 样本"), st);
+  assert.deepEqual(currentPriceLimits(bars, "5", "SH:stock:600519"), st);
+  const daily = [
+    { ...bars[1], tradingDate: "2026-11-27" },
+    { ...bars[2], tradingDate: "2026-11-30", high: 10.7 },
+  ];
+  assert.deepEqual(currentPriceLimits(daily, "101", "SH:stock:600519", "*ST 样本"),
+    { previousClose: 10, rate: 0.1, up: 11, down: 9 });
+  assert.deepEqual(currentPriceLimits(daily, "101", "SZ:stock:300001", "ST 样本"),
+    { previousClose: 10, rate: 0.2, up: 12, down: 8 });
+  assert.deepEqual(currentPriceLimits(daily, "101", "BJ:stock:920001"),
+    { previousClose: 10, rate: 0.3, up: 13, down: 7 });
+  assert.equal(currentPriceLimits(daily, "102", "SZ:stock:002241"), null);
+  assert.equal(currentPriceLimits(daily, "101", "SH:index:000001"), null);
+  assert.equal(currentPriceLimits(daily, "101", "HK:stock:00700"), null);
+  assert.equal(currentPriceLimits(bars.slice(2), "5", "SZ:stock:002241"), null);
+});
 
 type FixtureRow = {
   day: string;

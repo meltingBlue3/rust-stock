@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useEffectEvent, useMemo, useRef, useState, type RefObject } from "react";
-import { LineSeries, type IChartApi, type ISeriesApi, type MouseEventParams, type Time } from "lightweight-charts";
+import { LineSeries, LineStyle, type IChartApi, type ISeriesApi, type MouseEventParams, type Time } from "lightweight-charts";
 import { chartTimeToBarKey, type LoadedSeriesMeta } from "../kline.ts";
-import { defaultRules, drawingTools, studyGroups, type Anchor, type ChartAnalysis, type Drawing, type SignalEvent, type SignalSettings, type Tool } from "../chartStudies.ts";
+import { currentPriceLimits, defaultRules, drawingTools, studyGroups, type Anchor, type ChartAnalysis, type Drawing, type SignalEvent, type SignalSettings, type Tool } from "../chartStudies.ts";
 import type { DailyBar, PeriodCode } from "../types.ts";
 import { ChartDrawingLayer } from "./ChartDrawingLayer.ts";
 
@@ -25,7 +25,7 @@ function loadPreferences(): Preferences {
   return fallback;
 }
 
-const overlays: Record<string, string[]> = { ma: ["ma5", "ma20"], boll: ["bollHigh", "ma20", "bollLow"], bbi: ["bbi"], ema: ["ema"], supertrend: ["supertrend"], limit: ["limitUp", "limitDown"] };
+const overlays: Record<string, string[]> = { ma: ["ma5", "ma20"], boll: ["bollHigh", "ma20", "bollLow"], bbi: ["bbi"], ema: ["ema"], supertrend: ["supertrend"] };
 const panes: Record<string, string[]> = { macd: ["dif", "dea", "macd"], kdj: ["kdjK", "kdjD", "kdjJ"], rsi: ["rsi"], weis: ["weis"], bias: ["bias"], profit: ["profit"], mtf: ["mtf"] };
 
 type ChartRef = RefObject<IChartApi | null>;
@@ -33,11 +33,11 @@ type CandleRef = RefObject<ISeriesApi<"Candlestick"> | null>;
 type VolumeRef = RefObject<ISeriesApi<"Histogram"> | null>;
 type Args = {
   chartRef: ChartRef; candleRef: CandleRef; volumeRef: VolumeRef; hostRef: RefObject<HTMLDivElement | null>;
-  bars: DailyBar[]; times: Time[]; period: PeriodCode; instrumentKey?: string; loaded: LoadedSeriesMeta | null;
+  bars: DailyBar[]; times: Time[]; period: PeriodCode; instrumentKey?: string; stockName?: string; loaded: LoadedSeriesMeta | null;
   settings?: SignalSettings; focus?: SignalEvent | null; active: boolean; chartSeq: number; allowObserve: boolean;
 };
 
-export function useChartStudies({ chartRef, candleRef, volumeRef, hostRef, bars, times, period, instrumentKey, loaded, settings, focus, active, chartSeq, allowObserve }: Args) {
+export function useChartStudies({ chartRef, candleRef, volumeRef, hostRef, bars, times, period, instrumentKey, stockName, loaded, settings, focus, active, chartSeq, allowObserve }: Args) {
   const [prefs, setPrefs] = useState(loadPreferences);
   const [computed, setComputed] = useState<{ bars: DailyBar[]; rules: SignalSettings["rules"]; divergence: string; period: string; result: ChartAnalysis } | null>(null);
   const [error, setError] = useState("");
@@ -145,12 +145,7 @@ export function useChartStudies({ chartRef, candleRef, volumeRef, hostRef, bars,
       if (!studies.includes(study)) continue;
       for (const [i, key] of keys.entries()) {
         if (used.has(key)) continue;
-        let values = analysis?.lines[key];
-        if (study === "limit" && /^(SH|SZ|BJ):stock:/.test(instrumentKey ?? "") && loaded?.barTimeFormat === "date") {
-          const symbol = instrumentKey?.split(":")[2] ?? "";
-          const limit = instrumentKey?.startsWith("BJ:") ? 0.3 : /^(30|68)/.test(symbol) ? 0.2 : 0.1;
-          values = bars.map((_, row) => row > 0 ? Math.round(bars[row - 1].close * (key === "limitUp" ? 1 + limit : 1 - limit) * 100) / 100 : null);
-        }
+        const values = analysis?.lines[key];
         if (values && add(key, values, 0, i)) used.add(key);
       }
     }
@@ -170,7 +165,24 @@ export function useChartStudies({ chartRef, candleRef, volumeRef, hostRef, bars,
       if (chartRef.current === chart) for (const series of seriesRef.current.values()) chart.removeSeries(series);
       seriesRef.current.clear();
     };
-  }, [chartRef, volumeRef, analysis, studies, times, bars, loaded?.barTimeFormat, instrumentKey, chartSeq]);
+  }, [chartRef, volumeRef, analysis, studies, times, chartSeq]);
+
+  const showLimits = studies.includes("limit");
+  useEffect(() => {
+    const candle = candleRef.current;
+    if (!candle || !showLimits || loaded?.instrumentKey !== instrumentKey || loaded?.period !== period) return;
+    const limits = currentPriceLimits(bars, period, instrumentKey, stockName);
+    if (!limits) return;
+    const caption = `昨收 ${limits.previousClose.toFixed(2)} · ${Math.round(limits.rate * 100)}%`;
+    const up = candle.createPriceLine({ price: limits.up, color: "#c82534", title: `涨停 · ${caption}`, lineStyle: LineStyle.Dashed });
+    const down = candle.createPriceLine({ price: limits.down, color: "#077b52", title: `跌停 · ${caption}`, lineStyle: LineStyle.Dashed });
+    return () => {
+      if (candleRef.current === candle) {
+        candle.removePriceLine(up);
+        candle.removePriceLine(down);
+      }
+    };
+  }, [candleRef, showLimits, loaded?.instrumentKey, loaded?.period, instrumentKey, stockName, period, bars]);
 
   function setToolMode(option: Tool) {
     currentDraft.current = [];

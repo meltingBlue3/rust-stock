@@ -5,12 +5,12 @@ import type { PeriodCode } from "../types.ts";
 
 type AuctionRow = { time: string; price: number; matched: number; unmatched: number; side: "buy" | "sell" | "balanced" };
 type AuctionPage = {
-  source: string; host: string; timezone: string; exchangeDate: string; start: string; end: string;
-  boundary: string | null; status: "before" | "live" | "closed"; rows: AuctionRow[];
+  source: string; host: string | null; timezone: string; sessionDate: string; start: string; end: string;
+  boundary: string | null; status: "before" | "live" | "closed" | "offDay"; rows: AuctionRow[];
   openingOnly: boolean;
 };
 type Props = {
-  instrumentKey: string; market: string; active: boolean; decimals: number; previousClose: number | null;
+  instrumentKey: string; market: string; active: boolean; decimals: number; previousClose: number | null; quoteDate?: string | null;
   onTimeshare: () => void; onPeriod: (period: PeriodCode) => void; onReturnIndex?: () => void;
 };
 
@@ -108,7 +108,7 @@ function AuctionCanvas({ page, previousClose, hovered, decimals }: { page: Aucti
 
 const localDate = (timezone: string) => new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format();
 
-export function AuctionPanel({ instrumentKey, market, active, decimals, previousClose, onTimeshare, onPeriod, onReturnIndex }: Props) {
+export function AuctionPanel({ instrumentKey, market, active, decimals, previousClose, quoteDate, onTimeshare, onPeriod, onReturnIndex }: Props) {
   const [page, setPage] = useState<AuctionPage | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(true);
@@ -116,28 +116,46 @@ export function AuctionPanel({ instrumentKey, market, active, decimals, previous
   const [descending, setDescending] = useState(true);
   const [hovered, setHovered] = useState<number | null>(null);
   const status = page?.status;
-  const lockedToday = useEffectEvent(() => page?.status === "closed" && page.exchangeDate === localDate(page.timezone));
+  const request = useRef<Promise<AuctionPage> | null>(null);
+  const getPage = useEffectEvent(() => page);
   useEffect(() => {
-    if (!active || lockedToday()) return;
-    let current = true;
-    void invoke<AuctionPage>("auction_series", { instrumentKey }).then((data) => {
-      if (current) { setPage(data); setError(""); }
-    }).catch((reason: unknown) => {
-      if (current) setError(String(reason));
-    }).finally(() => { if (current) setBusy(false); });
-    return () => { current = false; };
-  }, [instrumentKey, attempt, active]);
-  useEffect(() => {
-    if (!active || sourceFor(market) === "暂无竞价路由") return;
-    if (status === "closed" && page) {
-      const timer = window.setInterval(() => {
-        if (localDate(page.timezone) !== page.exchangeDate) setAttempt((n) => n + 1);
-      }, 30_000);
-      return () => window.clearInterval(timer);
+    if (!active) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    let latest = getPage();
+    const supported = sourceFor(market) !== "暂无竞价路由";
+    async function refresh() {
+      if (latest && latest.sessionDate !== localDate(latest.timezone)) {
+        latest = null;
+        setPage(null);
+      }
+      if (latest?.status !== "closed" && latest?.status !== "offDay") {
+        try {
+          request.current ??= invoke<AuctionPage>("auction_series", { instrumentKey })
+            .finally(() => { request.current = null; });
+          const data = await request.current;
+          if (cancelled) return;
+          if (data.sessionDate === localDate(data.timezone)) {
+            latest = data;
+            setPage(data);
+          }
+          setError("");
+        } catch (reason) {
+          if (!cancelled) setError(String(reason));
+        } finally {
+          if (!cancelled) setBusy(false);
+        }
+      }
+      if (!cancelled && supported) {
+        timer = window.setTimeout(refresh, latest?.status === "live" ? 5000 : 30_000);
+      }
     }
-    const interval = window.setInterval(() => setAttempt((n) => n + 1), status === "live" ? 5000 : 30_000);
-    return () => window.clearInterval(interval);
-  }, [status, market, page, active]);
+    void refresh();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [instrumentKey, market, attempt, active]);
   const rows = useMemo(() => {
     const indexed = page?.rows.map((row, index) => ({ row, index })) ?? [];
     return descending ? indexed.reverse() : indexed;
@@ -145,7 +163,8 @@ export function AuctionPanel({ instrumentKey, market, active, decimals, previous
   const latest = page?.rows[page.rows.length - 1];
   const boundary = page?.boundary;
   const firstLocked = boundary ? page?.rows.find((row) => row.time >= boundary) : undefined;
-  const pct = (price: number) => previousClose && previousClose > 0 ? (price / previousClose - 1) * 100 : null;
+  const referenceClose = page && quoteDate === page.sessionDate ? previousClose : null;
+  const pct = (price: number) => referenceClose && referenceClose > 0 ? (price / referenceClose - 1) * 100 : null;
   return <div className="chart-panel auction-panel" aria-label="集合竞价">
     <div className="chart-toolbar chart-toolbar-periods">
       <div className="period-seg" role="group" aria-label="图表周期">
@@ -155,8 +174,8 @@ export function AuctionPanel({ instrumentKey, market, active, decimals, previous
         {PRIMARY_PERIOD_OPTIONS.map((period) => <button type="button" key={period.code} onClick={() => onPeriod(period.code)}>{period.shortLabel}</button>)}
       </div>
       {onReturnIndex ? <button type="button" className="quick-return-btn" onClick={onReturnIndex}>← 返回自选标的</button> : null}
-      <span className="chart-src-pill" title={page?.host}>{page?.source ?? sourceFor(market)}</span>
-      {status !== "closed" ? <button type="button" className="chart-icon-btn" onClick={() => setAttempt((n) => n + 1)}>刷新</button> : null}
+      <span className="chart-src-pill" title={page?.host ?? undefined}>{page?.source ?? sourceFor(market)}</span>
+      {status !== "closed" && status !== "offDay" ? <button type="button" className="chart-icon-btn" onClick={() => setAttempt((n) => n + 1)}>刷新</button> : null}
     </div>
     <div className="auction-kpis">
       <div><span>竞价路由与时段</span><strong>{page ? page.openingOnly ? `${page.start}–${page.end}` : "按主站记录" : "—"}</strong><small>{page?.timezone ?? sourceFor(market)}</small></div>
@@ -164,15 +183,15 @@ export function AuctionPanel({ instrumentKey, market, active, decimals, previous
       <div><span>累计匹配量</span><strong>{latest ? number.format(latest.matched) : "—"}</strong></div>
       <div><span>未匹配量</span><strong>{latest ? number.format(latest.unmatched) : "—"}</strong><small>{latest ? sideLabel[latest.side] : "—"}</small></div>
       <div><span>{boundary ? `${boundary} 后撮合价变动` : "竞价状态"}</span><strong>{latest && firstLocked ? formatSignedPercent((latest.price / firstLocked.price - 1) * 100) : "—"}</strong>
-        <small>{status === "closed" ? "竞价时段已结束（只读）" : status === "live" ? "竞价更新中" : status === "before" ? "竞价尚未开始" : "—"}</small></div>
+        <small>{status === "closed" ? "竞价时段已结束（只读）" : status === "offDay" ? "非交易日" : status === "live" ? "竞价更新中" : status === "before" ? "竞价尚未开始" : "—"}</small></div>
     </div>
     {error ? <div className="phase4c-state" role="alert">{error} <button type="button" onClick={() => onPeriod("101")}>返回日 K</button></div> : null}
     {busy ? <div className="phase4c-state" role="status">正在获取竞价记录…</div> : null}
     {page && rows.length === 0 ? <div className="phase4c-state">该路由暂无竞价记录 <button type="button" onClick={() => onPeriod("101")}>返回日 K</button></div> : null}
     {page && rows.length > 0 ? <div className="auction-layout">
-      <div className="auction-plot"><header>撮合价 · 匹配量 / 未匹配量</header><AuctionCanvas page={page} previousClose={previousClose} hovered={hovered} decimals={decimals} /></div>
+      <div className="auction-plot"><header>撮合价 · 匹配量 / 未匹配量</header><AuctionCanvas page={page} previousClose={referenceClose} hovered={hovered} decimals={decimals} /></div>
       <div className="auction-table" onMouseLeave={() => setHovered(null)}>
-        <header>逐笔明细<button type="button" onClick={() => setDescending((value) => !value)}>{descending ? "最新在前 ↓" : "最早在前 ↑"}</button></header>
+        <header>逐笔明细 · 上游日期未确认<button type="button" onClick={() => setDescending((value) => !value)}>{descending ? "最新在前 ↓" : "最早在前 ↑"}</button></header>
         <div className="phase4c-table-scroll"><table className="phase4c-table"><thead><tr><th>时间</th><th>撮合价</th><th>涨跌%</th><th>匹配量</th><th>未匹配</th><th>标志</th></tr></thead>
           <tbody>{rows.map(({ row, index }) => <tr key={index} className={index === hovered ? "selected" : ""} onMouseEnter={() => setHovered(index)}>
             <td>{boundary && row.time >= boundary ? <span title="不可撤单">▣ </span> : null}{row.time}</td><td>{formatPrice(row.price, decimals)}</td>

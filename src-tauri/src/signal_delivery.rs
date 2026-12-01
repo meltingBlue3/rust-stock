@@ -229,6 +229,31 @@ pub(crate) async fn deliver(
     client: &reqwest::Client,
     settings: &Channels,
     events: &[SignalEvent],
+) -> Vec<String> {
+    deliver_batches(events, |batch| deliver_batch(app, client, settings, batch)).await
+}
+
+async fn deliver_batches<'a, T, F>(
+    events: &'a [T],
+    mut send: impl FnMut(&'a [T]) -> F,
+) -> Vec<String>
+where
+    F: std::future::Future<Output = String>,
+{
+    const MAX_BATCH_EVENTS: usize = 8;
+    let mut statuses = Vec::with_capacity(events.len());
+    for batch in events.chunks(MAX_BATCH_EVENTS) {
+        let status = send(batch).await;
+        statuses.extend(std::iter::repeat_n(status, batch.len()));
+    }
+    statuses
+}
+
+async fn deliver_batch(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    settings: &Channels,
+    events: &[SignalEvent],
 ) -> String {
     let Some(latest) = events.last() else {
         return String::new();
@@ -237,7 +262,6 @@ pub(crate) async fn deliver(
     let message = events
         .iter()
         .rev()
-        .take(8)
         .map(|event| {
             format!(
                 "{} · {} · {} · {:.4}",
@@ -319,4 +343,25 @@ pub(crate) fn play_audio(events: &[SignalEvent], voice: bool) {
     }
     #[cfg(not(windows))]
     let _ = (events, voice);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deliver_batches;
+
+    #[tokio::test]
+    async fn delivery_includes_every_event_and_keeps_each_batch_outcome() {
+        let events: Vec<_> = (1..=17).collect();
+        let mut batches = Vec::new();
+        let statuses = deliver_batches(&events, |batch| {
+            batches.push(batch.to_vec());
+            std::future::ready(if batch[0] == 9 { "失败" } else { "已推送" }.into())
+        })
+        .await;
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [8, 8, 1]);
+        assert_eq!(batches.concat(), events);
+        assert_eq!(statuses[..8], ["已推送"; 8]);
+        assert_eq!(statuses[8..16], ["失败"; 8]);
+        assert_eq!(statuses[16..], ["已推送"]);
+    }
 }

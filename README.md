@@ -184,10 +184,12 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --no-fail-fast --
 - 测量框内的红绿成交量以 K 线方向估算。获利盘比例使用随已观察价格区间变化的因果分箱，处理换手率数据时可能与旧版使用全样本价格范围的分箱结果不同。
 - 在 1280×720 和 1440×900 通过浏览器模拟 IPC 验证画线、竞价切换、独立监控池、信号筛选及回跳、收益统计、本地测试入口和窗口关闭提示。实机 Windows 通知点击及飞书、钉钉实群推送待验。
 - `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 和 `cargo test --locked --all-targets` 通过，覆盖 109 项 Rust 离线测试。`npm test` 通过 22 项测试，`npm run build` 通过。
+- Review 修复后，后台监控至少使用 300 根 K 线，图表观察继续共享去重并仅触发提示音。系统通知和群推送按每批最多 8 条发送，流水按所属批次记录各渠道结果。涨跌停线在 A 股分钟 K 和日 K 中以上一交易日收盘价为基准，主板沿用旧版 ST 推断。
+- 浏览器 IPC 回放覆盖连续信号跳转、关闭后忽略迟到响应、行情更新后保留手动移动的图表视窗、日 K 涨跌停线以及慢请求下的竞价刷新。竞价页开盘前不显示主站上一批记录，进入竞价时段后提示上游记录日期未确认。
 
 ## Windows 安装版验收记录
 
-- **Phase 4C（2026-12-01）**。运行 `npm run tauri build -- --bundles nsis` 生成 [Windows x64 NSIS 安装包](src-tauri/target/release/bundle/nsis/Rust%20Stock_0.1.0_x64-setup.exe)。安装包为 4,826,618 字节，未签名。SHA-256 为 `8BEB4F26C8D4524BD76CE5AA16E01CACE7AC36301881C75BA21B5F98FAB2180C`。已核对产物与哈希，交互验收使用生产前端的浏览器 IPC 回放。
+- **Phase 4C Review 修复版（2026-12-01）**。运行 `npm run tauri build -- --bundles nsis` 生成 [Windows x64 NSIS 安装包](src-tauri/target/release/bundle/nsis/Rust%20Stock_0.1.0_x64-setup.exe)。安装包为 4,830,780 字节，未签名。SHA-256 为 `94F58A6D91C7BC5577CCF19CAFD37960EC0B6FDD2C663EB02B3834C767EA67DA`。已核对安装包和哈希，交互验收使用生产前端的浏览器 IPC 回放。Rust 离线测试通过 112 项，前端测试通过 23 项。
 - **Phase 4B（2026-11-30）**。运行 `npm run tauri build -- --bundles nsis` 构建 [Windows x64 NSIS 安装包](src-tauri/target/release/bundle/nsis/Rust%20Stock_0.1.0_x64-setup.exe)。安装包为 4,589,864 字节，未签名。SHA-256 为 `819D0E87508FB2C7A3C52FFA338AC87A647B64CFB624D23A448C51C1319A1845`。本轮核对了构建产物和哈希，交互验收使用浏览器回放。
 - **Phase 4A（2026-11-28）**。运行 `npm run tauri build` 生成 [Windows x64 NSIS 安装包](src-tauri/target/release/bundle/nsis/Rust%20Stock_0.1.0_x64-setup.exe)，3,777,403 字节，未签名。SHA-256 为 `5CB85AE81C68DA5DDC1BA6240C564B8B48E25C1240F4799A51A8593038ED71F8`。本轮验收覆盖安装包构建和文件哈希。
 - **Phase 3D Review 修复版（2026-11-28）**。当时生成的 NSIS 安装包为 3,651,316 字节，未签名。SHA-256 为 `B72DF503265C98B436E2E84AE6ACBA08AFEA6B472C2843DFA33304290A8DBA44`。本轮验证了构建与文件哈希，安装和通知横幅回跳待验。

@@ -1,8 +1,14 @@
-use chrono::{Datelike, Utc, Weekday};
+use chrono::{DateTime, Datelike, Utc, Weekday};
+use chrono_tz::Tz;
 use serde::Serialize;
 use tauri::State;
 
-use crate::{instrument::Instrument, tdx_mac, tdx_std};
+use crate::{
+    alerts::MarketSessionKind,
+    commands::{AppState, cached_holidays},
+    instrument::Instrument,
+    tdx_mac, tdx_std,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,15 +24,56 @@ pub(crate) struct AuctionRow {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AuctionPage {
     source: &'static str,
-    host: String,
+    host: Option<String>,
     timezone: &'static str,
-    exchange_date: String,
+    session_date: String,
     start: &'static str,
     boundary: Option<&'static str>,
     end: &'static str,
-    status: &'static str,
+    status: SessionStatus,
     opening_only: bool,
     rows: Vec<AuctionRow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum SessionStatus {
+    Before,
+    Live,
+    Closed,
+    OffDay,
+}
+
+fn session_status(now: DateTime<Tz>, start: &str, end: &str, holiday: bool) -> SessionStatus {
+    let time = now.format("%H:%M").to_string();
+    if holiday || matches!(now.weekday(), Weekday::Sat | Weekday::Sun) {
+        SessionStatus::OffDay
+    } else if time.as_str() < start {
+        SessionStatus::Before
+    } else if time.as_str() < end {
+        SessionStatus::Live
+    } else {
+        SessionStatus::Closed
+    }
+}
+
+fn retain_opening_rows(
+    rows: &mut Vec<AuctionRow>,
+    start: &str,
+    end: &str,
+    live_time: Option<&str>,
+) {
+    rows.retain(|row| {
+        row.time
+            .get(..5)
+            .is_some_and(|minute| (start..=end).contains(&minute))
+    });
+    // During the opening session a snapshot containing later timestamps is stale.
+    if let Some(time) = live_time
+        && rows.iter().any(|row| row.time.as_str() > time)
+    {
+        rows.clear();
+    }
 }
 
 pub(crate) fn parse_rows(
@@ -90,84 +137,78 @@ pub(crate) struct AuctionRouter {
 pub(crate) async fn auction_series(
     instrument_key: String,
     router: State<'_, AuctionRouter>,
+    state: State<'_, AppState>,
 ) -> Result<AuctionPage, String> {
     let instrument = Instrument::lookup(&instrument_key)?;
-    let (source, start, boundary, end, tz, mut rows, host) = match instrument.market.as_ref() {
-        "SH" | "SZ" | "BJ" => {
-            let market =
-                tdx_mac::Market::from_code(&instrument.market).map_err(|e| e.to_string())?;
-            let (rows, host) = tdx_std::fetch_auction(market, &instrument.symbol, &router.std)
-                .await
-                .map_err(|e| e.to_string())?;
-            (
-                "通达信标准 StockAuction",
-                "09:15",
-                Some("09:20"),
-                "09:25",
-                chrono_tz::Asia::Shanghai,
-                rows,
-                host,
-            )
-        }
-        "HK" | "US" => {
-            let hk = instrument.market == "HK";
-            let (rows, host) =
-                tdx_mac::fetch_auction(if hk { 3 } else { 4 }, &instrument.symbol, &router.mac)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            if hk {
-                (
-                    "通达信 MAC MACAuction",
-                    "09:00",
-                    Some("09:15"),
-                    "09:22",
-                    chrono_tz::Asia::Hong_Kong,
-                    rows,
-                    host,
-                )
-            } else {
-                (
-                    "通达信 MAC MACAuction",
-                    "09:00",
-                    None,
-                    "09:30",
-                    chrono_tz::America::New_York,
-                    rows,
-                    host,
-                )
-            }
-        }
+    let (kind, source, start, boundary, end) = match instrument.market.as_ref() {
+        "SH" | "SZ" | "BJ" => (
+            MarketSessionKind::Cn,
+            "通达信标准 StockAuction",
+            "09:15",
+            Some("09:20"),
+            "09:25",
+        ),
+        "HK" => (
+            MarketSessionKind::Hk,
+            "通达信 MAC MACAuction",
+            "09:00",
+            Some("09:15"),
+            "09:22",
+        ),
+        "US" => (
+            MarketSessionKind::Us,
+            "通达信 MAC MACAuction",
+            "09:00",
+            None,
+            "09:30",
+        ),
         _ => return Err(format!("{} 市场暂无集合竞价数据源。", instrument.market)),
     };
-    let opening_only = instrument.market != "US";
-    if opening_only {
-        rows.retain(|row| {
-            row.time
-                .get(..5)
-                .is_some_and(|minute| minute >= start && minute <= end)
-        });
-    }
+    let tz = kind.timezone();
     let now = Utc::now().with_timezone(&tz);
-    let time = now.format("%H:%M").to_string();
-    let status = if matches!(now.weekday(), Weekday::Sat | Weekday::Sun) || time.as_str() >= end {
-        "closed"
-    } else if time.as_str() >= start {
-        "live"
-    } else {
-        "before"
-    };
-    Ok(AuctionPage {
+    let holidays = cached_holidays(&state, &instrument)
+        .await
+        .unwrap_or_default();
+    let mut page = AuctionPage {
         source,
-        host,
+        host: None,
         timezone: tz.name(),
-        exchange_date: now.date_naive().to_string(),
+        session_date: now.date_naive().to_string(),
         start,
         boundary,
         end,
-        status,
-        opening_only,
-        rows,
-    })
+        status: session_status(now, start, end, holidays.contains(&now.date_naive())),
+        opening_only: kind != MarketSessionKind::Us,
+        rows: vec![],
+    };
+    if matches!(page.status, SessionStatus::Before | SessionStatus::OffDay) {
+        return Ok(page);
+    }
+    let (mut rows, host) = if kind == MarketSessionKind::Cn {
+        let market = tdx_mac::Market::from_code(&instrument.market).map_err(|e| e.to_string())?;
+        tdx_std::fetch_auction(market, &instrument.symbol, &router.std)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        tdx_mac::fetch_auction(
+            if kind == MarketSessionKind::Hk { 3 } else { 4 },
+            &instrument.symbol,
+            &router.mac,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    };
+    let received = Utc::now().with_timezone(&tz);
+    if received.date_naive() == now.date_naive() {
+        if page.opening_only {
+            let live_time = (session_status(received, start, end, false) == SessionStatus::Live)
+                .then(|| received.format("%H:%M:%S").to_string());
+            retain_opening_rows(&mut rows, start, end, live_time.as_deref());
+        }
+        page.host = Some(host);
+        page.rows = rows;
+    }
+    Ok(page)
 }
 
 #[cfg(test)]
@@ -200,6 +241,38 @@ mod tests {
         );
         assert_eq!(parse_rows(&mac, 36, 1, true).unwrap(), [expected]);
         assert!(parse_rows(&mac, 36, 2, true).is_err());
+    }
+
+    #[test]
+    fn auction_waits_for_the_session_and_rejects_future_opening_rows() {
+        use chrono::TimeZone;
+
+        let sh = chrono_tz::Asia::Shanghai;
+        let local = |day, hour, min| sh.with_ymd_and_hms(2026, 12, day, hour, min, 0).unwrap();
+        let status = |now, holiday| session_status(now, "09:15", "09:25", holiday);
+        assert_eq!(status(local(1, 0, 34), false), SessionStatus::Before);
+        assert_eq!(status(local(1, 9, 15), false), SessionStatus::Live);
+        assert_eq!(status(local(1, 9, 25), false), SessionStatus::Closed);
+        assert_eq!(status(local(1, 10, 0), true), SessionStatus::OffDay);
+        assert_eq!(status(local(5, 10, 0), false), SessionStatus::OffDay);
+
+        let row = |time: &str| AuctionRow {
+            time: time.into(),
+            price: 12.5,
+            matched: 345,
+            unmatched: 90,
+            side: "sell",
+        };
+        let first = row("09:15:03");
+        let mut rows = vec![first.clone(), row("14:59:51")];
+        retain_opening_rows(&mut rows, "09:15", "09:25", Some("09:16:00"));
+        assert_eq!(rows, std::slice::from_ref(&first));
+        rows.push(row("09:25:00"));
+        let mut stale = rows.clone();
+        retain_opening_rows(&mut stale, "09:15", "09:25", Some("09:16:00"));
+        assert!(stale.is_empty());
+        retain_opening_rows(&mut rows, "09:15", "09:25", None);
+        assert_eq!(rows.len(), 2);
     }
 
     #[tokio::test]

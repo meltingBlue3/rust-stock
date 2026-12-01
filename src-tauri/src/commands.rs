@@ -372,7 +372,7 @@ fn parse_optional_trade_date(raw: Option<&str>) -> Result<Option<chrono::NaiveDa
         .map_err(|_| format!("无效的交易日期「{trimmed}」，请使用 YYYY-MM-DD 格式。"))
 }
 
-async fn cached_holidays(
+pub(crate) async fn cached_holidays(
     state: &AppState,
     instrument: &Instrument,
 ) -> Option<std::collections::HashSet<chrono::NaiveDate>> {

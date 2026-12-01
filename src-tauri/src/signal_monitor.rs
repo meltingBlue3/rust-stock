@@ -29,6 +29,7 @@ use crate::{
 
 const PERIODS: [&str; 7] = ["1", "5", "15", "30", "60", "101", "102"];
 const BATCH_SIZE: usize = 12;
+const MIN_MONITOR_BARS: usize = 300;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -328,6 +329,11 @@ fn record(
         ).optional()?.unwrap_or_default();
         let concepts = serde_json::from_str::<Vec<String>>(&concepts)
             .map_or(concepts, |names| names.join("、"));
+        let delivery = if origin == "chart" {
+            "仅图表提示音"
+        } else {
+            "待推送"
+        };
         for signal in input.signals {
             let Some(epoch) = time_for(&signal.time, period, tz) else {
                 continue;
@@ -346,9 +352,9 @@ fn record(
             }
             let inserted = transaction.execute(
                 "INSERT INTO signal_event (instrument_key,name,period,kind,bar_epoch,signal,triggered_at,mode,origin,source,industry,concepts,delivery)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'待推送') ON CONFLICT(instrument_key,period,bar_epoch,kind) DO NOTHING",
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instrument_key,period,bar_epoch,kind) DO NOTHING",
                 params![key, instrument.name.as_ref(), input.period, signal.kind.code(), epoch, serde_json::to_string(&signal)?,
-                    now, serde_json::to_string(&settings.rules.mode)?, origin, input.source, industry, concepts],
+                    now, serde_json::to_string(&settings.rules.mode)?, origin, input.source, industry, concepts, delivery],
             )?;
             if inserted > 0 {
                 events.push(transaction.query_row(
@@ -457,39 +463,37 @@ impl Monitor {
         collector.stock_metadata(&client).await.0
     }
 
-    async fn push(
-        &self,
-        app: &AppHandle,
-        settings: &Settings,
-        mut events: Vec<SignalEvent>,
-        play: bool,
-    ) {
-        if events.is_empty() {
+    fn publish_events(&self, app: &AppHandle, events: &[SignalEvent], banner: bool) {
+        let Some(latest) = events.last() else {
             return;
-        }
-        events.sort_unstable_by_key(|e| e.id);
+        };
         if let Ok(mut state) = self.tray.lock()
-            && state
-                .1
-                .as_ref()
-                .is_none_or(|last| last.id < events.last().unwrap().id)
+            && state.1.as_ref().is_none_or(|last| last.id < latest.id)
         {
-            state.1 = events.last().cloned();
+            state.1 = Some(latest.clone());
         }
         self.refresh_tray(app);
         let _ = app.emit(
             "signal-events",
-            serde_json::json!({ "events": events, "banner": settings.channels.local }),
+            serde_json::json!({ "events": events, "banner": banner }),
         );
-        if play {
-            signal_delivery::play_audio(&events, settings.sound && settings.voice);
+    }
+
+    async fn push(&self, app: &AppHandle, settings: &Settings, mut events: Vec<SignalEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        events.sort_unstable_by_key(|e| e.id);
+        self.publish_events(app, &events, settings.channels.local);
+        if settings.sound {
+            signal_delivery::play_audio(&events, settings.voice);
         }
         let (delivery, metadata) = tokio::join!(
             signal_delivery::deliver(app, &self.client, &settings.channels, &events),
             self.enrich_events(app, &events),
         );
-        for event in &mut events {
-            event.delivery = delivery.clone();
+        for (event, status) in events.iter_mut().zip(delivery) {
+            event.delivery = status;
             if let Some((industry, concepts)) =
                 Self::metadata_code(event).and_then(|symbol| metadata.as_ref()?.get(symbol))
             {
@@ -503,11 +507,18 @@ impl Monitor {
         }
         let saved: Vec<_> = events
             .iter()
-            .map(|e| (e.id, e.industry.clone(), e.concepts.clone()))
+            .map(|e| {
+                (
+                    e.id,
+                    e.delivery.clone(),
+                    e.industry.clone(),
+                    e.concepts.clone(),
+                )
+            })
             .collect();
         if with_database(self.path.clone(), move |conn| {
             let tx = conn.transaction()?;
-            for (id, industry, concepts) in saved {
+            for (id, delivery, industry, concepts) in saved {
                 tx.execute(
                     "UPDATE signal_event SET delivery=?,industry=?,concepts=? WHERE id=?",
                     params![delivery, industry, concepts, id],
@@ -548,8 +559,8 @@ impl Monitor {
                 page.actual_adjust.label()
             ));
         }
-        if page.bars.len() < 30 {
-            return Err("K 线数量不足（至少 30 根）。".into());
+        if page.bars.len() < MIN_MONITOR_BARS {
+            return Err(format!("K 线数量不足（至少 {MIN_MONITOR_BARS} 根）。"));
         }
         let local = Utc::now().with_timezone(
             &instrument
@@ -714,7 +725,7 @@ impl Monitor {
             0
         };
         self.set_status(app, |status| status.state = "running");
-        self.push(app, settings, events, settings.sound).await;
+        self.push(app, settings, events).await;
     }
 
     pub fn spawn(self: Arc<Self>, app: AppHandle, mut shutdown: watch::Receiver<bool>) {
@@ -850,16 +861,14 @@ pub(crate) async fn signal_chart_observe(
     if input.signals.len() > 16_000 {
         return Err("信号序列过长。".into());
     }
-    let (settings, events) = with_database(monitor.path.clone(), move |conn| {
-        Ok((
-            read_settings(conn)?,
-            record(conn, input, "chart", Utc::now().timestamp())?,
-        ))
+    let events = with_database(monitor.path.clone(), move |conn| {
+        record(conn, input, "chart", Utc::now().timestamp())
     })
     .await?;
-    monitor
-        .push(&app, &settings, events, settings.chart_sound)
-        .await;
+    monitor.publish_events(&app, &events, false);
+    if !events.is_empty() {
+        signal_delivery::play_audio(&events, false);
+    }
     Ok(())
 }
 
@@ -1133,6 +1142,7 @@ mod tests {
         let events = record(&mut conn, next_obs(Adjust::Qfq), "chart", 4).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].origin, "chart");
+        assert_eq!(events[0].delivery, "仅图表提示音");
         drop(conn);
         let mut conn = watchlist::open(&path).unwrap();
         assert!(read_settings(&conn).unwrap().enabled);
