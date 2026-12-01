@@ -15,6 +15,7 @@ const MENU_STATUS: &str = "tray-status";
 const MENU_SHOW: &str = "tray-show";
 const MENU_JUMP_ALERT: &str = "tray-jump-alert";
 const MENU_JUMP_SIGNAL: &str = "tray-jump-signal";
+const MENU_JUMP_PLANS: &str = "tray-jump-plans";
 const MENU_QUIT: &str = "tray-quit";
 
 #[derive(Clone, Serialize)]
@@ -78,6 +79,13 @@ fn build_tray_menu(
     let status_label = tooltip_text(app, enabled_alert_count);
     let status_item = MenuItem::with_id(app, MENU_STATUS, status_label, false, None::<&str>)?;
     let show_item = MenuItem::with_id(app, MENU_SHOW, "打开主窗口", true, None::<&str>)?;
+    let plans_item = MenuItem::with_id(
+        app,
+        MENU_JUMP_PLANS,
+        "操作计划与盘中提醒",
+        true,
+        None::<&str>,
+    )?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT, "确认退出（停止监控）", true, None::<&str>)?;
     let sep_top = PredefinedMenuItem::separator(app)?;
     let sep_bottom = PredefinedMenuItem::separator(app)?;
@@ -118,7 +126,7 @@ fn build_tray_menu(
         })
         .transpose()?;
     let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> =
-        vec![&status_item, &sep_top, &show_item];
+        vec![&status_item, &sep_top, &show_item, &plans_item];
     if let Some(item) = &alert_item {
         items.push(item);
     }
@@ -139,6 +147,19 @@ pub fn setup_tray(
 ) -> tauri::Result<()> {
     let action_handle = app.clone();
     let _ = app.notification().on_action(move |performed| {
+        if let Some(extra) = performed
+            .notification()
+            .map(|notification| notification.extra())
+            && let Some(id) = extra
+                .get("operationPlanId")
+                .and_then(|value| value.as_i64())
+        {
+            let event = extra
+                .get("operationEventId")
+                .and_then(|value| value.as_i64());
+            crate::trading::plans::focus(&action_handle, Some(id), event);
+            return;
+        }
         if performed
             .notification()
             .and_then(|n| n.extra().get("signalTest"))
@@ -210,6 +231,7 @@ pub fn setup_tray(
         .on_menu_event(|app, event| match event.id().as_ref() {
             MENU_SHOW => show_and_focus_main_window(app),
             MENU_JUMP_SIGNAL => signal_monitor::focus(app, None),
+            MENU_JUMP_PLANS => crate::trading::plans::focus(app, None, None),
             MENU_JUMP_ALERT => {
                 let target = app
                     .try_state::<AppState>()

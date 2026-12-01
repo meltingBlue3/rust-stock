@@ -3,6 +3,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { eventKey, tone, type EventRow, type ResearchTab, type TdxStatus } from "./research.ts";
 import { stockKey, type ChartTarget, type Stock } from "./scan.ts";
+import { effectivePrice, referenceLines, ruleLabels, tradeTabs, type Editor, type Jump, type Tab } from "./trading.ts";
+import { calculateHolding, holdingsSummary, type WatchAssets, type WatchChange, type WatchDialog } from "./watchAssets.ts";
+import { HoldingStrip, WatchAssetDialogs, WatchBadges, WatchMenu } from "./components/trading/WatchAssets.tsx";
+import { NumberCell } from "./components/trading/shared.tsx";
+import { useOperationPlans } from "./components/trading/useOperationPlans.ts";
 
 import {
   AlertModal,
@@ -96,11 +101,14 @@ import {
 } from "./timeshare.ts";
 import "./App.css";
 import "./components/ResearchWorkbench.css";
+import "./components/Phase4E.css";
 
 const FundWorkbench = lazy(() => import("./components/FundWorkbench.tsx"));
 const MarketBoard = lazy(() => import("./components/MarketBoard.tsx"));
 const ResearchWorkbench = lazy(() => import("./components/ResearchWorkbench.tsx"));
 const ScanWorkbench = lazy(() => import("./components/ScanWorkbench.tsx"));
+const TradingWorkbench = lazy(() => import("./components/TradingWorkbench.tsx"));
+const TradingEditors = lazy(() => import("./components/trading/Editors.tsx"));
 const SignalMonitorDrawer = lazy(() => import("./components/SignalMonitorDrawer.tsx").then((module) => ({ default: module.SignalMonitorDrawer })));
 
 const quantityFormat = new Intl.NumberFormat("zh-CN");
@@ -227,7 +235,13 @@ function OrderBookPopover({
 }
 
 function App() {
-  const [mode, setWorkbenchMode] = useState<"stock" | "fund" | "board" | "research" | "scan">("stock");
+  const [mode, setWorkbenchMode] = useState<"stock" | "fund" | "board" | "research" | "scan" | "trading">("stock");
+  const [tradingOpened, setTradingOpened] = useState(false);
+  const [tradingTab, setTradingTab] = useState<Tab>("journal");
+  const [tradingEditor, setTradingEditor] = useState<Editor | null>(null);
+  const [journalVersion, setJournalVersion] = useState(0);
+  const [planDetail, setPlanDetail] = useState<number | null>(null);
+  const [tradeJump, setTradeJump] = useState<Jump | null>(null);
   const [scanOpened, setScanOpened] = useState(false);
   const [scanProgress, setScanProgress] = useState<number | null>(null);
   const [scanReturn, setScanReturn] = useState<string | null>(null);
@@ -278,6 +292,15 @@ function App() {
   const [quickIndexOverride, setQuickIndexOverride] =
     useState<Instrument | null>(null);
   const [watchlist, setWatchlist] = useState<Instrument[]>([]);
+  const [watchAssets, setWatchAssets] = useState<WatchAssets>();
+  const [watchDialog, setWatchDialog] = useState<WatchDialog | null>(null);
+  const [watchGroup, setWatchGroup] = useState<number | null>(null);
+  const [watchConcept, setWatchConcept] = useState<number | null>(null);
+  const [watchSort, setWatchSort] = useState<"manual" | "change" | "pnl">("manual");
+  const [watchAssetBusy, setWatchAssetBusy] = useState(false);
+  const [watchAssetError, setWatchAssetError] = useState("");
+  const assetRequest = useRef(0);
+  const dragWatchKey = useRef<string | null>(null);
   const [alerts, setAlerts] = useState<PriceAlert[]>([]);
   const [recentEvents, setRecentEvents] = useState<AlertEvent[]>([]);
   const [allowAfterHoursAlerts, setAllowAfterHoursAlerts] = useState(false);
@@ -327,7 +350,7 @@ function App() {
   );
   const [watchlistFilter, setWatchlistFilter] =
     useState<WatchlistFilter>("ALL");
-  const [watchlistWidth, setWatchlistWidth] = useState(() => window.innerWidth <= 1280 ? 208 : 236);
+  const [watchlistWidth, setWatchlistWidth] = useState(() => window.innerWidth <= 1280 ? 224 : 256);
   const [resizingPane, setResizingPane] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -603,6 +626,7 @@ function App() {
       setResearchContext(null);
       setScanReturn(null);
       setScanFocus(null);
+      setTradeJump(null);
       setSignalFocus(null);
       setSignalReturn(null);
       setSignalJumpError("");
@@ -669,9 +693,56 @@ function App() {
     });
   }
   const signals = useSignalMonitor(isTauriRuntime(), (event) => openSignalChart(event.instrumentKey, event.period, event, "feed"));
+  const planMonitor = useOperationPlans(isTauriRuntime(), (id) => {
+    setPlanDetail(id);
+    openTrading("plans");
+  });
+  const reloadPlans = planMonitor.reload;
+  useEffect(() => { if (workspaceReady) void reloadPlans(); }, [watchlist, workspaceReady, reloadPlans]);
   const signalCount = signals.settings?.enabled ? signals.pool.length : 0;
   const signalWaiting = signals.settings?.enabled && (signals.status?.state === "idle" || signals.status?.state === "empty");
   const monitoredKeySet = useMemo(() => new Set(signals.pool.map((row) => instrumentKey(row.instrument))), [signals.pool]);
+
+  function openTrading(tab = tradingTab) {
+    setTradingOpened(true);
+    setTradingTab(tab);
+    signals.setOpen(false);
+    setMode("trading");
+  }
+
+  function openTradingStock(jump: Jump) {
+    const next = jump.timeshare ? "timeshare" : "kline";
+    chartViewRef.current = next;
+    setChartView(next);
+    selectInstrument(jump.instrument, undefined, "101");
+    setTradeJump(jump);
+    setMode("stock");
+  }
+
+  const refreshWatchAssets = useCallback(async () => {
+    if (!workspaceReady) return;
+    const seq = ++assetRequest.current;
+    try {
+      const result = await invoke<WatchAssets>("watch_assets");
+      if (seq === assetRequest.current) { setWatchAssets(result); setWatchAssetError(""); }
+    } catch (error) {
+      if (seq === assetRequest.current) setWatchAssetError(String(error));
+    }
+  }, [workspaceReady]);
+  useEffect(() => {
+    void refreshWatchAssets();
+  }, [watchlist, alerts, refreshWatchAssets]);
+
+  async function changeWatchAssets(change: WatchChange) {
+    const seq = ++assetRequest.current;
+    const result = await invoke<WatchAssets>("change_watch_assets", { change });
+    if (seq === assetRequest.current) { setWatchAssets(result); setWatchAssetError(""); }
+    if (change.type === "holding") setAlerts(result.alerts);
+    if (change.type === "delete_label") {
+      setWatchGroup((current) => current === change.id ? null : current);
+      setWatchConcept((current) => current === change.id ? null : current);
+    }
+  }
 
   function openScan() {
     setScanOpened(true);
@@ -1137,8 +1208,8 @@ function App() {
 
     const handleMove = (moveEvent: MouseEvent) => {
       const nextWidth = Math.max(
-        220,
-        Math.min(360, startWidth + (moveEvent.clientX - startX)),
+        224,
+        Math.min(340, startWidth + (moveEvent.clientX - startX)),
       );
       setWatchlistWidth(nextWidth);
     };
@@ -1160,16 +1231,61 @@ function App() {
   );
   const followed = displayInstrument ? followedKeySet.has(activeKey) : false;
 
-  const filteredWatchlist = useMemo(
-    () =>
-      watchlist.filter((item) => matchesWatchlistFilter(item, watchlistFilter)),
-    [watchlist, watchlistFilter],
-  );
+  const assetsByKey = useMemo(() => new Map(watchAssets?.assets.map((asset) => [asset.key, asset])), [watchAssets]);
+  const orderByKey = useMemo(() => new Map(watchAssets?.assets.map((asset, index) => [asset.key, index])), [watchAssets]);
+  const watchLabels = watchAssets?.labels ?? [];
+  const activeHolding = assetsByKey.get(activeKey);
+  const sortedWatchlist = useMemo(() => {
+    const manual = watchlist.filter((stock) => {
+      const labels = assetsByKey.get(instrumentKey(stock))?.labels;
+      return matchesWatchlistFilter(stock, watchlistFilter) && (watchGroup === null || labels?.includes(watchGroup)) &&
+        (watchConcept === null || labels?.includes(watchConcept));
+    });
+    return manual.sort((a, b) => (orderByKey.get(instrumentKey(a)) ?? Infinity) -
+      (orderByKey.get(instrumentKey(b)) ?? Infinity));
+  }, [watchlist, watchlistFilter, watchGroup, watchConcept, assetsByKey, orderByKey]);
+  const filteredWatchlist = useMemo(() => {
+    if (watchSort === "manual") return sortedWatchlist;
+    const value = (item: Instrument) => {
+      const key = instrumentKey(item), quote = quotesStore.byKey[key]?.quote;
+      return (watchSort === "change" ? quote?.changePercent : calculateHolding(assetsByKey.get(key), quote).rate) ?? -Infinity;
+    };
+    return [...sortedWatchlist].sort((a, b) => value(b) - value(a));
+  }, [watchSort, sortedWatchlist, assetsByKey, quotesStore]);
+  const positionTotals = useMemo(() => holdingsSummary(filteredWatchlist, assetsByKey, quotesStore), [filteredWatchlist, assetsByKey, quotesStore]);
+  const referencePrices = useMemo(() => {
+    const holding = activeHolding ? referenceLines("自选", { cost: activeHolding.costPrice, entry: activeHolding.entryPrice,
+      stopLoss: activeHolding.stopLoss, takeProfit: activeHolding.takeProfit }) : [];
+    const jump = tradeJump && instrumentKey(tradeJump.instrument) === activeKey ? tradeJump.lines : [];
+    return [...holding, ...jump];
+  }, [activeHolding, activeKey, tradeJump]);
+
+  async function reorderWatch(key: string, destination: number) {
+    if (watchSort !== "manual" || watchAssetBusy) return;
+    const keys = filteredWatchlist.map(instrumentKey);
+    const from = keys.indexOf(key);
+    if (from === -1 || from === destination || destination < 0 || destination >= keys.length) return;
+    keys.splice(from, 1);
+    keys.splice(destination, 0, key);
+    setWatchAssetBusy(true);
+    try { await changeWatchAssets({ type: "reorder", keys }); }
+    catch (error) { setWatchAssetError(String(error)); }
+    finally { setWatchAssetBusy(false); }
+  }
 
   const enabledAlertCount = useMemo(
     () => alerts.filter((a) => a.enabled).length,
     [alerts],
   );
+  const alertCounts = useMemo(() => {
+    const keys = new Map<string, number>();
+    for (const alert of alerts) {
+      if (!alert.enabled) continue;
+      const key = instrumentKey(alert);
+      keys.set(key, (keys.get(key) ?? 0) + 1);
+    }
+    return keys;
+  }, [alerts]);
   const unackEventsByKey = useMemo(() => {
     const map = new Map<string, AlertEvent>();
     for (const ev of recentEvents) {
@@ -1316,6 +1432,7 @@ function App() {
           input: activeKey,
         });
         setWatchlist(nextWatchlist);
+        void invoke<PriceAlert[]>("list_alerts").then(setAlerts).catch((error: unknown) => setWatchAssetError(String(error)));
       } catch (error) {
         setQuoteError(String(error));
       } finally {
@@ -1350,6 +1467,7 @@ function App() {
         input: instrumentKey(item),
       });
       setWatchlist(nextWatchlist);
+      void invoke<PriceAlert[]>("list_alerts").then(setAlerts).catch((error: unknown) => setWatchAssetError(String(error)));
     } catch (error) {
       setQuoteError(String(error));
     } finally {
@@ -1749,7 +1867,9 @@ function App() {
 
   const staleErrorText = activeQuoteEntry?.staleError ?? (quote ? quoteError : "");
 
-  const headerSession = mode === "board" || mode === "research" || mode === "scan" ? marketSessions?.cn : activeSession;
+  const headerSession = mode === "trading"
+    ? [marketSessions?.cn, marketSessions?.hk, marketSessions?.us].find((session) => session?.phase === "open") ?? marketSessions?.cn
+    : mode === "board" || mode === "research" || mode === "scan" ? marketSessions?.cn : activeSession;
   const headerStatusText =
     chartView === "timeshare"
       ? timeshare.bundle
@@ -1791,6 +1911,12 @@ function App() {
           </button>
           <button type="button" aria-pressed={mode === "scan"} onClick={openScan}>扫描 · 回测
             {scanProgress !== null ? <span className="scan-job-indicator"><i className="scan-running-dot" />{scanProgress}%</span> : null}
+          </button>
+          <button type="button" aria-pressed={mode === "trading"} onClick={() => openTrading()}>交易 · 计划
+            {planMonitor.data?.status.active || planMonitor.data?.status.unread.length ? <span
+              className={"phase4e-running " + (planMonitor.data.status.unread.length ? "unread" : "")}
+              aria-label={planMonitor.data.status.active + " 份生效计划，" + planMonitor.data.status.unread.length + " 条未读提醒"}>
+              <i />{planMonitor.data.status.active}</span> : null}
           </button>
         </div>
         {mode === "stock" ? <div className="search-wrap" ref={searchWrapRef}>
@@ -1921,7 +2047,7 @@ function App() {
         </div> : null}
 
         <div className={`header-meta ${mode !== "stock" ? "fund-header-meta" : ""}`}>
-          {(activeInstrument && mode === "stock") || mode === "board" || mode === "research" || mode === "scan" ? (
+          {(activeInstrument && mode === "stock") || mode === "board" || mode === "research" || mode === "scan" || mode === "trading" ? (
             <span
               className={`header-session-pill ${headerSession?.phase ?? "closed"}`}
               title={headerSession
@@ -2008,6 +2134,26 @@ function App() {
             ) : null}
           </div>
 
+          {workspaceReady ? <>
+            <div className="phase4e-watch-groups">
+              <div role="group" aria-label="自选分组">
+                <button type="button" className="phase4e-chip" aria-pressed={watchGroup === null} onClick={() => setWatchGroup(null)}>全部分组</button>
+                {watchLabels.filter((label) => label.kind === "group").map((label) => <button type="button" className="phase4e-chip"
+                  key={label.id} aria-pressed={watchGroup === label.id} onClick={() => setWatchGroup(label.id)}>{label.name}</button>)}
+              </div>
+              <button type="button" className="phase4e-link" onClick={() => setWatchDialog({ type: "management", kind: "group" })}>分组管理</button>
+            </div>
+            <div className="phase4e-watch-concepts">
+              <select aria-label="概念筛选" value={watchConcept ?? ""} onChange={(event) => setWatchConcept(event.target.value ? Number(event.target.value) : null)}>
+                <option value="">全部概念</option>
+                {watchLabels.filter((label) => label.kind === "concept").map((label) => <option key={label.id} value={label.id}>{label.name}</option>)}
+              </select>
+              <button type="button" className="phase4e-link" onClick={() => setWatchDialog({ type: "management", kind: "concept" })}>概念管理</button>
+              <button type="button" className="phase4e-link" disabled={!watchlist.length} onClick={() => setWatchDialog({ type: "overview" })}>⊞ 全览</button>
+            </div>
+            {watchAssetError ? <div className="phase4e-watch-error" role="alert">{watchAssetError} <button type="button" className="phase4e-link"
+              onClick={() => void refreshWatchAssets()}>重试</button></div> : null}
+          </> : null}
           {watchlist.length > 0 ? (
             <>
               <div
@@ -2029,13 +2175,20 @@ function App() {
                 ))}
               </div>
               <div className="watchlist-head-cols">
-                <span>名称 / 代码</span>
+                <button type="button" className="phase4e-link" aria-pressed={watchSort === "manual"} onClick={() => setWatchSort("manual")}>名称 / 序</button>
                 <span>最新价</span>
-                <span>涨跌幅</span>
+                <button type="button" className="phase4e-link" aria-pressed={watchSort !== "manual"} onClick={() => setWatchSort(watchSort === "change" ? "manual" : "change")}>
+                  {watchSort === "pnl" ? "浮盈率" : "涨跌幅"}
+                </button>
+              </div>
+              <div className="phase4e-watch-sort">
+                {watchSort === "manual" ? <small>自定义序</small> : <><small>按{watchSort === "change" ? "涨跌幅" : "浮盈率"}降序</small>
+                  <button type="button" className="phase4e-link" onClick={() => setWatchSort("manual")}>恢复自定义序</button></>}
+                {watchSort !== "pnl" ? <button type="button" className="phase4e-link" onClick={() => setWatchSort("pnl")}>按浮盈率</button> : null}
               </div>
               <div className="watchlist-body" role="list" aria-label="自选标的">
                 {filteredWatchlist.length > 0 ? (
-                  filteredWatchlist.map((item) => {
+                  filteredWatchlist.map((item, index) => {
                     const key = instrumentKey(item);
                     const itemCode = instrumentDisplayCode(item);
                     const isActive = key === activeKey;
@@ -2047,17 +2200,29 @@ function App() {
                     const rowDir = directionClass(
                       itemQuote?.changePercent ?? itemQuote?.change,
                     );
-                    const itemEnabledAlerts = alerts.filter(
-                      (a) => a.enabled && instrumentKey(a) === key,
-                    ).length;
+                    const itemEnabledAlerts = alertCounts.get(key) ?? 0;
                     const itemTriggered = unackEventsByKey.has(key);
+                    const itemHolding = assetsByKey.get(key);
+                    const calc = calculateHolding(itemHolding, itemQuote);
+                    const movable = watchSort === "manual" && !watchAssetBusy;
 
                     return (
                       <div
                         key={key}
                         className={`watch-row ${isActive ? "active" : ""} ${itemStale ? "stale" : ""}`}
                         role="listitem"
+                        onDragOver={(event) => { if (movable && dragWatchKey.current) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }}
+                        onDrop={(event) => {
+                          if (!movable || !dragWatchKey.current) return;
+                          event.preventDefault();
+                          const source = dragWatchKey.current;
+                          dragWatchKey.current = null;
+                          void reorderWatch(source, index);
+                        }}
                       >
+                        {movable ? <span className="phase4e-drag-handle" title="拖动调整自选顺序" draggable
+                          onDragStart={(event) => { dragWatchKey.current = key; event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", key); }}
+                          onDragEnd={() => { dragWatchKey.current = null; }}>⋮⋮</span> : null}
                         <button
                           type="button"
                           className="watch-row-trigger"
@@ -2095,6 +2260,10 @@ function App() {
                               </span>
                               <span>{itemCode}</span>
                             </div>
+                            {itemHolding && itemHolding.shares > 0 ? <div className="phase4e-watch-position">
+                              持{itemHolding.shares} · 本{formatPrice(itemHolding.costPrice || null, rowDecimals)} · <NumberCell value={calc.rate} percent sign />
+                            </div> : null}
+                            <WatchBadges asset={itemHolding} labels={watchLabels} max={2} />
                             {itemQuote?.extendedQuote ? (
                               <div className="watch-ext-sub mono">
                                 {itemQuote.extendedQuote.label} $
@@ -2109,32 +2278,32 @@ function App() {
                               ? formatPrice(itemQuote.price, rowDecimals)
                               : "—"}
                           </div>
-                          <div className={`watch-pct num ${rowDir}`}>
-                            {itemQuote
-                              ? formatSignedPercent(itemQuote.changePercent, 2)
-                              : "—"}
+                          <div className={`watch-pct num ${watchSort === "pnl" ? directionClass(calc.rate) : rowDir}`}>
+                            {watchSort === "pnl" ? formatSignedPercent(calc.rate, 2)
+                              : itemQuote ? formatSignedPercent(itemQuote.changePercent, 2) : "—"}
                           </div>
                         </button>
-                        <button
-                          type="button"
-                          className="watch-remove"
-                          disabled={watchBusy !== null}
-                          title={`移出 ${item.name}`}
-                          aria-label={`移出 ${item.name}`}
-                          onClick={() => void handleRemoveWatchItem(item)}
-                        >
-                          ×
-                        </button>
+                        <WatchMenu stock={item} disabled={watchBusy !== null} actions={[
+                          { label: "成本与持仓", run: () => setWatchDialog({ type: "holding", stock: item }) },
+                          { label: "设置分组", run: () => setWatchDialog({ type: "membership", stock: item, kind: "group" }) },
+                          { label: "设置概念", run: () => setWatchDialog({ type: "membership", stock: item, kind: "concept" }) },
+                          { label: "记一笔交易", run: () => setTradingEditor({ type: "trade", seed: { instrument: item, price: effectivePrice(itemQuote ?? undefined) ?? undefined } }) },
+                          { label: "新建操作计划", run: () => setTradingEditor({ type: "plan", instrument: item }) },
+                          { label: "置顶", disabled: !movable || index === 0, run: () => void reorderWatch(key, 0) },
+                          { label: "上移", disabled: !movable || index === 0, run: () => void reorderWatch(key, index - 1) },
+                          { label: "下移", disabled: !movable || index === filteredWatchlist.length - 1, run: () => void reorderWatch(key, index + 1) },
+                          { label: "取消自选", danger: true, run: () => void handleRemoveWatchItem(item) },
+                        ]} />
                       </div>
                     );
                   })
                 ) : (
                   <div className="watchlist-empty">
-                    <p>当前市场分类下暂无自选标的。</p>
+                    <p>当前筛选下暂无自选标的。</p>
                     <button
                       type="button"
                       className="quick-chip"
-                      onClick={() => setWatchlistFilter("ALL")}
+                      onClick={() => { setWatchlistFilter("ALL"); setWatchGroup(null); setWatchConcept(null); }}
                     >
                       查看全部自选（{watchlist.length}）
                     </button>
@@ -2170,6 +2339,13 @@ function App() {
             </div>
           )}
 
+          {positionTotals.size ? <div className="phase4e-watch-total">
+            {[...positionTotals].map(([currency, total]) => <div key={currency}>
+              <strong>持仓 {total.count} 只</strong> · {currency} <NumberCell value={total.cost} />
+              {total.marked ? <> · 浮盈 <NumberCell value={total.pnl} sign />（<NumberCell value={total.pnl / total.markedCost * 100} sign percent />）</> : null}
+              {total.marked < total.count ? " · 部分暂无估值" : ""}
+            </div>)}
+          </div> : null}
           <div className="watchlist-footer">
             {quotesStore.lastRefreshError ? (
               <button
@@ -2202,6 +2378,8 @@ function App() {
 
         {/* Right Detail Area: Quote on Top + Max-Space K-Line Chart */}
         <section className="detail-area" aria-label="行情与 K 线主区">
+          {tradeJump ? <div className="board-return"><button type="button" onClick={() => openTrading(tradeJump.from)}>
+            ← 返回 交易 · 计划 · {tradeTabs[tradeJump.from]}</button></div> : null}
           {researchContext ? <div className="board-return"><button type="button" onClick={openResearch}>← 返回 资讯 · 异动 · {researchContext}</button></div> : null}
           {scanReturn ? <div className="board-return"><button type="button" onClick={openScan}>← 返回 扫描 · 回测 · {scanReturn}</button>
             {scanFocus ? <span>{scanFocus.time}</span> : null}</div> : null}
@@ -2389,6 +2567,17 @@ function App() {
                     </div>
                   </div>
                 </div>
+
+                <div className="phase4e-quote-tools">
+                  <div>{followed ? <><WatchBadges asset={activeHolding} labels={watchLabels} />
+                    <button type="button" className="phase4e-chip group" onClick={() => setWatchDialog({ type: "membership", stock: displayInstrument, kind: "group" })}>+ 分组</button>
+                    <button type="button" className="phase4e-chip concept" onClick={() => setWatchDialog({ type: "membership", stock: displayInstrument, kind: "concept" })}>+ 概念</button></> : null}</div>
+                  <div>{followed ? <button type="button" className="btn-secondary" onClick={() => setWatchDialog({ type: "holding", stock: displayInstrument })}>成本/持仓</button> : null}
+                    <button type="button" className="btn-secondary" disabled={!workspaceReady} onClick={() => setTradingEditor({ type: "trade",
+                      seed: { instrument: displayInstrument, price: effectivePrice(quote ?? undefined) ?? undefined, stopLoss: activeHolding?.stopLoss, takeProfit: activeHolding?.takeProfit } })}>记一笔</button>
+                    <button type="button" className="btn-secondary" disabled={!workspaceReady} onClick={() => setTradingEditor({ type: "plan", instrument: displayInstrument })}>计划</button></div>
+                </div>
+                <HoldingStrip holding={activeHolding} quote={quote} />
 
                 {searchError || (quoteError && !quote) ? (
                   <div className="quote-error-bar" role="alert">
@@ -2625,6 +2814,7 @@ function App() {
                   pageErrorReloadSourceLabel={kline.pageErrorReloadSourceLabel}
                   pageFeedback={kline.pageFeedback}
                   alerts={activeAlertsForInstrument}
+                  referencePrices={referencePrices}
                   recentEvents={recentEvents}
                   onPeriodChange={handlePeriodChange}
                   onAdjustChange={handleAdjustChange}
@@ -2749,6 +2939,29 @@ function App() {
           }} />
       </Suspense> : null}
 
+      {tradingOpened ? <Suspense fallback={mode === "trading" ? <main className="workbench" role="status">正在打开交易与计划工作台…</main> : null}>
+        <TradingWorkbench enabled={workspaceReady} visible={mode === "trading"} tab={tradingTab} onTab={setTradingTab} journalVersion={journalVersion}
+          plans={planMonitor.data} error={planMonitor.error || startupError} sessions={marketSessions} detailId={planDetail} onDetail={setPlanDetail}
+          refreshPlans={() => void reloadPlans()} openChannels={() => { setSignalTab("channels"); signals.setOpen(true); }}
+          edit={setTradingEditor} jump={openTradingStock} />
+      </Suspense> : null}
+      {tradingEditor ? <Suspense fallback={<div className="signal-loading" role="status">正在打开表单…</div>}>
+        <TradingEditors draft={tradingEditor} close={() => setTradingEditor(null)} saved={(type) => {
+          setTradingEditor(null);
+          if (type === "trade") setJournalVersion((value) => value + 1);
+          else void reloadPlans();
+        }} />
+      </Suspense> : null}
+      {watchDialog ? <WatchAssetDialogs dialog={watchDialog} assets={assetsByKey} labels={watchLabels} stocks={filteredWatchlist} quotes={quotesStore}
+        alertKeys={alertCounts} onStock={selectInstrument} onDialog={setWatchDialog} change={changeWatchAssets} /> : null}
+      {planMonitor.data?.status.unread.length ? <aside className="phase4e-banner" aria-label="操作计划提醒">
+        <header><strong>操作计划提醒</strong><button className="phase4e-link" type="button" onClick={() => void planMonitor.acknowledge(null)}>全部已读</button></header>
+        {planMonitor.data.status.unread.slice(0, 4).map((event) => <button type="button" key={event.id} onClick={() => {
+          setPlanDetail(event.planId); openTrading("plans"); void planMonitor.acknowledge(event.id);
+        }}><span className={"phase4e-tag " + event.rule}>{ruleLabels[event.rule]}</span>
+          <span>{event.title} · <NumberCell value={event.price} />　查看 ↗</span></button>)}
+      </aside> : null}
+
       {tdxEvents.length ? <aside className="research-toast" aria-label="通达信异动提醒">
         <header><strong>通达信异动（{tdxEvents.length} 条）</strong><span className="research-tag">通达信</span>
           <button type="button" className="research-toast-link" onClick={openTdxStats}>查看统计</button>
@@ -2811,6 +3024,7 @@ function App() {
         enabledAlertCount={enabledAlertCount}
         signalCount={signalCount}
         unusualCount={tdxStatus?.enabled ? tdxStatus.markets.length : 0}
+        planCount={planMonitor.data?.status.active ?? 0}
         busy={closeBusy}
         onCancel={() => setCloseModalOpen(false)}
         onHideToTray={handleHideToTray}

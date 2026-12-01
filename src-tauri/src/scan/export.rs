@@ -54,7 +54,10 @@ fn write_workbook(path: &Path, sheets: Vec<Sheet>) -> Result<(), XlsxError> {
     book.save(path)
 }
 
-async fn save_path(app: &AppHandle, filename: &str) -> Result<Option<std::path::PathBuf>, String> {
+pub(crate) async fn save_path(
+    app: &AppHandle,
+    filename: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
     let (send, recv) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()

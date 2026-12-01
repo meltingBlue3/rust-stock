@@ -81,6 +81,7 @@ export type DailyKlineChartProps = {
   pageFeedback: PageFeedback;
   alerts: PriceAlert[];
   recentEvents: AlertEvent[];
+  referencePrices?: import("../trading.ts").ReferenceLine[];
   onPeriodChange: (period: PeriodCode) => void;
   onAdjustChange: (adjust: Adjust) => void;
   onReload: () => void;
@@ -133,6 +134,7 @@ export function DailyKlineChart({
   pageFeedback,
   alerts,
   recentEvents,
+  referencePrices,
   onPeriodChange,
   onAdjustChange,
   onReload,
@@ -667,7 +669,15 @@ export function DailyKlineChart({
       });
       priceLinesRef.current.push(line);
     }
-  }, [alerts, recentEvents, bars.length, code, activeKey, effectiveDecimals]);
+    for (const reference of referencePrices ?? []) {
+      priceLinesRef.current.push(candleSeries.createPriceLine({
+        ...reference,
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+      }));
+    }
+  }, [alerts, recentEvents, referencePrices, bars.length, code, activeKey, effectiveDecimals]);
 
   // Mirror pagination status into the floating left-edge ribbon for clear visual feedback.
   useEffect(() => {

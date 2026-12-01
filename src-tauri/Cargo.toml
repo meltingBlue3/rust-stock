@@ -19,8 +19,10 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 anyhow = "1"
 base64 = "0.23"
+calamine = { version = "0.39", default-features = false, features = ["chrono"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 chrono-tz = "0.10"
+csv = "1.4"
 encoding_rs = "0.8"
 flate2 = "1"
 futures-util = "0.3"
@@ -28,7 +30,7 @@ hmac = "0.12"
 quick-xml = { version = "0.42", features = ["serialize"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "query", "gzip", "json"] }
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "chrono"] }
 rust_xlsxwriter = { version = "0.105", default-features = false }
 scraper = "0.26"
 serde = { version = "1", features = ["derive"] }

@@ -28,10 +28,11 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     fs::create_dir_all(path.parent().context("无法获取本地数据目录")?)?;
     let mut connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
+    connection.pragma_update(None, "foreign_keys", true)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version =
         transaction.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
-    const MIGRATIONS: [&str; 7] = [
+    const MIGRATIONS: [&str; 8] = [
         include_str!("../migrations/001_watchlist.sql"),
         include_str!("../migrations/002_alerts.sql"),
         include_str!("../migrations/003_phase3_market_expansion.sql"),
@@ -39,6 +40,7 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
         include_str!("../migrations/005_phase4b_news_unusual.sql"),
         include_str!("../migrations/006_phase4c_signals.sql"),
         include_str!("../migrations/007_phase4d_scan.sql"),
+        include_str!("../migrations/008_phase4e_trading.sql"),
     ];
     if version as usize > MIGRATIONS.len() {
         bail!("当前应用无法读取版本为 {version} 的本地数据库");
@@ -97,6 +99,11 @@ pub(crate) fn add(
 
 pub(crate) fn remove(transaction: &Transaction<'_>, instrument: &Instrument) -> Result<()> {
     transaction.execute(
+        "UPDATE price_alerts SET enabled=0, removed_at=CURRENT_TIMESTAMP WHERE market=? AND kind=? AND symbol=?
+         AND watch_shortcut IS NOT NULL AND removed_at IS NULL",
+        params![instrument.market, instrument.kind, instrument.symbol],
+    )?;
+    transaction.execute(
         "UPDATE watchlist SET removed_at = CURRENT_TIMESTAMP
          WHERE market = ?1 AND kind = ?2 AND symbol = ?3 AND removed_at IS NULL",
         params![
@@ -133,7 +140,7 @@ mod tests {
             let version: u32 = connection
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 7);
+            assert_eq!(version, 8);
             assert!(list(&connection).unwrap().is_empty());
             update(&mut connection, |tx| add(tx, &SAMPLE, SAMPLE.name.as_ref())).unwrap();
             update(&mut connection, |tx| add(tx, &SAMPLE, SAMPLE.name.as_ref())).unwrap();
@@ -164,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_old_databases_to_v7_and_stores_multimarket_keys() {
+    fn upgrades_old_databases_to_v8_and_stores_multimarket_keys() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("stock.sqlite3");
         {
@@ -182,7 +189,7 @@ mod tests {
         let version: u32 = upgraded
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         let items = list(&upgraded).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].symbol, "002241");

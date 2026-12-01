@@ -907,7 +907,7 @@ mod tests {
             let version: i64 = conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
-            assert_eq!(version, 7);
+            assert_eq!(version, 8);
             save_snapshot(&conn, &replay(27, 14, 36, 1)).unwrap();
             save_snapshot(&conn, &replay(27, 9, 27, 1)).unwrap();
             let mut replacement = replay(27, 14, 36, 59);

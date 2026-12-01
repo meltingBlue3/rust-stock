@@ -586,13 +586,16 @@ pub(crate) async fn follow_stock(
 #[tauri::command]
 pub(crate) async fn unfollow_stock(
     input: String,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<WatchItem>, String> {
     let instrument = Instrument::lookup(&input)?;
-    let watchlist = with_database(state.database_path.clone(), move |connection| {
-        watchlist::update(connection, |tx| watchlist::remove(tx, &instrument))
+    let (watchlist, alerts) = with_database(state.database_path.clone(), move |connection| {
+        let watchlist = watchlist::update(connection, |tx| watchlist::remove(tx, &instrument))?;
+        Ok((watchlist, alerts::list_alerts(connection)?))
     })
     .await?;
+    refresh_tray_from_alerts(&app, &alerts, &state.latest_alert_event);
     state.monitor_wake.notify_one();
     Ok(watchlist)
 }

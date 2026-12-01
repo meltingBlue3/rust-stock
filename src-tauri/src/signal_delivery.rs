@@ -158,7 +158,7 @@ async fn post(
     Ok((code, detail))
 }
 
-async fn webhook(
+pub(crate) async fn webhook(
     client: &reqwest::Client,
     channel: Channel,
     settings: &Channels,

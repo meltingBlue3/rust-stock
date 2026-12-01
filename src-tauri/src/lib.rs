@@ -26,7 +26,9 @@ pub mod tencent;
 pub mod tencent_kline;
 pub mod ticks;
 pub mod timeshare;
+mod trading;
 mod tray;
+mod watch_assets;
 mod watchlist;
 pub mod yahoo;
 
@@ -99,10 +101,18 @@ pub fn run() {
                 .unwrap_or((0, None));
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let webhook_client = signal_delivery::client()?;
+            trading::plans::spawn(
+                app.handle().clone(),
+                database_path.clone(),
+                quote_client.clone(),
+                webhook_client.clone(),
+                shutdown_rx.clone(),
+            );
             let signals = Arc::new(signal_monitor::Monitor::new(
                 database_path.clone(),
                 kline_router.clone(),
-                signal_delivery::client()?,
+                webhook_client,
             )?);
             app.manage(signals.clone());
             signals.spawn(app.handle().clone(), shutdown_rx.clone());
@@ -239,6 +249,20 @@ pub fn run() {
             commands::unfollow_fund,
             commands::follow_stock,
             commands::unfollow_stock,
+            watch_assets::watch_assets,
+            watch_assets::change_watch_assets,
+            trading::trading_journal,
+            trading::trading_save,
+            trading::trading_delete,
+            trading::trading_frequency,
+            trading::trading_backfill,
+            trading::import::trading_import,
+            trading::import::trading_template,
+            trading::plans::operation_plans,
+            trading::plans::operation_plan_save,
+            trading::plans::operation_plan_update,
+            trading::plans::operation_plan_delete,
+            trading::plans::operation_plan_ack,
             commands::list_alerts,
             commands::create_alert,
             commands::toggle_alert,

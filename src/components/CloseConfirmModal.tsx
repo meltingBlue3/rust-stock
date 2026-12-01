@@ -3,6 +3,7 @@ export type CloseConfirmModalProps = {
   enabledAlertCount: number;
   signalCount: number;
   unusualCount: number;
+  planCount: number;
   busy: boolean;
   onCancel: () => void;
   onHideToTray: () => Promise<void>;
@@ -14,6 +15,7 @@ export function CloseConfirmModal({
   enabledAlertCount,
   signalCount,
   unusualCount,
+  planCount,
   busy,
   onCancel,
   onHideToTray,
@@ -52,6 +54,7 @@ export function CloseConfirmModal({
             <div><dt>信号监控池</dt><dd>{signalCount} 只</dd></div>
             <div><dt>价位预警</dt><dd>{enabledAlertCount} 条</dd></div>
             <div><dt>通达信异动</dt><dd>{unusualCount} 路市场</dd></div>
+            <div><dt>操作计划监控</dt><dd>{planCount} 份生效</dd></div>
           </dl>
         </div>
         <div className="modal-foot">

@@ -1,6 +1,6 @@
 # Rust Stock
 
-go-stock 重写 Spec 的 Phase 0、1、2、3A–3D 与 4A–4D 已实现。Windows 桌面应用基于 Tauri 2 + React + TypeScript + Lightweight Charts v5 构建。
+go-stock 重写 Spec 的 Phase 0、1、2、3A–3D 与 4A–4E 已实现。Windows 桌面应用基于 Tauri 2 + React + TypeScript + Lightweight Charts v5 构建。
 
 - **全量多市场基础资料与复合主键检索**：内嵌 **24,424** 条静态种子（沪深 A 股 5,151 + 北交所 267 + 港股 4,420 + 美股 14,501 + 沪深北/中证/海外指数与场内 ETF 85）并支持有效前缀动态兜底，采用 `(market, kind, symbol)` 复合主键彻底隔离同号碰撞（如 `000001.SZ` 平安银行 vs `000001.SH` 上证指数、`02202.HK` 万科企业 vs `002202.SZ` 金风科技），支持跨市场代码、别名（`bj830799` / `r_hk00700` / `gb_aapl` / `100.NDX`）、中文名称与拼音首字母联想搜索（`search_instruments`）。
 - **多市场并发批量实时报价与 5 秒定时推送**：
@@ -20,6 +20,7 @@ go-stock 重写 Spec 的 Phase 0、1、2、3A–3D 与 4A–4D 已实现。Windo
 - **资讯与异动**。顶部「资讯 · 异动」提供财联社、新浪和彭博快讯、部委政策、东方财富公告与研报、龙虎榜与席位动向、自在复盘涨停梯队。东方财富异动可筛选、存入历史及统计，通达信在盘中独立追踪沪、深、北三市并发送应用内合并提醒。看盘后可回到原筛选和详情。
 - **图表与信号监控**。看盘提供集合竞价、可折叠技术指标栏和可恢复的专业画线。独立信号监控支持 50 只标的、组合规则、信号流水、收益统计和通知回跳，系统托盘隐藏期间继续扫描。
 - **扫描与回测**。顶部「扫描 · 回测」提供东方财富形态选股、SQLite 沪深北行情快照、全市场买卖点扫描、MASS 预警扫描和 9 种 MASS 卖出规则回测。任务可在其他工作台使用期间继续运行，停止后可筛选已有结果、定位 K 线和导出 Excel。
+- **交易与计划**。顶部「交易 · 计划」提供手工流水、全量 FIFO 盈亏、券商成交导入和双表 Excel 模板。多情景计划支持盘中四类提醒及 K 线回跳。自选支持分组和概念归属、手工排序、成本持仓及快捷价位预警。SQLite v8 保存上述数据。
 - **多市场价位预警、SQLite v3 迁移与系统托盘运行**：SQLite 自动从 v1/v2 无损升级至 **v3**（`003_phase3_market_expansion.sql`：预建 `tick_cache_meta`、`tick_cache_rows`、`followed_funds`、`market_calendar_cache`），预警引擎基于 `chrono-tz` 分别判定沪深北（含午休 11:30–13:00 拦截）、港股（09:00–12:00 / 13:00–16:10 HKT，午休拦截）与美股（美东 04:00–20:00 含盘前盘后与夏令时自动切换）交易时段并按交易所本地日期重置「当日仅一次」额度，支持多币种（`¥` / `HK$` / `$` / `点`）通知与点击回跳定位。美股盘前盘后预警使用相应时段的有效报价和行情时间。缺少来源时间的行情显示「行情时间未知」，未覆盖的交易所显示「交易时段未知」，两类数据均跳过常规预警。
 
 ## 项目文档
@@ -32,6 +33,7 @@ go-stock 重写 Spec 的 Phase 0、1、2、3A–3D 与 4A–4D 已实现。Windo
 - [Phase 4B 资讯与异动设计](docs/design/PHASE4B-DESIGN.md) 包含资讯来源、龙虎榜和双路异动交互（[交互原型](docs/design/phase4b-news-unusual.html)）
 - [Phase 4C 图表与信号监控设计](docs/design/PHASE4C-DESIGN.md) 包含集合竞价、指标、画线、独立监控池和托盘（[交互原型](docs/design/phase4c-chart-signal-monitor.html)）
 - [Phase 4D 扫描与回测设计](docs/design/PHASE4D-DESIGN.md) 包含四个视图、任务进度、回测矩阵和图表回跳（[交互原型](docs/design/phase4d-scan-backtest.html)）
+- [Phase 4E 交易与计划设计](docs/design/PHASE4E-DESIGN.md) 包含 FIFO 账本、多情景计划提醒和自选持仓（[交互原型](docs/design/phase4e-trading-journal.html)）
 
 ## 开发和打包
 
@@ -196,6 +198,13 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --no-fail-fast --
 - 固定 300 根样本对照 Go 版 MASS 扫描和回测，核对预警开始、P90、五路趋势分、4 次入场、36 笔策略配对和 45 个统计单元格。回测以任务启动时已收盘的日 K 为准。统计包含末根估算，逐笔表与 Excel 单独标记未平仓及估算收益。
 - Windows 开发版在 1280×720 验证后台进度、手动停止、部分样本统计、回测到 K 线的 MASS 标注与 MA20/MA60、返回后恢复视图，以及导出可读取的双工作表 `.xlsx`。测试导出含 9,000 笔策略明细与 45 个统计单元格。
 - 北京市场在线抽查中，两种扫描均完成 358 只标的的取数，买卖点命中 80 条，MASS 预警命中 8 只。测试命令为 `cargo test --locked`、`cargo test --locked live_phase4d_sources -- --ignored`、`npm test` 和 `npm run build`。
+
+### 12. Phase 4E 交易与计划验收
+
+- 固定流水覆盖部分卖出、超仓截断、买卖费用和当日及累计收益率。盈亏按币种汇总。流水以北京时间录入，历史快照使用对应交易所交易日的不复权收盘价。
+- SQLite 测试覆盖 Excel 模板回读、GBK 券商文本、手续费合计、成交编号去重和跨重启恢复。四类计划提醒通过固定价格序列核对止损优先级、冷却、区间重入和当日一次规则。
+- Windows 开发版在 1280×720 和 1440×900 核对布局。独立数据库验收了流水、计划、自选持仓与标签重启恢复、历史收盘快照、K 线回跳，以及隐藏到托盘后用美股实时行情触发止损并从应用横幅进入计划详情。Windows 原生通知点击及飞书、钉钉实群送达待验。
+- Rust 测试通过 128 项，23 项在线测试按默认设置跳过。前端测试通过 25 项，生产前端构建通过。
 
 ## Windows 安装版验收记录
 

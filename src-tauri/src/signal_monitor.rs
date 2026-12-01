@@ -42,7 +42,7 @@ pub(crate) struct Settings {
     tema: bool,
     default_periods: Vec<String>,
     rules: SignalRules,
-    channels: Channels,
+    pub(crate) channels: Channels,
 }
 
 impl Default for Settings {
@@ -135,7 +135,7 @@ pub(crate) struct SignalEvent {
     delivery: String,
 }
 
-fn read_settings(conn: &Connection) -> Result<Settings> {
+pub(crate) fn read_settings(conn: &Connection) -> Result<Settings> {
     let json: Option<String> = conn
         .query_row(
             "SELECT settings FROM signal_config WHERE singleton=1",
