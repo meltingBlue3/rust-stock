@@ -33,7 +33,7 @@ pub(crate) enum Kind {
     Sync,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Request {
     markets: Vec<Market>,
@@ -105,7 +105,20 @@ impl Request {
         {
             return Err("扫描范围或算法参数无效。".into());
         }
-        self.period(kind)
+        let period = self.period(kind)?;
+        let bars_per_day = match period {
+            KlinePeriod::Min1 => 240,
+            KlinePeriod::Min5 => 48,
+            KlinePeriod::Min15 => 16,
+            KlinePeriod::Min30 => 8,
+            KlinePeriod::Min60 => 4,
+            _ => 1,
+        };
+        if kind == Kind::Signal && self.recent_days * bars_per_day > self.bar_counts(kind, period).0
+        {
+            return Err("所选分钟周期的 K 线根数不足以覆盖该回看天数。".into());
+        }
+        Ok(period)
     }
 
     fn bar_counts(&self, kind: Kind, period: KlinePeriod) -> (usize, usize) {
@@ -137,6 +150,7 @@ struct Progress {
     scanned: usize,
     valid: usize,
     skipped_errors: usize,
+    market_errors: Vec<String>,
     hits: usize,
     buys: usize,
     sells: usize,
@@ -144,6 +158,7 @@ struct Progress {
     started_at: i64,
     finished_at: Option<i64>,
     error: Option<String>,
+    request: Option<Request>,
 }
 
 impl Progress {
@@ -157,6 +172,7 @@ impl Progress {
             scanned: 0,
             valid: 0,
             skipped_errors: 0,
+            market_errors: Vec::new(),
             hits: 0,
             buys: 0,
             sells: 0,
@@ -164,6 +180,7 @@ impl Progress {
             started_at: Utc::now().timestamp_millis(),
             finished_at: None,
             error: None,
+            request: None,
         }
     }
 }
@@ -323,24 +340,28 @@ impl Workbench {
             KlineCutoff::Date(closed)
         });
         let work = async {
-            let mut session = Session::connect(&self.tdx)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut session = Some(
+                Session::connect(&self.tdx)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
             let mut stocks = Vec::new();
             for market in [Market::Sz, Market::Sh, Market::Bj] {
                 if !request.markets.is_empty() && !request.markets.contains(&market) {
                     continue;
                 }
-                let market_rows = match session.stocks(market).await {
+                let mut rows = self.market_stocks(&mut session, market).await;
+                if rows.is_err() {
+                    rows = self.market_stocks(&mut session, market).await;
+                }
+                let market_rows = match rows {
                     Ok(rows) => rows,
-                    Err(_) => {
-                        session = Session::connect(&self.tdx)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        session
-                            .stocks(market)
-                            .await
-                            .map_err(|e| format!("{} 证券列表获取失败（{e}）。", market.suffix()))?
+                    Err(error) => {
+                        self.change(kind, |p| {
+                            p.market_errors
+                                .push(format!("{}（{error}）", market.suffix()));
+                        });
+                        continue;
                     }
                 };
                 stocks.extend(market_rows.into_iter().filter(|row| {
@@ -354,9 +375,15 @@ impl Workbench {
                 stocks.truncate(request.sample);
             }
             if stocks.is_empty() {
-                return Err("所选市场范围内没有 A 股标的。".into());
+                return Err("未取得符合条件的 A 股标的，请检查市场范围与取数状态。".into());
             }
             self.change(kind, |p| p.total = stocks.len());
+            let mut session = match session {
+                Some(session) => session,
+                None => Session::connect(&self.tdx)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            };
             let (limit, minimum) = request.bar_counts(kind, period);
             let turnover = kind == Kind::Signal && !period.is_minute();
             let mut errors = 0;
@@ -395,13 +422,13 @@ impl Workbench {
                         continue;
                     }
                 };
-                if !started {
-                    self.begin_results(kind, id);
-                    started = true;
-                }
                 if bars.len() < minimum {
                     self.change(kind, |p| p.scanned += 1);
                     continue;
+                }
+                if !started {
+                    self.begin_results(kind, id);
+                    started = true;
                 }
                 let rows = match kind {
                     Kind::Signal => signal_rows(stock, &bars, period, &request),
@@ -433,6 +460,10 @@ impl Workbench {
                 };
                 self.append(kind, rows);
             }
+            if !started && !*stop.borrow() {
+                self.begin_results(kind, id);
+                started = true;
+            }
             Ok(())
         };
         // Poll cancellation independently of any in-flight connection or K-line request.
@@ -444,6 +475,20 @@ impl Workbench {
         };
         let statistics = (kind == Kind::Backtest && started).then(|| aggregate.finish());
         (result, statistics)
+    }
+
+    async fn market_stocks(
+        &self,
+        session: &mut Option<Session>,
+        market: Market,
+    ) -> Result<Vec<Stock>, TdxStdError> {
+        let mut connection = match session.take() {
+            Some(connection) => connection,
+            None => Session::connect(&self.tdx).await?,
+        };
+        let rows = connection.stocks(market).await?;
+        *session = Some(connection);
+        Ok(rows)
     }
 
     async fn sync(&self, mut stop: watch::Receiver<bool>) -> Result<(), String> {
@@ -566,13 +611,9 @@ pub(crate) async fn scan_start(
         jobs.next_id += 1;
         let id = jobs.next_id;
         let (stop, receiver) = watch::channel(false);
-        jobs.latest.insert(
-            kind,
-            Job {
-                progress: Progress::new(kind, id),
-                stop,
-            },
-        );
+        let mut progress = Progress::new(kind, id);
+        progress.request = (kind != Kind::Sync).then(|| request.clone());
+        jobs.latest.insert(kind, Job { progress, stop });
         (id, receiver)
     };
     let workbench = Arc::clone(state.inner());
@@ -707,6 +748,9 @@ pub(crate) async fn scan_sparkline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tdx_std::tests::build_frame;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn minute_signal_window_counts_trading_days_instead_of_candles() {
@@ -721,6 +765,99 @@ mod tests {
             recent_trading_days(times.into_iter(), 2),
             HashSet::from(["2026-11-27", "2026-11-30"])
         );
+        for (period, available, too_long) in [("1", 3, 5), ("5", 10, 20)] {
+            let mut request = Request {
+                period: period.into(),
+                recent_days: available,
+                ..Request::default()
+            };
+            assert!(request.validate(Kind::Signal).is_ok());
+            request.recent_days = too_long;
+            assert!(request.validate(Kind::Signal).is_err());
+        }
+        let request = Request {
+            period: "15".into(),
+            recent_days: 20,
+            ..Request::default()
+        };
+        assert!(request.validate(Kind::Signal).is_ok());
+    }
+
+    #[tokio::test]
+    async fn scan_continues_with_surviving_markets_after_a_list_retry_fails() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = TdxStdConfig {
+            hosts: vec![listener.local_addr().unwrap().to_string()],
+            io_timeout: Duration::from_secs(1),
+            request_timeout: Duration::from_secs(1),
+            ..TdxStdConfig::default()
+        };
+        let server = tokio::spawn(async move {
+            for connection in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut hello = [0; 13];
+                socket.read_exact(&mut hello).await.unwrap();
+                socket
+                    .write_all(&build_frame(0x000d, &[0; 200], false))
+                    .await
+                    .unwrap();
+                if connection == 0 {
+                    for (market, code) in [(0, b"000001"), (1, b"600000")] {
+                        let mut request = [0; 26];
+                        socket.read_exact(&mut request).await.unwrap();
+                        assert_eq!(request[12], market);
+                        let mut payload = [0; 39];
+                        payload[0] = 1;
+                        payload[2..8].copy_from_slice(code);
+                        socket
+                            .write_all(&build_frame(0x044d, &payload, false))
+                            .await
+                            .unwrap();
+                    }
+                }
+                if connection < 2 {
+                    let mut request = [0; 26];
+                    socket.read_exact(&mut request).await.unwrap();
+                    assert_eq!(request[12], 2); // Beijing list fails both attempts.
+                } else {
+                    for _ in 0..2 {
+                        let mut request = [0; 38];
+                        socket.read_exact(&mut request).await.unwrap();
+                        assert_eq!(&request[10..12], &0x0523u16.to_le_bytes());
+                        socket
+                            .write_all(&build_frame(0x0523, &[0; 2], false))
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        });
+        let workbench = Workbench::new(PathBuf::new(), reqwest::Client::new(), config);
+        let (stop, receiver) = watch::channel(false);
+        workbench.jobs.lock().unwrap().latest.insert(
+            Kind::Signal,
+            Job {
+                progress: Progress::new(Kind::Signal, 1),
+                stop,
+            },
+        );
+        let (result, _) = workbench
+            .run_market(
+                Kind::Signal,
+                1,
+                Request::default(),
+                KlinePeriod::Day,
+                receiver,
+            )
+            .await;
+        result.unwrap();
+        server.await.unwrap();
+        let jobs = workbench.jobs.lock().unwrap();
+        let progress = &jobs.latest[&Kind::Signal].progress;
+        assert_eq!((progress.total, progress.scanned), (2, 2));
+        assert_eq!(progress.market_errors.len(), 1);
+        assert!(progress.market_errors[0].starts_with("BJ"));
+        assert_eq!(jobs.results[&Kind::Signal].id, 1);
     }
 
     #[tokio::test]
@@ -787,5 +924,17 @@ mod tests {
             .unwrap();
         assert_eq!(intraday.len(), 300);
         assert!(intraday[0].trading_date.contains(' '));
+        let one_minute = session
+            .bars(stock, KlinePeriod::Min1, 500, None, false)
+            .await
+            .unwrap();
+        assert!(one_minute.len() >= 500);
+        let opening_count = one_minute
+            .windows(2)
+            .filter(|rows| {
+                rows[1].trading_date.ends_with(" 09:31") && rows[0].trading_date.ends_with(" 09:30")
+            })
+            .count();
+        assert!(opening_count >= 2, "only {opening_count} complete openings");
     }
 }

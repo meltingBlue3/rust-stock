@@ -21,6 +21,8 @@ export const signalLabels: Record<SignalKind, string> = { buy: "买点", sell: "
 export const signalColors: Record<SignalKind, string> = { buy: "#c82534", sell: "#077b52", "tema-buy": "#d97706", "tema-sell": "#0e6973" };
 export const monitorPeriods: PeriodCode[] = ["1", "5", "15", "30", "60", "101", "102"];
 export const defaultRules: SignalRules = { sensitivity: 6, mode: "score", routes: [] };
+export const resonanceScore = (period: PeriodCode, sensitivity: SignalRules["sensitivity"]) =>
+  period === "101" || period === "102" ? `${Math.round(sensitivity * 19 / 15)}/19` : `${sensitivity}/15`;
 
 export const routeGroups = [
   { label: "震荡", routes: [["rsiCross", "RSI"], ["kdjCross", "KDJ"], ["cciCross", "CCI"]] },
@@ -40,7 +42,7 @@ export const studyGroups = [
     ["supertrend", "Supertrend", "ATR(10) × 3 的方向带"], ["chip", "筹码峰", "已加载 K 线的成交成本分布估算"],
   ] },
   { label: "信号标注", items: [
-    ["signal", "买卖点", "15 路共振，日 K 增加 4 路"], ["tema", "TEMA转折", "TEMA 标准化斜率温和穿越零轴"],
+    ["signal", "买卖点", "15 路共振，日 K 和周 K 增加 4 路"], ["tema", "TEMA转折", "TEMA 标准化斜率温和穿越零轴"],
     ["falseBreak", "假突破", "突破前 20 根极值后的反向收复"], ["rsiSwing", "RSI摆动", "RSI 超买超卖后的摆动确认"],
     ["exhaustion", "衰竭量", "趋势末端放量反转，预警/确认/失效"], ["double", "双底/双顶", "延迟确认第二枢轴，等待颈线突破"],
     ["patterns", "K线形态", "星形态、吞没、锤头、三兵等"], ["smc", "SMC结构", "摆动枢轴突破 BOS 与结构转向 CHoCH"],

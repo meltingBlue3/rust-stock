@@ -1,9 +1,10 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useState } from "react";
+import { formatCst, resonanceScore } from "../chartStudies.ts";
 import { formatPeriodLabel } from "../kline.ts";
 import {
-  defaultRequest, progressPercent, rowStock, scanTabs, stockKey, trends, useScanJobs,
+  defaultRequest, progressPercent, resultParameters, resultStatus, rowStock, scanTabs, stockKey, trends, useScanJobs,
   type JobKind, type Progress, type ScanActions, type ScanKind, type ScanRequest, type ScanTab, type Snapshot, type StockRow,
 } from "../scan.ts";
 import type { PeriodCode } from "../types.ts";
@@ -17,6 +18,9 @@ const markets = [["SH", "沪市 SH"], ["SZ", "深市 SZ"], ["BJ", "北交所 BJ"
 const boards = [["main", "主板"], ["gem", "创业板"], ["star", "科创板"], ["bj", "北交所"]] as const;
 const periods: PeriodCode[] = ["101", "60", "30", "15", "5", "1", "102"];
 const signalLimits: Partial<Record<PeriodCode, number>> = { "1": 1000, "5": 600, "15": 500, "30": 500, "60": 500 };
+const signalDays = [1, 2, 3, 5, 10, 20];
+const availableSignalDays = (period: PeriodCode) => signalDays.filter((days) =>
+  days * (240 / Number(period)) <= (signalLimits[period] ?? 300));
 const trendOptions = Object.entries(trends);
 const scanKinds = ["signal", "mass", "backtest"] as const;
 
@@ -39,6 +43,7 @@ function Parameters({ kind, request, job, blocked, pending, stopping, enabled, r
   const zone = Math.max(0, zoneValues.findIndex(([min, max]) => min === request.minZone && max === request.maxZone));
   const maxTrend = request.trend.length || 5;
   const isStopping = job?.running && stopping;
+  const availableDays = availableSignalDays(request.period);
   return <section className="scan-card">
     <header className="scan-card-header">
       <h2>{title}</h2><span className={"scan-source " + (job?.stopped ? "warning" : "tdx")}>通达信标准 GetKLineData · {source}</span>
@@ -49,15 +54,19 @@ function Parameters({ kind, request, job, blocked, pending, stopping, enabled, r
       <div className="scan-fields">
         <div className="scan-labelled"><span>市场范围</span><Chips label="市场范围" options={markets} value={request.markets} onChange={(v) => change({ ...request, markets: v })} /></div>
         <div className="scan-labelled"><span>板块细分</span><Chips label="板块细分" options={boards} value={request.boards} onChange={(v) => change({ ...request, boards: v })} /></div>
-        {kind !== "backtest" ? <label>K 线周期<select value={request.period} onChange={(e) => change({ ...request, period: e.target.value as PeriodCode })}>
+        {kind !== "backtest" ? <label>K 线周期<select value={request.period} onChange={(e) => {
+          const period = e.target.value as PeriodCode;
+          const days = availableSignalDays(period).filter((value) => value <= request.recentDays);
+          change({ ...request, period, recentDays: kind === "signal" ? days[days.length - 1] : request.recentDays });
+        }}>
           {periods.map((p) => <option key={p} value={p}>{formatPeriodLabel(p)}</option>)}
         </select></label> : null}
         {kind === "signal" ? <>
-          <label>灵敏度<select value={request.sensitivity} onChange={(e) => change({ ...request, sensitivity: Number(e.target.value) })}>
-            <option value={4}>灵敏 4/15</option><option value={6}>标准 6/15</option><option value={7}>严格 7/15</option>
+          <label>灵敏度<select value={request.sensitivity} onChange={(e) => change({ ...request, sensitivity: Number(e.target.value) as ScanRequest["sensitivity"] })}>
+            <option value={4}>灵敏 {resonanceScore(request.period, 4)}</option><option value={6}>标准 {resonanceScore(request.period, 6)}</option><option value={7}>严格 {resonanceScore(request.period, 7)}</option>
           </select></label>
-          <label>回看交易日<select value={request.recentDays} onChange={(e) => change({ ...request, recentDays: Number(e.target.value) })}>
-            {[1, 2, 3, 5, 10, 20].map((d) => <option key={d} value={d}>近 {d} 个交易日</option>)}
+          <label>{request.period === "102" ? "回看周数" : "回看交易日"}<select value={request.recentDays} onChange={(e) => change({ ...request, recentDays: Number(e.target.value) })}>
+            {availableDays.map((d) => <option key={d} value={d}>近 {d} {request.period === "102" ? "周" : "个交易日"}</option>)}
           </select></label>
         </> : kind === "mass" ? <>
           <label>趋势门槛<select value={Math.min(request.minTrend, maxTrend)} onChange={(e) => change({ ...request, minTrend: Number(e.target.value) })}>
@@ -93,10 +102,11 @@ type Props = ScanActions & {
   visible: boolean;
   enabled: boolean;
   navigationError: string;
+  onNavigationChange: () => void;
   onProgress: (percent: number | null) => void;
 };
 
-export default function ScanWorkbench({ visible, enabled, navigationError, onProgress, ...actions }: Props) {
+export default function ScanWorkbench({ visible, enabled, navigationError, onNavigationChange, onProgress, ...actions }: Props) {
   const [tab, setTab] = useState<ScanTab>("screen");
   const [visited, setVisited] = useState<ScanTab[]>(["screen"]);
   const [requests, setRequests] = useState<Record<ScanKind, ScanRequest>>({ signal: defaultRequest, mass: defaultRequest, backtest: defaultRequest });
@@ -149,6 +159,8 @@ export default function ScanWorkbench({ visible, enabled, navigationError, onPro
   }
 
   function select(next: ScanTab) {
+    if (next === tab) return;
+    onNavigationChange();
     setTab(next);
     setCommandError("");
     setVisited((previous) => previous.includes(next) ? previous : [...previous, next]);
@@ -167,22 +179,26 @@ export default function ScanWorkbench({ visible, enabled, navigationError, onPro
       {navigationError || commandError || error ? <p className="scan-warning" role="alert">{navigationError || commandError || error}</p> : null}
       {mappingError ? <div className="scan-warning" role="alert">{mappingError}<button type="button" onClick={() => setMappingRetry((n) => n + 1)}>重试</button></div> : null}
       <div role="tabpanel" aria-label="行情条件筛选" hidden={tab !== "screen"}>
-        <Screener active={visible && tab === "screen"} enabled={enabled} actions={actions} snapshot={snapshot} job={syncJob}
+        <Screener active={visible && tab === "screen"} enabled={enabled} actions={actions} onNavigationChange={onNavigationChange} snapshot={snapshot} job={syncJob}
           sync={(stop) => void task("sync", stop)} syncBusy={pending === "sync"} stopping={stopping === "sync"} />
       </div>
       {scanKinds.filter((kind) => visited.includes(kind)).map((kind) => {
         const job = jobs.find((value) => value.kind === kind);
         const result = results[kind];
+        const resultJob = result?.resultProgress ?? (job?.id === result?.resultId ? job : undefined);
+        const previous = resultJob && resultJob.id !== job?.id;
         const running = Boolean(job?.running);
         const started = Boolean(job);
         return <div key={kind} role="tabpanel" aria-label={config[kind].title} hidden={tab !== kind}>
           <Parameters kind={kind} request={requests[kind]} change={(v) => setRequests({ ...requests, [kind]: v })}
             job={job} blocked={Boolean(marketJob)} pending={pending === kind} stopping={stopping === kind} enabled={enabled} run={(stop) => void task(kind, stop)} />
-          {job?.error && tab === kind && result?.resultId && result.resultId !== job.id ? <p className="scan-feedback">下方保留上次任务结果。</p> : null}
+          {resultJob ? <p className={previous ? "scan-warning" : "scan-feedback"}>
+            {previous ? "上次任务" : "结果任务"} #{resultJob.id} · {formatCst(resultJob.startedAt / 1000)} · {resultStatus(resultJob)} · {resultParameters(resultJob)}
+          </p> : null}
           {kind === "backtest" ? <Backtest rows={entries} statistics={backtest?.statistics}
-            progress={backtest?.resultProgress} running={running} actions={actions} /> : <section className="scan-card">
-            {kind === "signal" ? <SignalResults rows={signalRows} actions={actions} mappings={mappings} running={running} started={started} />
-              : <MassResults rows={massRows} actions={actions} mappings={mappings} running={running} started={started} />}
+            progress={resultJob} previous={Boolean(previous)} running={running} actions={actions} /> : <section className="scan-card">
+            {kind === "signal" ? <SignalResults rows={signalRows} progress={resultJob} actions={actions} mappings={mappings} running={running} started={started} />
+              : <MassResults rows={massRows} progress={resultJob} actions={actions} mappings={mappings} running={running} started={started} />}
           </section>}
         </div>;
       })}

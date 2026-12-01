@@ -113,9 +113,10 @@ function ScreenTable({ rows, online, actions }: { rows: StockRow[]; online: bool
   </table></div>;
 }
 
-export function Screener({ active, enabled, actions, snapshot, job, sync, syncBusy, stopping }: {
+export function Screener({ active, enabled, actions, onNavigationChange, snapshot, job, sync, syncBusy, stopping }: {
   active: boolean; enabled: boolean; actions: ScanActions; snapshot?: Snapshot; job?: Progress;
   sync: (stop: boolean) => void; syncBusy: boolean; stopping: boolean;
+  onNavigationChange: () => void;
 }) {
   const [online, setOnline] = useState(true);
   const [expanded, setExpanded] = useState(true);
@@ -174,6 +175,12 @@ export function Screener({ active, enabled, actions, snapshot, job, sync, syncBu
     setExportNotice("");
   }
 
+  function selectSource(next: boolean) {
+    if (next === online) return;
+    onNavigationChange();
+    setOnline(next);
+  }
+
   async function exportAll() {
     if (!displayed) return;
     setExporting(true);
@@ -188,8 +195,8 @@ export function Screener({ active, enabled, actions, snapshot, job, sync, syncBu
   return <section className="scan-card">
     <header className="scan-card-header">
       <div className="scan-segment" role="group" aria-label="选股来源">
-        <button type="button" aria-pressed={online} onClick={() => setOnline(true)}>在线形态选股（东财）</button>
-        <button type="button" aria-pressed={!online} onClick={() => setOnline(false)}>本地快照</button>
+        <button type="button" aria-pressed={online} onClick={() => selectSource(true)}>在线形态选股（东财）</button>
+        <button type="button" aria-pressed={!online} onClick={() => selectSource(false)}>本地快照</button>
       </div>
       <span className={"scan-source " + (!online && (!snapshot?.complete || stale) ? "warning" : "")}>
         {online ? "东方财富 · xuangu/list" : "SQLite · all_stock_info · " + (snapshot?.tradeDate ?? "待同步")}

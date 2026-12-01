@@ -1,4 +1,4 @@
-import { drawingGroups, drawingTools, formatCst, studyGroups, type SignalSettings, type Tool } from "../chartStudies.ts";
+import { drawingGroups, drawingTools, formatCst, resonanceScore, studyGroups, type SignalSettings, type Tool } from "../chartStudies.ts";
 import { formatPeriodLabel, formatPrice } from "../kline.ts";
 import type { PeriodCode } from "../types.ts";
 import type { useChartStudies } from "./useChartStudies.ts";
@@ -64,9 +64,9 @@ export function ChartStudySidebar({ controls, period, settings, onSettings }: {
       <label>买卖点灵敏度 <select disabled={!settings} value={settings?.rules.sensitivity ?? 6} onChange={(event) => settings && onSettings?.({
         ...settings, rules: { ...settings.rules, sensitivity: Number(event.target.value) as 4 | 6 | 7 },
       })}>
-        <option value={4}>灵敏 {period === "101" ? "5/19" : "4/15"}</option>
-        <option value={6}>标准 {period === "101" ? "8/19" : "6/15"}</option>
-        <option value={7}>严格 {period === "101" ? "9/19" : "7/15"}</option>
+        <option value={4}>灵敏 {resonanceScore(period, 4)}</option>
+        <option value={6}>标准 {resonanceScore(period, 6)}</option>
+        <option value={7}>严格 {resonanceScore(period, 7)}</option>
       </select></label>
       <label>自动背离检测源 <select value={controls.prefs.divergence} onChange={(event) => controls.setDivergence(event.target.value)}>
         <option value="rsi">RSI</option><option value="macd">MACD</option><option value="kdj">KDJ</option>

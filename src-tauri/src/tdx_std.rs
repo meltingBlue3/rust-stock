@@ -1570,14 +1570,14 @@ pub async fn fetch_history_full_transactions_with_trans(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::Write;
 
     use flate2::{Compression, write::ZlibEncoder};
 
     use super::*;
 
-    fn encode_var_price(mut value: i64) -> Vec<u8> {
+    pub(super) fn encode_var_price(mut value: i64) -> Vec<u8> {
         let negative = value < 0;
         if negative {
             value = -value;
@@ -1603,7 +1603,7 @@ mod tests {
         out
     }
 
-    fn build_frame(method: u16, payload: &[u8], compress: bool) -> Vec<u8> {
+    pub(crate) fn build_frame(method: u16, payload: &[u8], compress: bool) -> Vec<u8> {
         let (body, unzip_size) = if compress {
             let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
             encoder.write_all(payload).unwrap();

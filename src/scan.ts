@@ -1,7 +1,8 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
-import type { ChartSignal } from "./chartStudies.ts";
+import { formatCst, resonanceScore, type ChartSignal, type SignalRules } from "./chartStudies.ts";
+import { formatPeriodLabel } from "./kline.ts";
 import type { PeriodCode } from "./types.ts";
 
 export type ScanKind = "signal" | "mass" | "backtest";
@@ -35,7 +36,7 @@ export type ScreenPage = { rows: StockRow[]; total: number; hasNext: boolean };
 export type Snapshot = { total: number; tradeDate: string | null; syncedAt: number | null; complete: boolean; industries: string[]; concepts: string[] };
 
 export type ScanRequest = {
-  markets: string[]; boards: string[]; period: PeriodCode; sensitivity: number; recentDays: number;
+  markets: string[]; boards: string[]; period: PeriodCode; sensitivity: SignalRules["sensitivity"]; recentDays: number;
   trend: string[]; minTrend: number; minZone: number; maxZone: number; lookback: number; sample: number;
 };
 export const defaultRequest: ScanRequest = {
@@ -44,8 +45,37 @@ export const defaultRequest: ScanRequest = {
 export type Progress = {
   kind: JobKind; id: number; running: boolean; stopped: boolean; total: number; scanned: number; valid: number; skippedErrors: number;
   hits: number; buys: number; sells: number; current: string; startedAt: number; finishedAt: number | null; error: string | null;
+  marketErrors: string[]; request: ScanRequest | null;
 };
 export const progressPercent = (job: Progress) => job.total ? Math.floor(Math.min(1, job.scanned / job.total) * 100) : 0;
+
+export function resultStatus(job: Progress) {
+  if (job.running) return "运行中 · 部分样本";
+  if (job.stopped) return "已停止 · 部分样本";
+  if (job.error) return "异常终止 · 部分样本";
+  if (job.marketErrors.length || job.skippedErrors) return "已完成 · 部分样本";
+  return "已完成";
+}
+
+export function resultParameters(job: Progress) {
+  const request = job.request;
+  if (!request) return "";
+  const range = request.markets.join(" / ") || "沪深北";
+  const boards = { main: "主板", gem: "创业板", star: "科创板", bj: "北交所" };
+  const scope = request.boards.map((key) => boards[key as keyof typeof boards]).join(" / ") || "全部板块";
+  if (job.kind === "backtest") return `${range} · ${scope} · 日 K ${request.lookback} 根 · ${request.sample ? `前 ${request.sample} 只` : "全部股票"}`;
+  const period = formatPeriodLabel(request.period);
+  if (job.kind === "signal") return `${range} · ${scope} · ${period} · 近 ${request.recentDays} ${request.period === "102" ? "周" : "个交易日"} · 灵敏度 ${resonanceScore(request.period, request.sensitivity)}`;
+  const evidence = request.trend.length || 5;
+  return `${range} · ${scope} · ${period} · 趋势 ≥${Math.min(request.minTrend, evidence)}/${evidence}`;
+}
+
+export function resultMetadata(job?: Progress | null) {
+  return [job?.id ?? null, job ? formatCst(job.startedAt / 1000) : null, job ? resultStatus(job) : null,
+    job ? resultParameters(job) : null, job?.marketErrors.join("、") || null, job?.skippedErrors ?? null];
+}
+
+export const resultMetadataHeaders = ["任务编号", "开始时间", "任务状态", "任务参数", "取数失败市场", "取数失败标的数"];
 
 export const trends = {
   ma_align: "多头排列", ma20_up: "MA20上行", supertrend: "Supertrend翻多", adx: "ADX强多头", donchian: "通道上半区",

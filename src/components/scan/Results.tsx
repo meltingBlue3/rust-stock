@@ -3,13 +3,20 @@ import { useMemo, useState } from "react";
 import { formatPeriodLabel } from "../../kline.ts";
 import { signalLabels } from "../../chartStudies.ts";
 import {
-  exportSheets, includesStock, scanNumber, scanPercent, scanTone, stockKey, trends,
-  type MassHit, type ScanActions, type SignalHit, type StockRow,
+  exportSheets, includesStock, resultMetadata, resultMetadataHeaders, scanNumber, scanPercent, scanTone, stockKey, trends,
+  type MassHit, type Progress, type ScanActions, type Sheet, type SignalHit, type StockRow,
 } from "../../scan.ts";
 import { Empty, MultiFilter, Pager, RowActions, StockButton, TrendScore, pageSize } from "./controls.tsx";
 
 export type Mappings = { byKey: Map<string, StockRow>; industries: string[]; concepts: string[] };
-type Props = { actions: ScanActions; mappings: Mappings; running: boolean; started: boolean };
+type Props = { actions: ScanActions; mappings: Mappings; progress?: Progress; running: boolean; started: boolean };
+
+function coverageSheet(progress: Progress): Sheet {
+  return {
+    name: "任务信息", headers: [...resultMetadataHeaders, "有效标的", "实际扫描", "计划标的"],
+    rows: [[...resultMetadata(progress), progress.valid, progress.scanned, progress.total]],
+  };
+}
 
 const signalContext = "全市场买卖点扫描";
 const massContext = "MASS 反转预警扫描";
@@ -45,7 +52,7 @@ function compare(a: string | number | null, b: string | number | null) {
   return typeof a === "number" && typeof b === "number" ? a - b : String(a).localeCompare(String(b));
 }
 
-export function SignalResults({ rows, actions, mappings, running, started }: Props & { rows: SignalHit[] }) {
+export function SignalResults({ rows, actions, mappings, progress, running, started }: Props & { rows: SignalHit[] }) {
   const [direction, setDirection] = useState("all");
   const [match, setMatch] = useState("any");
   const [routes, setRoutes] = useState<string[]>([]);
@@ -68,9 +75,10 @@ export function SignalResults({ rows, actions, mappings, running, started }: Pro
   const currentPage = Math.min(page, Math.max(1, Math.ceil(visible.length / pageSize)));
 
   async function save() {
+    if (!progress) return;
     setExporting(true); setMessage("");
     try {
-      const path = await exportSheets("全市场买卖点扫描.xlsx", [{
+      const path = await exportSheets(`全市场买卖点扫描-任务${progress.id}.xlsx`, [{
         name: "买卖点命中", headers: ["股票名称", "代码", "市场", "方向", "信号强度", "信号时间", "距最新根数", "信号价", "最新价", "当日涨跌%", "相对信号涨跌%", "命中信号", "板块/概念"],
         rows: visible.map((r) => {
           const mapping = mappings.byKey.get(stockKey(r.stock));
@@ -78,7 +86,7 @@ export function SignalResults({ rows, actions, mappings, running, started }: Pro
             r.signal.score, r.signal.time, r.lag, r.signal.price, r.latestClose,
             r.latestChange, r.relativeChange, r.signal.reasons.join("、"), [mapping?.industry, conceptText(mapping)].filter(Boolean).join(" · ")];
         }),
-      }]);
+      }, coverageSheet(progress)]);
       if (path) setMessage("已导出 " + path);
     } catch (reason) { setMessage(String(reason)); } finally { setExporting(false); }
   }
@@ -125,7 +133,7 @@ export function SignalResults({ rows, actions, mappings, running, started }: Pro
 }
 
 const unitFor = (period: MassHit["period"]) => period === "101" ? "天" : period === "102" ? "周" : "根";
-export function MassResults({ rows, actions, mappings, running, started }: Props & { rows: MassHit[] }) {
+export function MassResults({ rows, actions, mappings, progress, running, started }: Props & { rows: MassHit[] }) {
   const [threshold, setThreshold] = useState("all");
   const [keyword, setKeyword] = useState("");
   const [page, setPage] = useState(1);
@@ -139,15 +147,16 @@ export function MassResults({ rows, actions, mappings, running, started }: Props
   const currentPage = Math.min(page, Math.max(1, Math.ceil(visible.length / pageSize)));
 
   async function save() {
+    if (!progress) return;
     setExporting(true); setMessage("");
     try {
-      const path = await exportSheets("MASS预警扫描.xlsx", [{
+      const path = await exportSheets(`MASS预警扫描-任务${progress.id}.xlsx`, [{
         name: "MASS预警", headers: ["股票名称", "代码", "市场", "周期", "最新价", "最新涨跌%", "MI值", "进入线", "阈值类型",
           "预警持续" + unitFor(visible[0].period) + "数", "预警起始", "趋势分（满足/参与）", "趋势证据", "MA20", "MA60"],
         rows: visible.map((r) => [r.stock.name, r.stock.code, r.stock.market, formatPeriodLabel(r.period), r.close, r.change, r.mi,
           r.enter, r.adaptive ? "自适应 P90" : "经典", r.zoneBars, r.zoneStart, r.trendScore + "/" + r.evidence.length,
           r.evidence.filter((e) => e.hit).map((e) => trends[e.key]).join("、"), r.ma20, r.ma60]),
-      }]);
+      }, coverageSheet(progress)]);
       if (path) setMessage("已导出 " + path);
     } catch (reason) { setMessage(String(reason)); } finally { setExporting(false); }
   }

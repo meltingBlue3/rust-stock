@@ -98,7 +98,7 @@ function Pool({ monitor, onOpen }: Pick<Props, "monitor" | "onOpen">) {
           update({ rules: { ...rules, routes: rules.routes.includes(id) ? rules.routes.filter((r) => r !== id) : [...rules.routes, id] } })
         } />{name}</label>)}
       </div>)}</div>
-      <p className="signal-note">留空时全部基础路由参与。保存规则后将重新建立监控基线。首轮扫描仅记录基线。</p>
+      <p className="signal-note">留空时全部基础路由参与。日 K 与周 K 的共振满分为 19，分钟周期为 15。保存规则后将重新建立监控基线。首轮扫描仅记录基线。</p>
     </section>
   </>;
 }

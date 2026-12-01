@@ -1,7 +1,7 @@
 
 import { Fragment, useMemo, useState } from "react";
 import {
-  buckets, bucketKeys, entryKey, exportSheets, includesStock, scanNumber, scanPercent, scanTone, strategies, strategyKeys, trends,
+  buckets, bucketKeys, entryKey, exportSheets, includesStock, resultMetadata, resultMetadataHeaders, scanNumber, scanPercent, scanTone, strategies, strategyKeys, trends,
   type Bucket, type ChartTarget, type Entry, type Fill, type Progress, type ScanActions, type Sheet, type Stat, type Statistics, type Strategy,
 } from "../../scan.ts";
 import { Chips, Empty, Pager, RowActions, StockButton, TrendScore, pageSize } from "./controls.tsx";
@@ -49,7 +49,7 @@ function Summary({ stats, progress, filter }: { stats: Statistics; progress?: Pr
   const total = stats.triggered + stats.expired + stats.open;
   return <>
     <div className="scan-kpis">
-      <article><span>样本覆盖与入场</span><strong>{progress?.valid ?? 0} / {progress?.total ?? 0} 只</strong><small>{progress?.hits ?? 0} 次入场{progress?.stopped ? " · 已停止 · 部分样本" : progress?.error ? " · 部分样本" : ""}</small></article>
+      <article><span>样本覆盖与入场</span><strong>{progress?.valid ?? 0} / {progress?.total ?? 0} 只</strong><small>{progress?.hits ?? 0} 次入场</small></article>
       <article><span>趋势≥3 · 最佳策略</span><strong>{best ? strategies[best.strategy] : "样本不足 10 笔"}</strong><small>{best ? "胜率 " + percentPlain(best.winRate) + " · 均收益 " + scanPercent(best.avgRet) + " · 盈亏比 " + ratio(best.profitFactor) : "—"}</small></article>
       <article><span>趋势≥3 对比趋势≤2</span><strong>{comparison?.winRate != null && best?.winRate != null ? scanNumber(best.winRate - comparison.winRate) + " pp" : "—"}</strong>
         <small>均收益差 {comparison?.avgRet != null && best?.avgRet != null ? scanNumber(best.avgRet - comparison.avgRet) + " pp" : "—"}</small></article>
@@ -94,33 +94,36 @@ function Pairs({ entry }: { entry: Entry }) {
   </table>;
 }
 
-function detailSheet(events: Entry[]): Sheet {
+function detailSheet(events: Entry[], progress?: Progress): Sheet {
+  const metadata = resultMetadata(progress);
   return {
     name: "买卖配对",
     headers: ["代码", "名称", "市场", "入场日", "买入价", "趋势分", "趋势证据", "MI", "进入线", "阈值类型", "卖出策略", "卖出日", "卖出价",
-      "持有天数", "平仓状态", "平仓原因", "已实现收益率(%)", "末根日期", "末根价", "估算收益率(%)"],
+      "持有天数", "平仓状态", "平仓原因", "已实现收益率(%)", "末根日期", "末根价", "估算收益率(%)", ...resultMetadataHeaders],
     rows: events.flatMap((event) => event.fills.map((fill) => [
       event.stock.code, event.stock.name, event.stock.market, event.signalDate, event.buyPrice, event.trendScore,
       event.evidence.filter((e) => e.hit).map((e) => trends[e.key]).join("、"), event.mi, event.enter, event.adaptive ? "自适应 P90" : "经典",
       strategies[fill.strategy], fill.sellDate, fill.sellPrice, fill.hold, closeLabels[fill.state], fill.reason, fill.returnPct, fill.markDate, fill.markPrice, fill.estimatedReturnPct,
+      ...metadata,
     ])),
   };
 }
 
 function matrixSheet(stats: Statistics, progress?: Progress): Sheet {
+  const metadata = resultMetadata(progress);
   return {
     name: "策略统计矩阵",
     headers: ["卖出策略", "趋势分桶", "笔数（含估算）", "盈利笔数", "胜率(%)", "平均收益(%)", "中位收益(%)", "平均盈利(%)", "平均亏损(%)",
-      "盈亏比", "最大单笔亏损(%)", "平均持有天数", "样本状态", "有效标的", "计划标的"],
+      "盈亏比", "最大单笔亏损(%)", "平均持有天数", "有效标的", "计划标的", ...resultMetadataHeaders],
     rows: stats.cells.map((s) => [
       strategies[s.strategy], buckets[s.bucket], s.trades, s.wins, s.winRate, s.avgRet, s.medRet, s.avgWin, s.avgLoss, s.profitFactor, s.maxLoss,
-      s.avgHold, progress?.stopped || progress?.error ? "部分样本" : "已完成", progress?.valid ?? null, progress?.total ?? null,
+      s.avgHold, progress?.valid ?? null, progress?.total ?? null, ...metadata,
     ]),
   };
 }
 
-export function Backtest({ rows, statistics, progress, running, actions }: {
-  rows: Entry[]; statistics?: Statistics | null; progress?: Progress | null; running: boolean; actions: ScanActions;
+export function Backtest({ rows, statistics, progress, previous, running, actions }: {
+  rows: Entry[]; statistics?: Statistics | null; progress?: Progress; previous: boolean; running: boolean; actions: ScanActions;
 }) {
   const [bucket, setBucket] = useState<Bucket>("all");
   const [keyword, setKeyword] = useState("");
@@ -144,11 +147,12 @@ export function Backtest({ rows, statistics, progress, running, actions }: {
   const updateBucket = (value: Bucket) => { setBucket(value); setPage(1); };
 
   async function save() {
+    if (!progress) return;
     setExporting(true); setMessage("");
-    const sheets = [detailSheet(visible)];
-    if (includeMatrix && statistics) sheets.push(matrixSheet(statistics, progress ?? undefined));
+    const sheets = [detailSheet(visible, progress)];
+    if (includeMatrix && statistics) sheets.push(matrixSheet(statistics, progress));
     try {
-      const path = await exportSheets("MASS规则回测.xlsx", sheets);
+      const path = await exportSheets(`MASS规则回测-任务${progress.id}.xlsx`, sheets);
       if (path) setMessage("已导出 " + path);
     } catch (reason) { setMessage(String(reason)); } finally { setExporting(false); }
   }
@@ -166,7 +170,7 @@ export function Backtest({ rows, statistics, progress, running, actions }: {
         <input placeholder="股票代码或名称" aria-label="筛选股票代码或名称" value={keyword}
           onChange={(e) => { setKeyword(e.target.value); setPage(1); }} />
         <label className="scan-export"><input type="checkbox" checked={includeMatrix} disabled={!statistics} onChange={(e) => setIncludeMatrix(e.target.checked)} />含统计矩阵</label>
-        <button type="button" disabled={(!visible.length && !(includeMatrix && statistics)) || exporting} onClick={() => void save()}>{exporting ? "正在导出…" : "↓ 导出明细 Excel"}</button>
+        <button type="button" disabled={!progress || (!visible.length && !(includeMatrix && statistics)) || exporting} onClick={() => void save()}>{exporting ? "正在导出…" : previous ? "↓ 导出上次任务 Excel" : "↓ 导出明细 Excel"}</button>
       </div>
       {message ? <p className="scan-feedback" role="status">{message}</p> : null}
       {visible.length ? <>

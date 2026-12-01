@@ -241,6 +241,10 @@ function App() {
   const [researchContext, setResearchContext] = useState<string | null>(null);
   const [researchNavigationError, setResearchNavigationError] = useState("");
   const researchNavigationSeq = useRef(0);
+  const cancelScanNavigation = useCallback(() => {
+    researchNavigationSeq.current += 1;
+    setScanNavigationError("");
+  }, []);
   const [signalJumpError, setSignalJumpError] = useState("");
   const signalNavigationSeq = useRef(0);
   const cancelSignalNavigation = useCallback(() => {
@@ -2736,7 +2740,7 @@ function App() {
       </Activity> : null}
 
       {scanOpened ? <Suspense fallback={<main className="workbench" role="status">正在打开扫描与回测工作台…</main>}>
-        <ScanWorkbench visible={mode === "scan"} enabled={isTauriRuntime()} open={openScanStock}
+        <ScanWorkbench visible={mode === "scan"} enabled={isTauriRuntime()} open={openScanStock} onNavigationChange={cancelScanNavigation}
           navigationError={scanNavigationError} onProgress={setScanProgress} followed={followedKeySet} monitored={monitoredKeySet}
           follow={(stock) => followResearchStock(stock.market, stock.code)}
           monitor={async (stock, period) => {

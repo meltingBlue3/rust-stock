@@ -6,8 +6,72 @@ use super::*;
 
 const SECURITY_LIST: u16 = 0x044d;
 const FINANCE_INFO: u16 = 0x0010;
+const HEARTBEAT: u16 = 0x0004;
+const HISTORY_TRANSACTION: u16 = 0x0fb5;
 const LIST_PAGE_SIZE: u32 = 500;
 const SECURITY_RECORD_SIZE: usize = 37;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OpeningTrade {
+    price: f64,
+    lots: f64,
+}
+
+fn historical_opening_page(
+    payload: &[u8],
+    symbol: &str,
+) -> Result<(usize, Option<OpeningTrade>), TdxStdError> {
+    let mut pos = 0;
+    let count = usize::from(read_u16_le(payload, &mut pos)?);
+    if count == 0 {
+        return Ok((0, None));
+    }
+    // The four bytes after the count are reserved in 0x0fb5. The first price on a page is absolute.
+    pos = 6;
+    let minutes = read_u16_le(payload, &mut pos)?;
+    if minutes >= 24 * 60 {
+        return Err(TdxStdError::InvalidRecord);
+    }
+    let price = decode_var_price(payload, &mut pos)? as f64 / base_unit(symbol);
+    let lots = decode_var_price(payload, &mut pos)?.max(0) as f64;
+    decode_var_price(payload, &mut pos)?; // Direction.
+    decode_var_price(payload, &mut pos)?; // Reserved field.
+    Ok((count, Some(OpeningTrade { price, lots })))
+}
+
+fn add_minute_open(
+    bars: &mut Vec<DailyBar>,
+    next: &mut DailyBar,
+    time: String,
+    trade: OpeningTrade,
+) {
+    let OpeningTrade { price, lots } = trade;
+    let previous = next.change_value.map(|change| next.close - change);
+    let mut opening = DailyBar {
+        trading_date: time,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        volume: lots,
+        amount: round_ties_even(lots * price * 100.0, 2),
+        turnover_rate: None,
+        change_value: None,
+        change_percent: None,
+        amplitude: None,
+        volume_ratio: None,
+    };
+    let update_change = |bar: &mut DailyBar, prior: f64| {
+        bar.change_value = Some(round_ties_even(bar.close - prior, 2));
+        bar.change_percent = Some(round_ties_even((bar.close / prior - 1.0) * 100.0, 2));
+        bar.amplitude = Some(round_ties_even((bar.high - bar.low) / prior * 100.0, 2));
+    };
+    if let Some(previous) = previous.filter(|p| *p > 0.0) {
+        update_change(&mut opening, previous);
+    }
+    update_change(next, price);
+    bars.push(opening);
+}
 
 fn turnover_rate(
     volume: f64,
@@ -179,12 +243,107 @@ impl Session {
             self.io_timeout,
         )
         .await?;
+        if period == KlinePeriod::Min1 {
+            page.bars = self.with_minute_opens(stock, page.bars).await?;
+        }
         if turnover && let Ok(Some(shares)) = self.float_shares(stock).await {
             for bar in &mut page.bars {
                 bar.turnover_rate = turnover_rate(bar.volume, shares, period);
             }
         }
         Ok(page.bars)
+    }
+
+    async fn with_minute_opens(
+        &mut self,
+        stock: &Stock,
+        bars: Vec<DailyBar>,
+    ) -> Result<Vec<DailyBar>, TdxStdError> {
+        let mut completed: Vec<DailyBar> = Vec::with_capacity(bars.len());
+        let mut server_day = None;
+        for mut bar in bars {
+            if let Some(day) = bar.trading_date.strip_suffix(" 09:31") {
+                let time = format!("{day} 09:30");
+                if completed
+                    .last()
+                    .is_none_or(|prior| prior.trading_date != time)
+                {
+                    let day = NaiveDate::parse_from_str(day, "%Y-%m-%d")
+                        .map_err(|_| TdxStdError::InvalidRecord)?;
+                    let server_day = match server_day {
+                        Some(day) => day,
+                        None => *server_day.insert(self.server_day().await?),
+                    };
+                    let historical = (day != server_day).then_some(day);
+                    if let Some(trade) = self.first_trade(stock, historical).await? {
+                        add_minute_open(&mut completed, &mut bar, time, trade);
+                    }
+                }
+            }
+            completed.push(bar);
+        }
+        Ok(completed)
+    }
+
+    async fn server_day(&mut self) -> Result<NaiveDate, TdxStdError> {
+        let mut request = [0x0c, 0, 0, 0, 0, 1, 2, 0, 2, 0, 4, 0];
+        request[1..5].copy_from_slice(&next_seq_id().to_le_bytes());
+        let payload = self.exchange(&request, HEARTBEAT).await?;
+        let packed = payload.get(6..10).ok_or(TdxStdError::InvalidRecord)?;
+        let day = u32::from_le_bytes(packed.try_into().unwrap());
+        NaiveDate::from_ymd_opt((day / 10_000) as i32, day / 100 % 100, day % 100)
+            .ok_or(TdxStdError::InvalidRecord)
+    }
+
+    async fn first_trade(
+        &mut self,
+        stock: &Stock,
+        historical: Option<NaiveDate>,
+    ) -> Result<Option<OpeningTrade>, TdxStdError> {
+        let mut oldest = None;
+        let mut start = 0u16;
+        loop {
+            let (count, first) = if let Some(date) = historical {
+                let mut request = encode_history_transaction_trans_request(
+                    next_seq_id(),
+                    date,
+                    stock.market,
+                    &stock.code,
+                    start,
+                    STD_TX_PAGE_SIZE,
+                )?;
+                // Both historical transaction methods use the same request layout.
+                request[10..12].copy_from_slice(&HISTORY_TRANSACTION.to_le_bytes());
+                let payload = self.exchange(&request, HISTORY_TRANSACTION).await?;
+                historical_opening_page(&payload, &stock.code)?
+            } else {
+                let request = encode_transaction_data_request(
+                    next_seq_id(),
+                    stock.market,
+                    &stock.code,
+                    start,
+                    STD_TX_PAGE_SIZE,
+                )?;
+                let payload = self.exchange(&request, KMSG_TRANSACTIONDATA).await?;
+                let trades = parse_transaction_data_payload(&payload, &stock.code)?;
+                (
+                    trades.len(),
+                    trades.first().map(|trade| OpeningTrade {
+                        price: trade.price,
+                        lots: trade.volume as f64,
+                    }),
+                )
+            };
+            if first.is_some() {
+                oldest = first;
+            }
+            if count < usize::from(STD_TX_PAGE_SIZE) {
+                return Ok(oldest.filter(|trade| trade.price > 0.0));
+            }
+            start = start
+                .checked_add(STD_TX_PAGE_SIZE)
+                .ok_or(TdxStdError::DuplicatePage { start })?;
+        }
     }
 
     async fn float_shares(&mut self, stock: &Stock) -> Result<Option<f64>, TdxStdError> {
@@ -213,6 +372,109 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tdx_std::tests::{build_frame, encode_var_price};
+
+    #[tokio::test]
+    async fn rebuilds_missing_minute_opens_with_legacy_tick_methods() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut session = Session {
+            stream: TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap(),
+            host: "fixture".into(),
+            io_timeout: Duration::from_secs(2),
+        };
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let server = tokio::spawn(async move {
+            let mut heartbeat = [0; 12];
+            socket.read_exact(&mut heartbeat).await.unwrap();
+            assert_eq!(&heartbeat[10..12], &HEARTBEAT.to_le_bytes());
+            let mut payload = vec![0; 6];
+            payload.extend(20261130u32.to_le_bytes());
+            socket
+                .write_all(&build_frame(HEARTBEAT, &payload, false))
+                .await
+                .unwrap();
+
+            for (start, count, minutes, price, lots) in
+                [(0, 600, 640, 1400, 5), (600, 1, 570, 1234, 100)]
+            {
+                let mut request = [0; 28];
+                socket.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request[10..12], &0x0fb5u16.to_le_bytes());
+                assert_eq!(&request[12..16], &20261127u32.to_le_bytes());
+                assert_eq!(&request[18..24], b"600000");
+                assert_eq!(&request[24..26], &(start as u16).to_le_bytes());
+                let mut payload = (count as u16).to_le_bytes().to_vec();
+                payload.extend(12.3f32.to_le_bytes()); // The 0x0fb5 legacy Go fixture's reserved bytes.
+                for i in 0..count {
+                    payload.extend((minutes as u16).to_le_bytes());
+                    for field in [if i == 0 { price } else { 0 }, lots, 2, 7] {
+                        payload.extend(encode_var_price(field));
+                    }
+                }
+                socket
+                    .write_all(&build_frame(HISTORY_TRANSACTION, &payload, false))
+                    .await
+                    .unwrap();
+            }
+
+            let mut request = [0; 24];
+            socket.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[10..12], &KMSG_TRANSACTIONDATA.to_le_bytes());
+            let mut payload = 1u16.to_le_bytes().to_vec();
+            payload.extend(570u16.to_le_bytes());
+            for field in [1300, 50, 1, 2, 0] {
+                payload.extend(encode_var_price(field));
+            }
+            socket
+                .write_all(&build_frame(KMSG_TRANSACTIONDATA, &payload, false))
+                .await
+                .unwrap();
+        });
+        let stock = Stock {
+            market: Market::Sh,
+            code: "600000".into(),
+            name: "浦发银行".into(),
+        };
+        let bars = [
+            "2026-11-26 09:30",
+            "2026-11-26 09:31",
+            "2026-11-27 09:31",
+            "2026-11-30 09:31",
+        ]
+        .into_iter()
+        .map(|time| DailyBar {
+            trading_date: time.into(),
+            open: 12.5,
+            high: 13.5,
+            low: 12.5,
+            close: 13.0,
+            volume: 100.0,
+            amount: 130_000.0,
+            turnover_rate: None,
+            change_value: Some(1.0),
+            change_percent: None,
+            amplitude: None,
+            volume_ratio: None,
+        })
+        .collect();
+        let bars = session.with_minute_opens(&stock, bars).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(bars.len(), 6);
+        assert_eq!(bars[0].trading_date, "2026-11-26 09:30");
+        assert_eq!(bars[2].trading_date, "2026-11-27 09:30");
+        assert_eq!(
+            (bars[2].close, bars[2].volume, bars[2].amount),
+            (12.34, 100.0, 123_400.0)
+        );
+        assert_eq!(bars[3].change_value, Some(0.66));
+        assert_eq!(bars[4].trading_date, "2026-11-30 09:30");
+        assert_eq!(
+            (bars[4].close, bars[4].volume, bars[4].amount),
+            (13.0, 50.0, 65_000.0)
+        );
+    }
 
     #[test]
     fn turnover_normalizes_daily_shares_and_weekly_lots() {

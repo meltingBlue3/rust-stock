@@ -265,18 +265,22 @@ fn new_signal(
     }
 }
 
+fn extended_resonance(period: KlinePeriod) -> bool {
+    matches!(period, KlinePeriod::Day | KlinePeriod::Week)
+}
+
 fn resonance(
     bars: &[DailyBar],
     ind: &Indicators,
     period: KlinePeriod,
     rules: &SignalRules,
     patterns: &[Option<(bool, &'static str)>],
-    extended: bool,
 ) -> Vec<ChartSignal> {
     if bars.len() < 30 {
         return vec![];
     }
     let intraday = period.is_minute();
+    let extended = extended_resonance(period);
     let maximum = if extended { 19 } else { 15 };
     let score_threshold = if extended {
         (f64::from(rules.sensitivity) * 19.0 / 15.0).round() as usize
@@ -452,7 +456,7 @@ pub(crate) fn compute_signals(
     period: KlinePeriod,
     rules: &SignalRules,
 ) -> Vec<ChartSignal> {
-    let ind = Indicators::calculate(bars, period.is_minute(), period == KlinePeriod::Day);
+    let ind = Indicators::calculate(bars, period.is_minute(), extended_resonance(period));
     signal_list(bars, period, rules, &ind, &patterns(bars))
 }
 
@@ -467,14 +471,7 @@ fn signal_list(
     ind: &Indicators,
     patterns: &[Option<(bool, &'static str)>],
 ) -> Vec<ChartSignal> {
-    let mut result = resonance(
-        bars,
-        ind,
-        period,
-        rules,
-        patterns,
-        period == KlinePeriod::Day,
-    );
+    let mut result = resonance(bars, ind, period, rules, patterns);
     result.extend(tema_signals(bars, ind, period.is_minute()));
     result.sort_by(|a, b| a.time.cmp(&b.time));
     result
@@ -485,19 +482,12 @@ pub(crate) fn market_resonance(
     period: KlinePeriod,
     sensitivity: u8,
 ) -> Vec<ChartSignal> {
-    let indicators = Indicators::calculate(bars, period.is_minute(), !period.is_minute());
+    let indicators = Indicators::calculate(bars, period.is_minute(), extended_resonance(period));
     let rules = SignalRules {
         sensitivity,
         ..SignalRules::default()
     };
-    resonance(
-        bars,
-        &indicators,
-        period,
-        &rules,
-        &patterns(bars),
-        !period.is_minute(),
-    )
+    resonance(bars, &indicators, period, &rules, &patterns(bars))
 }
 
 #[derive(Clone, Copy)]
@@ -759,7 +749,7 @@ pub(crate) async fn chart_analysis(
         return Err("K 线序列必须有序且长度在允许范围内。".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let ind = Indicators::calculate(&bars, period.is_minute(), period == KlinePeriod::Day);
+        let ind = Indicators::calculate(&bars, period.is_minute(), extended_resonance(period));
         let patterns = patterns(&bars);
         let signals = signal_list(&bars, period, &rules, &ind, &patterns);
         let mut annotations = Vec::new();
@@ -933,9 +923,20 @@ mod tests {
                 [(207, 5)].as_slice(),
                 [(25, 5)].as_slice(),
             ),
+            (
+                KlinePeriod::Week,
+                [(207, 5)].as_slice(),
+                [(25, 5)].as_slice(),
+            ),
         ] {
             let bars = fixture(period.is_minute());
             let result = compute_signals(&bars, period, &rules);
+            assert!(
+                result
+                    .iter()
+                    .filter(|signal| matches!(signal.kind, SignalKind::Buy | SignalKind::Sell))
+                    .all(|signal| signal.maximum == if period.is_minute() { 15 } else { 19 })
+            );
             let actual = |kind| {
                 result
                     .iter()

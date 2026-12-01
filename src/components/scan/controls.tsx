@@ -36,8 +36,9 @@ export function ProgressBar({ job, stop, stopping }: { job: Progress; stop: () =
   const seconds = Math.max(0, Math.round(((job.finishedAt ?? Date.now()) - job.startedAt) / 1000));
   const eta = job.scanned && job.running ? Math.round(seconds * (job.total - job.scanned) / job.scanned) : null;
   const duration = (n: number) => n >= 60 ? Math.floor(n / 60) + "分" + n % 60 + "秒" : n + "秒";
-  const status = job.running ? (stopping ? "正在停止…" : "运行中") : job.error ? "任务失败" : job.stopped ? "已手动停止 · 已保留结果" : "已完成";
-  return <div className={"scan-progress " + (job.error ? "failed" : job.stopped ? "stopped" : "")}>
+  const partial = job.marketErrors.length > 0 || job.skippedErrors > 0;
+  const status = job.running ? (stopping ? "正在停止…" : "运行中") : job.error ? "任务失败" : job.stopped ? "已手动停止" : partial ? "已完成 · 部分样本" : "已完成";
+  return <div className={"scan-progress " + (job.error ? "failed" : job.stopped || partial ? "stopped" : "")}>
     <div>
       <strong>{status}</strong><span>{job.scanned.toLocaleString()} / {job.total.toLocaleString()}</span>
       {job.kind === "signal" ? <span>买点 {job.buys} · 卖点 {job.sells}</span> : job.kind === "mass" ? <span>命中 {job.hits}</span> : job.kind === "backtest" ? <span>有效 {job.valid} · 入场 {job.hits}</span> : null}
@@ -48,6 +49,7 @@ export function ProgressBar({ job, stop, stopping }: { job: Progress; stop: () =
     </div>
     <progress aria-label="任务进度" max={100} value={job.total || !job.running ? percent : undefined} />
     {job.error ? <p role="alert">{job.error}</p> : null}
+    {job.marketErrors.length ? <p>跳过取数失败市场 {job.marketErrors.join("、")}。总数按可用市场标的计算。</p> : null}
   </div>;
 }
 
