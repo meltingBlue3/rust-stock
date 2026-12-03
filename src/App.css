@@ -138,8 +138,8 @@ input:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 0 14px;
+  gap: 12px;
+  padding: 0 16px;
   border-bottom: 1px solid #0b1726;
   user-select: none;
   z-index: 30;
@@ -224,7 +224,7 @@ input:focus-visible {
 
 .board-return {
   flex: none;
-  padding: 4px 12px;
+  padding: 4px 16px;
   background: var(--accent-soft);
   border-bottom: 1px solid var(--border);
 }
@@ -340,7 +340,8 @@ input:focus-visible {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .header-tag {
@@ -351,6 +352,9 @@ input:focus-visible {
   border-radius: 4px;
   padding: 3px 8px;
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ================= MAIN 2-COLUMN WORKBENCH ================= */
@@ -408,9 +412,9 @@ input:focus-visible {
   height: 28px;
   flex: 0 0 28px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 62px 66px;
+  grid-template-columns: minmax(0, 1fr) 60px 62px;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   padding: 0 12px;
   background: var(--panel-subtle);
   border-bottom: 1px solid var(--border);
@@ -419,9 +423,15 @@ input:focus-visible {
   user-select: none;
 }
 
-.watchlist-head-cols span:nth-child(2),
-.watchlist-head-cols span:nth-child(3) {
+.watchlist-head-cols > :nth-child(1) {
+  text-align: left;
+  justify-self: start;
+}
+
+.watchlist-head-cols > :nth-child(2),
+.watchlist-head-cols > :nth-child(3) {
   text-align: right;
+  justify-self: end;
 }
 
 .watchlist-body {
@@ -449,10 +459,10 @@ input:focus-visible {
 .watch-row-trigger {
   width: 100%;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 62px 66px;
+  grid-template-columns: minmax(0, 1fr) 60px 62px;
   align-items: center;
-  gap: 6px;
-  padding: 8px 12px;
+  gap: 5px;
+  padding: 8px 12px 8px 9px;
   text-align: left;
 }
 
@@ -477,6 +487,15 @@ input:focus-visible {
   display: flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.watch-code > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .watch-mkt {
@@ -485,6 +504,8 @@ input:focus-visible {
   padding: 0 3px;
   border-radius: 2px;
   line-height: 14px;
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .watch-mkt.sz {
@@ -526,6 +547,7 @@ input:focus-visible {
   text-align: right;
   font-size: 13px;
   font-weight: 650;
+  white-space: nowrap;
 }
 
 .watch-pct {
@@ -1049,7 +1071,7 @@ input:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 5px 14px;
+  padding: 5px 16px;
   background: #ffffff;
   border-bottom: 1px solid var(--border-soft);
   flex-wrap: wrap;
@@ -1268,7 +1290,7 @@ input:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 6px 14px;
+  padding: 6px 16px;
   font-size: 12px;
   border-bottom: 1px solid var(--warn-border);
   background: var(--warn-bg);
@@ -1331,7 +1353,7 @@ input:focus-visible {
 .ohlcv-hud {
   position: absolute;
   top: 8px;
-  left: 10px;
+  left: 12px;
   right: 80px;
   display: flex;
   align-items: center;
@@ -1378,7 +1400,7 @@ input:focus-visible {
 
 .volume-pane-tag {
   position: absolute;
-  left: 10px;
+  left: 12px;
   font-size: 11px;
   line-height: 1.2;
   color: var(--text-muted);
@@ -1393,7 +1415,7 @@ input:focus-visible {
 .left-edge-ribbon {
   position: absolute;
   top: 38px;
-  left: 10px;
+  left: 12px;
   display: none;
   align-items: center;
   gap: 7px;
@@ -1474,7 +1496,7 @@ input:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  padding: 0 14px;
+  padding: 0 16px;
   background: var(--panel-subtle);
   border-top: 1px solid var(--border);
   font-size: 11.5px;
@@ -2208,7 +2230,7 @@ input:focus-visible {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 6px 10px;
+  padding: 6px 12px;
   background: var(--panel-subtle);
   border-bottom: 1px solid var(--border-soft);
   flex-wrap: wrap;
@@ -2472,7 +2494,7 @@ input:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 5px 14px;
+  padding: 5px 16px;
   background: var(--panel-subtle);
   border-bottom: 1px solid var(--border-soft);
   flex-wrap: wrap;
@@ -2571,7 +2593,7 @@ input:focus-visible {
   display: flex;
   flex-wrap: wrap;
   gap: 2px 16px;
-  padding: 5px 12px;
+  padding: 5px 16px;
   border-bottom: 1px solid #f5d89b;
   background: #fff8e8;
   color: #7b4306;

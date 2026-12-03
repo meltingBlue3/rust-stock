@@ -7,9 +7,11 @@
 .close-modal-card .close-monitor-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 @keyframes phase4e-pulse { 50% { box-shadow: 0 0 0 3px #f6b73447; } }
 @media (prefers-reduced-motion: reduce) { .phase4e-running.unread i { animation: none; } }
-@media (max-width: 1330px) {
-  .app-header { gap: 9px; padding-inline: 10px; }
+@media (max-width: 1460px) {
   .app-header .header-tag { display: none; }
+}
+@media (max-width: 1330px) {
+  .app-header { gap: 10px; padding-inline: 12px; }
   .app-header .header-meta { gap: 5px; }
 }
 
@@ -239,35 +241,36 @@
 .phase4e-watch-groups, .phase4e-watch-concepts, .phase4e-watch-sort {
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 6px;
+  gap: 6px;
+  padding: 5px 12px;
   min-width: 0;
   border-bottom: 1px solid #e2eaf3;
   flex: none;
   font-size: 11px;
 }
-.phase4e-watch-groups > div { display: flex; gap: 3px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
+.phase4e-watch-groups > div { display: flex; gap: 4px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
 .phase4e-watch-groups > button, .phase4e-watch-concepts > button { flex: none; white-space: nowrap; }
 .phase4e-watch-concepts select { min-height: 23px; flex: 1; min-width: 0; }
-.phase4e-watch-sort { background: #f8fbff; color: #566d86; padding-block: 2px; justify-content: space-between; }
+.phase4e-watch-sort { background: #f8fbff; color: #566d86; padding-block: 4px; justify-content: space-between; }
 .watchlist-head-cols .phase4e-link { text-align: inherit; padding: 0; }
 .phase4e-watch-position, .phase4e-watch-error { overflow-wrap: anywhere; font-size: 10.5px; color: #54677d; line-height: 1.35; }
-.phase4e-watch-error { padding: 4px 6px; color: #87530d; background: #fff6e6; }
+.phase4e-watch-error { padding: 6px 12px; color: #87530d; background: #fff6e6; }
 .phase4e-watch-badges { display: inline-flex; align-items: center; gap: 2px; min-width: 0; max-width: 100%; flex-wrap: wrap; }
 .watch-id .phase4e-watch-badges .phase4e-tag { font-size: 9px; white-space: nowrap; max-width: 58px; width: max-content; overflow: hidden; display: block; text-overflow: ellipsis; }
 .watch-id .phase4e-watch-badges { max-width: 100%; gap: 2px; }
 .watch-id .phase4e-watch-badges small { font-size: 9px; }
-.phase4e-drag-handle { position: absolute; left: 0; top: 4px; cursor: grab; color: #71869e; font-size: 10px; opacity: 0; }
+.phase4e-drag-handle { position: absolute; left: 0; top: 10px; cursor: grab; color: #71869e; font-size: 9px; opacity: 0; }
 .watch-row:hover .phase4e-drag-handle { opacity: 1; }
-.phase4e-watch-total { padding: 4px 6px; color: #395771; background: #eef5fc; border-top: 1px solid #d7e5f2; font-size: 10px; }
+.phase4e-watch-total { padding: 6px 12px; color: #395771; background: #eef5fc; border-top: 1px solid #d7e5f2; font-size: 10px; }
 .phase4e-watch-menu { position: fixed; inset: auto; margin: 0; width: 160px; padding: 3px; border: 1px solid #d6e2ee; border-radius: 5px; box-shadow: 0 5px 16px #152b4633; }
 .phase4e-watch-menu > button { display: block; width: 100%; text-align: left; padding: 4px 7px; font-size: 12px; color: #253e5c; }
 .phase4e-watch-menu > button:hover:not(:disabled) { background: #edf4fc; }
 .phase4e-more:hover { color: #1756a5; background: #edf4fc; border-color: #c9dced; }
 .phase4e-quote-tools, .phase4e-quote-tools > div, .phase4e-holding-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 7px; }
-.phase4e-quote-tools { justify-content: space-between; padding: 4px 0; }
+.phase4e-quote-tools { justify-content: space-between; padding: 4px 16px 7px; }
 .phase4e-quote-tools .btn-secondary { min-height: 22px; padding: 2px 7px; font-size: 11px; }
-.phase4e-holding-strip { margin: 3px 0 5px; border: 1px solid #dbe6f2; background: #f4f8fc; color: #3e5b77; border-radius: 4px; padding: 4px 6px; font-size: 11px; }
+.phase4e-holding-strip { margin: 3px 0 5px; border: 1px solid #dbe6f2; background: #f4f8fc; color: #3e5b77; border-radius: 4px; padding: 5px 8px; font-size: 11px; }
+.quote-panel > .phase4e-holding-strip { margin: 0 16px 8px; padding: 5px 10px; }
 .phase4e-banner {
   position: fixed;
   right: 14px;
@@ -291,6 +294,6 @@
   .phase4e-kpis > div { padding: 4px 6px; }
   .phase4e-kpis strong { font-size: 15px; }
   .phase4e-table :is(th, td) { padding-inline: 6px; }
-  .watch-row-trigger { padding-inline: 10px 7px; grid-template-columns: minmax(0, 1fr) 52px 59px; }
-  .watchlist-head-cols { grid-template-columns: minmax(0, 1fr) 52px 59px; }
+  .watch-row-trigger { padding-inline: 9px 12px; grid-template-columns: minmax(0, 1fr) 60px 62px; }
+  .watchlist-head-cols { grid-template-columns: minmax(0, 1fr) 60px 62px; }
 }

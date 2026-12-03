@@ -1,8 +1,10 @@
 use std::{
+    borrow::Cow,
     path::PathBuf,
     sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
+use rusqlite::Connection;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Notify, watch};
@@ -248,27 +250,45 @@ fn refresh_tray_from_alerts(
     tray::refresh_tray(app, enabled_count, latest.as_ref());
 }
 
-#[tauri::command]
-pub(crate) async fn open_workspace(state: State<'_, AppState>) -> Result<Workspace, String> {
-    let (watchlist, alerts, recent_events, allow_after_hours_alerts) =
-        with_database(state.database_path.clone(), |connection| {
-            let watchlist = watchlist::list(connection)?;
-            let alerts = alerts::list_alerts(connection)?;
-            let recent_events = alerts::list_recent_events(connection, 20)?;
-            let allow_after_hours = alerts::get_allow_after_hours(connection)?;
-            Ok((watchlist, alerts, recent_events, allow_after_hours))
+fn initial_workspace_instrument(watchlist: &[WatchItem]) -> Instrument {
+    watchlist
+        .iter()
+        .find_map(|item| {
+            let mut instrument = item.instrument()?;
+            let saved_name = item.name.trim();
+            if !saved_name.is_empty() {
+                instrument.name = Cow::Owned(saved_name.to_owned());
+            }
+            Some(instrument)
         })
-        .await?;
+        .unwrap_or_else(|| SAMPLE.clone())
+}
 
-    state.monitor_wake.notify_one();
-
+fn load_workspace(connection: &Connection) -> anyhow::Result<Workspace> {
+    let watchlist = watchlist::list(connection)?;
+    let alerts = alerts::list_alerts(connection)?;
+    let recent_events = alerts::list_recent_events(connection, 20)?;
+    let allow_after_hours_alerts = alerts::get_allow_after_hours(connection)?;
+    let instrument = initial_workspace_instrument(&watchlist);
     Ok(Workspace {
-        instrument: SAMPLE.clone(),
+        instrument,
         watchlist,
         alerts,
         recent_events,
         allow_after_hours_alerts,
     })
+}
+
+#[tauri::command]
+pub(crate) async fn open_workspace(state: State<'_, AppState>) -> Result<Workspace, String> {
+    let workspace = with_database(state.database_path.clone(), |connection| {
+        load_workspace(connection)
+    })
+    .await?;
+
+    state.monitor_wake.notify_one();
+
+    Ok(workspace)
 }
 
 #[tauri::command]
@@ -978,5 +998,66 @@ mod tests {
             "2026-11-26"
         );
         assert!(parse_optional_trade_date(Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn open_workspace_prefers_first_watchlist_item_and_falls_back_to_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stock.sqlite3");
+        let mut conn = watchlist::open(&db_path).unwrap();
+
+        // Empty watchlist keeps SAMPLE (002241.SZ 歌尔股份) as the starter stock.
+        let empty = load_workspace(&conn).unwrap();
+        assert_eq!(empty.instrument.storage_key(), SAMPLE.storage_key());
+        assert!(empty.watchlist.is_empty());
+
+        // Non-empty watchlist opens the first watchlist item in sort_order, not SAMPLE.
+        let cmb = Instrument::lookup("600036.SH").unwrap();
+        let nvda = Instrument::lookup("NVDA.US").unwrap();
+        let sse = Instrument::lookup("SH:index:000001").unwrap();
+        watchlist::update(&mut conn, |tx| {
+            watchlist::add(tx, &cmb, "招商银行")?;
+            watchlist::add(tx, &nvda, "英伟达")?;
+            watchlist::add(tx, &sse, "上证指数")
+        })
+        .unwrap();
+
+        let populated = load_workspace(&conn).unwrap();
+        assert_eq!(populated.instrument.storage_key(), "SH:stock:600036");
+        assert_eq!(populated.instrument.name, "招商银行");
+        assert_eq!(populated.instrument.industry, "银行");
+        assert_eq!(populated.watchlist.len(), 3);
+
+        // Reordering via sort_order updates the initial instrument and preserves saved watchlist name.
+        conn.execute(
+            "UPDATE watchlist SET sort_order = 0 WHERE market = 'US' AND symbol = 'NVDA' AND removed_at IS NULL",
+            [],
+        )
+        .unwrap();
+        let reordered = load_workspace(&conn).unwrap();
+        assert_eq!(reordered.instrument.storage_key(), "US:stock:NVDA");
+        assert_eq!(reordered.instrument.name, "英伟达");
+        assert_eq!(reordered.instrument.currency, "USD");
+        assert_eq!(reordered.instrument.industry, "NASDAQ");
+
+        // Unresolvable rows are skipped in favor of the next valid watchlist item (including indices).
+        conn.execute(
+            "INSERT INTO watchlist (market, kind, symbol, name, sort_order) VALUES ('XX', 'stock', 'INVALID', '无效标的', -1)",
+            [],
+        )
+        .unwrap();
+        watchlist::update(&mut conn, |tx| {
+            watchlist::remove(tx, &nvda)?;
+            watchlist::remove(tx, &cmb)
+        })
+        .unwrap();
+        let skipped_invalid = load_workspace(&conn).unwrap();
+        assert_eq!(skipped_invalid.instrument.storage_key(), "SH:index:000001");
+        assert_eq!(skipped_invalid.instrument.name, "上证指数");
+
+        // Removing all resolvable items falls back cleanly to SAMPLE.
+        watchlist::update(&mut conn, |tx| watchlist::remove(tx, &sse)).unwrap();
+        let fallback = load_workspace(&conn).unwrap();
+        assert_eq!(fallback.instrument.storage_key(), SAMPLE.storage_key());
     }
 }

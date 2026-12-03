@@ -11,13 +11,13 @@
 .signal-edge {
   position: fixed; z-index: 24; right: 0; top: 42%; writing-mode: vertical-rl;
   border: 1px solid #8bb2dc; border-right: 0; border-radius: 6px 0 0 6px;
-  background: #f3f8ff; color: #1756a5; padding: 11px 4px; font-size: 11px; font-weight: 700; cursor: pointer;
+  background: #f3f8ff; color: #1756a5; padding: 10px 5px; font-size: 11px; font-weight: 700; cursor: pointer;
 }
 .signal-edge .signal-unread { top: 4px; right: 3px; }
 
 .chart-analysis-toolbar {
   display: flex; flex: 0 0 auto; gap: 8px; align-items: center; position: relative; z-index: 8; min-width: 0;
-  padding: 4px 10px; min-height: 30px; background: #f8fafd; border-bottom: 1px solid #dce5f0;
+  padding: 5px 16px; min-height: 32px; background: #f8fafd; border-bottom: 1px solid #dce5f0;
 }
 .phase4c-toolgroup { display: flex; align-items: center; gap: 4px; }
 .chart-analysis-actions { margin-left: auto; }
@@ -37,11 +37,14 @@
 .chart-study-layout { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .chart-study-layout .chart-stage { min-width: 0; }
 .chart-studies {
-  flex: 0 0 244px; width: 244px; overflow: auto; padding: 8px;
+  flex: 0 0 244px; width: 244px; overflow: auto; padding: 10px 12px;
   border-right: 1px solid #d8e1eb; background: #f8fafd; color: #203751; font-size: 11.5px;
 }
-.chart-studies.collapsed { width: 32px; flex-basis: 32px; padding: 5px 3px; }
-.chart-studies.collapsed button { writing-mode: vertical-rl; padding: 5px 3px; width: 24px; }
+.chart-studies.collapsed {
+  width: 36px; flex-basis: 36px; padding: 8px 4px;
+  display: flex; justify-content: center; align-items: flex-start;
+}
+.chart-studies.collapsed button { writing-mode: vertical-rl; padding: 6px 4px; width: 26px; }
 .chart-studies header { display: flex; justify-content: space-between; align-items: center; font-weight: 700; margin-bottom: 7px; }
 .chart-studies section { padding: 7px 0; border-top: 1px solid #e3eaf2; }
 .chart-studies h3 { margin: 0 0 5px; font-size: 11px; color: #5c6f86; }
@@ -54,14 +57,14 @@
 }
 .drawing-active .lwc-host { cursor: crosshair; }
 .saved-drawings {
-  position: absolute; top: calc(100% + 4px); right: 8px; width: min(390px, 96%); z-index: 9;
+  position: absolute; top: calc(100% + 4px); right: 16px; width: min(390px, 96%); z-index: 9;
   background: #fff; border: 1px solid #c9d7e6; border-radius: 6px; box-shadow: 0 12px 32px #16324f2e; color: #263d57;
 }
-.saved-drawings header, .saved-drawings footer { display: flex; justify-content: space-between; padding: 8px; background: #f3f7fc; }
+.saved-drawings header, .saved-drawings footer { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; background: #f3f7fc; }
 .saved-drawings ul { list-style: none; margin: 0; padding: 0; max-height: 290px; overflow: auto; }
-.saved-drawings li { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 7px 8px; border-top: 1px solid #e5edf5; }
+.saved-drawings li { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 8px 12px; border-top: 1px solid #e5edf5; }
 .saved-drawings small { display: block; color: #52667d; overflow-wrap: anywhere; }
-.saved-drawings p { padding: 0 8px; font-size: 12px; }
+.saved-drawings p { padding: 10px 12px; font-size: 12px; }
 .signal-hud { color: #1756a5; padding: 1px 5px; background: #edf6ffed; border-radius: 3px; }
 
 .auction-panel { overflow: hidden; }
@@ -157,13 +160,13 @@
 
 @media (max-width: 1280px) {
   .signal-drawer { width: min(700px, 100vw); }
-  .chart-analysis-toolbar { gap: 4px; padding-inline: 6px; }
-  .chart-analysis-toolbar button, .chart-analysis-toolbar select { padding-inline: 5px; }
+  .chart-analysis-toolbar { gap: 6px; padding-inline: 16px; }
+  .chart-analysis-toolbar button, .chart-analysis-toolbar select { padding-inline: 6px; }
   .app-header .header-tag { display: none; }
 }
 @media (max-width: 900px) {
   .auction-layout { grid-template-columns: 1fr; grid-template-rows: minmax(130px, 1fr) minmax(100px, 1fr); }
-  .chart-analysis-toolbar { flex-wrap: wrap; }
+  .chart-analysis-toolbar { flex-wrap: wrap; padding-inline: 12px; }
   .chart-studies { flex-basis: 180px; width: 180px; }
   .chart-study-buttons { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }

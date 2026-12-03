@@ -350,7 +350,7 @@ function App() {
   );
   const [watchlistFilter, setWatchlistFilter] =
     useState<WatchlistFilter>("ALL");
-  const [watchlistWidth, setWatchlistWidth] = useState(() => window.innerWidth <= 1280 ? 224 : 256);
+  const [watchlistWidth, setWatchlistWidth] = useState(() => window.innerWidth <= 1060 ? 224 : 256);
   const [resizingPane, setResizingPane] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
