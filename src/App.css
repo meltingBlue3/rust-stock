@@ -2225,42 +2225,7 @@ input:focus-visible {
   flex: 0 0 auto;
 }
 
-/* ================= PHASE 3A: MULTI-MARKET FILTERS, SESSIONS & BADGES ================= */
-.mkt-filter-bar {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 12px;
-  background: var(--panel-subtle);
-  border-bottom: 1px solid var(--border-soft);
-  flex-wrap: wrap;
-  flex: 0 0 auto;
-}
-
-.mkt-filter-btn {
-  height: 22px;
-  padding: 0 7px;
-  border-radius: 4px;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--text-secondary);
-  background: transparent;
-  border: 1px solid transparent;
-  transition: background 0.1s, color 0.1s, border-color 0.1s;
-}
-
-.mkt-filter-btn:hover {
-  background: #e9eff6;
-  color: var(--text);
-}
-
-.mkt-filter-btn.active {
-  background: var(--accent-soft);
-  border-color: #bfd6ef;
-  color: var(--accent);
-  font-weight: 600;
-}
-
+/* ================= PHASE 3A: MULTI-MARKET SESSIONS & BADGES ================= */
 .watch-ext-sub {
   margin-top: 2px;
   font-size: 10.5px;

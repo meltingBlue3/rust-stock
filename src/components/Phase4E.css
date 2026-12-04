@@ -98,8 +98,7 @@
 }
 .phase4e-toolbar { padding: 8px 10px; justify-content: space-between; border-bottom: 1px solid #e4eaf2; }
 .phase4e-filters input[type="search"] { width: 122px; }
-.phase4e-workbench input:not([type="checkbox"]), .phase4e-workbench select, .phase4e-dialog input:not([type="checkbox"]), .phase4e-dialog textarea, .phase4e-dialog select,
-.phase4e-watch-concepts select {
+.phase4e-workbench input:not([type="checkbox"]), .phase4e-workbench select, .phase4e-dialog input:not([type="checkbox"]), .phase4e-dialog textarea, .phase4e-dialog select {
   border: 1px solid #cfdae8;
   border-radius: 4px;
   color: #21334b;
@@ -238,23 +237,21 @@
 .phase4e-label-list > div { display: flex; gap: 7px; align-items: center; min-height: 30px; border-bottom: 1px solid #e5edf5; }
 .phase4e-overview-toolbar { margin-bottom: 8px; }
 
-.phase4e-watch-groups, .phase4e-watch-concepts, .phase4e-watch-sort {
+.phase4e-watch-sort {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 12px;
+  padding: 4px 12px;
   min-width: 0;
   border-bottom: 1px solid #e2eaf3;
   flex: none;
   font-size: 11px;
+  background: #f8fbff;
+  color: #566d86;
+  justify-content: space-between;
 }
-.phase4e-watch-groups > div { display: flex; gap: 4px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
-.phase4e-watch-groups > button, .phase4e-watch-concepts > button { flex: none; white-space: nowrap; }
-.phase4e-watch-concepts select { min-height: 23px; flex: 1; min-width: 0; }
-.phase4e-watch-sort { background: #f8fbff; color: #566d86; padding-block: 4px; justify-content: space-between; }
 .watchlist-head-cols .phase4e-link { text-align: inherit; padding: 0; }
-.phase4e-watch-position, .phase4e-watch-error { overflow-wrap: anywhere; font-size: 10.5px; color: #54677d; line-height: 1.35; }
-.phase4e-watch-error { padding: 6px 12px; color: #87530d; background: #fff6e6; }
+.phase4e-watch-position { overflow-wrap: anywhere; font-size: 10.5px; color: #54677d; line-height: 1.35; }
 .phase4e-watch-badges { display: inline-flex; align-items: center; gap: 2px; min-width: 0; max-width: 100%; flex-wrap: wrap; }
 .watch-id .phase4e-watch-badges .phase4e-tag { font-size: 9px; white-space: nowrap; max-width: 58px; width: max-content; overflow: hidden; display: block; text-overflow: ellipsis; }
 .watch-id .phase4e-watch-badges { max-width: 100%; gap: 2px; }

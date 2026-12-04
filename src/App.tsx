@@ -6,6 +6,7 @@ import { stockKey, type ChartTarget, type Stock } from "./scan.ts";
 import { effectivePrice, referenceLines, ruleLabels, tradeTabs, type Editor, type Jump, type Tab } from "./trading.ts";
 import { calculateHolding, holdingsSummary, type WatchAssets, type WatchChange, type WatchDialog } from "./watchAssets.ts";
 import { HoldingStrip, WatchAssetDialogs, WatchBadges, WatchMenu } from "./components/trading/WatchAssets.tsx";
+import { WatchlistFilterPanel } from "./components/WatchlistFilterPanel.tsx";
 import { NumberCell } from "./components/trading/shared.tsx";
 import { useOperationPlans } from "./components/trading/useOperationPlans.ts";
 
@@ -44,7 +45,6 @@ import {
 } from "./kline.ts";
 import {
   QUICK_INDEXES,
-  WATCHLIST_FILTERS,
   alertPriceDecimals,
   createEmptyQuotesStore,
   formatAlertRuleThreshold,
@@ -2134,46 +2134,30 @@ function App() {
             ) : null}
           </div>
 
-          {workspaceReady ? <>
-            <div className="phase4e-watch-groups">
-              <div role="group" aria-label="自选分组">
-                <button type="button" className="phase4e-chip" aria-pressed={watchGroup === null} onClick={() => setWatchGroup(null)}>全部分组</button>
-                {watchLabels.filter((label) => label.kind === "group").map((label) => <button type="button" className="phase4e-chip"
-                  key={label.id} aria-pressed={watchGroup === label.id} onClick={() => setWatchGroup(label.id)}>{label.name}</button>)}
-              </div>
-              <button type="button" className="phase4e-link" onClick={() => setWatchDialog({ type: "management", kind: "group" })}>分组管理</button>
-            </div>
-            <div className="phase4e-watch-concepts">
-              <select aria-label="概念筛选" value={watchConcept ?? ""} onChange={(event) => setWatchConcept(event.target.value ? Number(event.target.value) : null)}>
-                <option value="">全部概念</option>
-                {watchLabels.filter((label) => label.kind === "concept").map((label) => <option key={label.id} value={label.id}>{label.name}</option>)}
-              </select>
-              <button type="button" className="phase4e-link" onClick={() => setWatchDialog({ type: "management", kind: "concept" })}>概念管理</button>
-              <button type="button" className="phase4e-link" disabled={!watchlist.length} onClick={() => setWatchDialog({ type: "overview" })}>⊞ 全览</button>
-            </div>
-            {watchAssetError ? <div className="phase4e-watch-error" role="alert">{watchAssetError} <button type="button" className="phase4e-link"
-              onClick={() => void refreshWatchAssets()}>重试</button></div> : null}
-          </> : null}
+          <WatchlistFilterPanel
+            workspaceReady={workspaceReady}
+            watchlist={watchlist}
+            filteredWatchlist={filteredWatchlist}
+            watchLabels={watchLabels}
+            assetsByKey={assetsByKey}
+            quotesStore={quotesStore}
+            watchlistFilter={watchlistFilter}
+            watchGroup={watchGroup}
+            watchConcept={watchConcept}
+            watchAssetError={watchAssetError}
+            onSelectMarket={setWatchlistFilter}
+            onSelectGroup={setWatchGroup}
+            onSelectConcept={setWatchConcept}
+            onResetFilters={() => {
+              setWatchlistFilter("ALL");
+              setWatchGroup(null);
+              setWatchConcept(null);
+            }}
+            onOpenDialog={setWatchDialog}
+            onRetryAssets={() => void refreshWatchAssets()}
+          />
           {watchlist.length > 0 ? (
             <>
-              <div
-                className="mkt-filter-bar"
-                role="tablist"
-                aria-label="自选市场筛选"
-              >
-                {WATCHLIST_FILTERS.map((f) => (
-                  <button
-                    key={f.value}
-                    type="button"
-                    role="tab"
-                    aria-selected={watchlistFilter === f.value}
-                    className={`mkt-filter-btn ${watchlistFilter === f.value ? "active" : ""}`}
-                    onClick={() => setWatchlistFilter(f.value)}
-                  >
-                    {f.label}
-                  </button>
-                ))}
-              </div>
               <div className="watchlist-head-cols">
                 <button type="button" className="phase4e-link" aria-pressed={watchSort === "manual"} onClick={() => setWatchSort("manual")}>名称 / 序</button>
                 <span>最新价</span>
