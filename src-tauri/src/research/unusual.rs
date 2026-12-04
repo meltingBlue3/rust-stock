@@ -221,7 +221,9 @@ fn tdx_page(payload: &[u8], market: Market, date: &str) -> Result<Page, TdxStdEr
         .get(2..2 + usize::from(count) * 32)
         .ok_or_else(truncated)?;
     let events = records
-        .chunks_exact(32)
+        .as_chunks::<32>()
+        .0
+        .iter()
         .filter_map(|row| {
             let code = std::str::from_utf8(&row[2..8]).ok()?;
             let legacy_bj = ["43", "82", "83", "87", "88", "92"]

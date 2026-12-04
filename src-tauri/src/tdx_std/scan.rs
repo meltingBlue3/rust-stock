@@ -135,9 +135,11 @@ fn read_list(payload: &[u8], market: Market) -> Result<(u32, Vec<Stock>), TdxStd
         .get(2..2 + count as usize * SECURITY_RECORD_SIZE)
         .ok_or_else(|| TdxStdError::Truncated("证券列表".into()))?;
     let list = data
-        .chunks_exact(SECURITY_RECORD_SIZE)
+        .as_chunks::<SECURITY_RECORD_SIZE>()
+        .0
+        .iter()
         .filter_map(|row| {
-            let code = row.get(..6)?;
+            let code = &row[..6];
             if !code.iter().all(u8::is_ascii_digit) {
                 return None;
             }

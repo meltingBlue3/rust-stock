@@ -89,7 +89,7 @@ pub(crate) fn parse_rows(
         .ok_or_else(truncated)?;
     let records = payload.get(header..end).ok_or_else(truncated)?;
     let mut rows = Vec::with_capacity(count);
-    for record in records.chunks_exact(16) {
+    for record in records.as_chunks::<16>().0 {
         let read =
             |offset: usize| u32::from_le_bytes(record[offset..offset + 4].try_into().unwrap());
         let (seconds, price_offset) = if mac {
