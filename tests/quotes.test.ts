@@ -3,7 +3,6 @@ import test from "node:test";
 
 import { beginStockSwitchKlineRequest, createEmptyKlineState } from "../src/kline.ts";
 import {
-  QUICK_INDEXES,
   alertPriceDecimals,
   createEmptyQuotesStore,
   formatAlertRuleThreshold,
@@ -284,12 +283,6 @@ test("filters multi-market watchlist, formats currencies/decimals/US extended ho
   assert.equal(instrumentHidesAdjust({ market: "CSI", kind: "index" }, "101"), false);
   assert.equal(instrumentHidesAdjust({ market: "CSI", kind: "index" }, "15"), true);
   assert.equal(instrumentHidesAdjust({ market: "GLOBAL", kind: "index" }, "101"), true);
-
-  // Quick index strip includes all 4 headline CN indices
-  assert.deepEqual(
-    QUICK_INDEXES.map((i) => instrumentDisplayCode(i)),
-    ["000001.SH", "399006.SZ", "000688.SH", "899050.BJ"],
-  );
 
   assert.equal(marketBadgeInfo(items[1]).short, "北");
   assert.equal(marketBadgeInfo(items[2]).short, "港");

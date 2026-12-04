@@ -11,7 +11,7 @@ type AuctionPage = {
 };
 type Props = {
   instrumentKey: string; market: string; active: boolean; decimals: number; previousClose: number | null; quoteDate?: string | null;
-  onTimeshare: () => void; onPeriod: (period: PeriodCode) => void; onReturnIndex?: () => void;
+  onTimeshare: () => void; onPeriod: (period: PeriodCode) => void;
 };
 
 const number = new Intl.NumberFormat("zh-CN");
@@ -108,7 +108,7 @@ function AuctionCanvas({ page, previousClose, hovered, decimals }: { page: Aucti
 
 const localDate = (timezone: string) => new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format();
 
-export function AuctionPanel({ instrumentKey, market, active, decimals, previousClose, quoteDate, onTimeshare, onPeriod, onReturnIndex }: Props) {
+export function AuctionPanel({ instrumentKey, market, active, decimals, previousClose, quoteDate, onTimeshare, onPeriod }: Props) {
   const [page, setPage] = useState<AuctionPage | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(true);
@@ -173,7 +173,6 @@ export function AuctionPanel({ instrumentKey, market, active, decimals, previous
         <span className="period-seg-sep" aria-hidden="true" />
         {PRIMARY_PERIOD_OPTIONS.map((period) => <button type="button" key={period.code} onClick={() => onPeriod(period.code)}>{period.shortLabel}</button>)}
       </div>
-      {onReturnIndex ? <button type="button" className="quick-return-btn" onClick={onReturnIndex}>← 返回自选标的</button> : null}
       <span className="chart-src-pill" title={page?.host ?? undefined}>{page?.source ?? sourceFor(market)}</span>
       {status !== "closed" && status !== "offDay" ? <button type="button" className="chart-icon-btn" onClick={() => setAttempt((n) => n + 1)}>刷新</button> : null}
     </div>

@@ -9,57 +9,6 @@ import type {
   Quote,
 } from "./types.ts";
 
-export type QuickIndexItem = Instrument & {
-  shortLabel: string;
-};
-
-export const QUICK_INDEXES: ReadonlyArray<QuickIndexItem> = [
-  {
-    market: "SH",
-    kind: "index",
-    symbol: "000001",
-    name: "上证指数",
-    shortLabel: "上证",
-    currency: "",
-    priceDecimals: 2,
-    volumeUnit: "手",
-    timezone: "Asia/Shanghai",
-  },
-  {
-    market: "SZ",
-    kind: "index",
-    symbol: "399006",
-    name: "创业板指",
-    shortLabel: "创业板",
-    currency: "",
-    priceDecimals: 2,
-    volumeUnit: "手",
-    timezone: "Asia/Shanghai",
-  },
-  {
-    market: "SH",
-    kind: "index",
-    symbol: "000688",
-    name: "科创50",
-    shortLabel: "科创50",
-    currency: "",
-    priceDecimals: 2,
-    volumeUnit: "手",
-    timezone: "Asia/Shanghai",
-  },
-  {
-    market: "BJ",
-    kind: "index",
-    symbol: "899050",
-    name: "北证50",
-    shortLabel: "北证50",
-    currency: "",
-    priceDecimals: 2,
-    volumeUnit: "手",
-    timezone: "Asia/Shanghai",
-  },
-];
-
 export type WatchlistFilter = "ALL" | "CN" | "HK" | "US" | "IDX" | "ETF";
 
 export const WATCHLIST_FILTERS: ReadonlyArray<{

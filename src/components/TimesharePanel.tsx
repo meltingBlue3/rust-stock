@@ -51,7 +51,6 @@ export type TimesharePanelProps = {
   code: string;
   currency?: string;
   priceDecimals?: number;
-  quickIndexReturnLabel?: string | null;
   state: TimeshareViewState;
   activeAlertCount: number;
   hasTriggeredAlert: boolean;
@@ -65,14 +64,12 @@ export type TimesharePanelProps = {
   onTierFilterChange: (tier: TickTierFilter) => void;
   onTickPageChange: (page: number) => void;
   onOpenAlerts: () => void;
-  onExitQuickIndex?: () => void;
 };
 
 export function TimesharePanel({
   code,
   currency = "CNY",
   priceDecimals = 2,
-  quickIndexReturnLabel = null,
   state,
   activeAlertCount,
   hasTriggeredAlert,
@@ -86,7 +83,6 @@ export function TimesharePanel({
   onTierFilterChange,
   onTickPageChange,
   onOpenAlerts,
-  onExitQuickIndex,
 }: TimesharePanelProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -670,17 +666,6 @@ export function TimesharePanel({
               </option>
             ))}
           </select>
-
-          {quickIndexReturnLabel && onExitQuickIndex ? (
-            <button
-              type="button"
-              className="quick-return-btn"
-              onClick={onExitQuickIndex}
-              title={`退出快捷指数预览，返回 ${quickIndexReturnLabel}`}
-            >
-              ← 返回 {quickIndexReturnLabel}
-            </button>
-          ) : null}
         </div>
 
         <div className="chart-tb-right">

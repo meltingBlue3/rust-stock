@@ -44,7 +44,6 @@ import {
   type KlineViewState,
 } from "./kline.ts";
 import {
-  QUICK_INDEXES,
   alertPriceDecimals,
   createEmptyQuotesStore,
   formatAlertRuleThreshold,
@@ -289,8 +288,6 @@ function App() {
   const [activeInstrument, setActiveInstrument] = useState<Instrument | null>(
     null,
   );
-  const [quickIndexOverride, setQuickIndexOverride] =
-    useState<Instrument | null>(null);
   const [watchlist, setWatchlist] = useState<Instrument[]>([]);
   const [watchAssets, setWatchAssets] = useState<WatchAssets>();
   const [watchDialog, setWatchDialog] = useState<WatchDialog | null>(null);
@@ -378,37 +375,33 @@ function App() {
   const alertsRef = useRef(alerts);
   alertsRef.current = alerts;
 
-  const displayInstrument = quickIndexOverride ?? activeInstrument;
-  const code = displayInstrument ? instrumentDisplayCode(displayInstrument) : "";
-  const activeKey = displayInstrument ? instrumentKey(displayInstrument) : "";
-  const quickIndexKey = quickIndexOverride
-    ? instrumentKey(quickIndexOverride)
-    : null;
+  const code = activeInstrument ? instrumentDisplayCode(activeInstrument) : "";
+  const activeKey = activeInstrument ? instrumentKey(activeInstrument) : "";
   activeCodeRef.current = code;
   activeKeyRef.current = activeKey;
 
-  const activeQuoteEntry = displayInstrument
+  const activeQuoteEntry = activeInstrument
     ? quotesStore.byKey[activeKey]
     : undefined;
   const quote = activeQuoteEntry?.quote ?? null;
-  const activeCurrency = displayInstrument
-    ? instrumentCurrency(quote ?? displayInstrument)
+  const activeCurrency = activeInstrument
+    ? instrumentCurrency(quote ?? activeInstrument)
     : "CNY";
-  const activeDecimals = displayInstrument
-    ? instrumentPriceDecimals(displayInstrument, quote)
+  const activeDecimals = activeInstrument
+    ? instrumentPriceDecimals(activeInstrument, quote)
     : 2;
-  const activeHasOrderbook = displayInstrument
-    ? instrumentHasOrderbook(displayInstrument, quote)
+  const activeHasOrderbook = activeInstrument
+    ? instrumentHasOrderbook(activeInstrument, quote)
     : false;
-  const activeBadge = displayInstrument
-    ? marketBadgeInfo(displayInstrument)
+  const activeBadge = activeInstrument
+    ? marketBadgeInfo(activeInstrument)
     : null;
   const activeSession = selectMarketSessionForInstrument(
     marketSessions,
-    displayInstrument,
+    activeInstrument,
   );
-  const hideAdjust = displayInstrument
-    ? instrumentHidesAdjust(displayInstrument, kline.requestedPeriod)
+  const hideAdjust = activeInstrument
+    ? instrumentHidesAdjust(activeInstrument, kline.requestedPeriod)
     : false;
 
   const loadQuote = useCallback(async (input: string, selectionId: number) => {
@@ -630,7 +623,6 @@ function App() {
       setSignalFocus(null);
       setSignalReturn(null);
       setSignalJumpError("");
-      setQuickIndexOverride(null);
       setActiveInstrument(target);
       setOrderbookOpen(false);
       setSearchOpen(false);
@@ -1229,7 +1221,7 @@ function App() {
     () => new Set(watchlist.map((item) => instrumentKey(item))),
     [watchlist],
   );
-  const followed = displayInstrument ? followedKeySet.has(activeKey) : false;
+  const followed = activeInstrument ? followedKeySet.has(activeKey) : false;
 
   const assetsByKey = useMemo(() => new Map(watchAssets?.assets.map((asset) => [asset.key, asset])), [watchAssets]);
   const orderByKey = useMemo(() => new Map(watchAssets?.assets.map((asset, index) => [asset.key, index])), [watchAssets]);
@@ -1423,7 +1415,7 @@ function App() {
   }
 
   async function handleToggleFollow() {
-    if (!workspaceReady || !displayInstrument || !activeKey || watchBusy) return;
+    if (!workspaceReady || !activeInstrument || !activeKey || watchBusy) return;
     setQuoteError("");
     if (followed) {
       setWatchBusy("remove");
@@ -1476,15 +1468,15 @@ function App() {
   }
 
   function handlePeriodChange(nextPeriod: PeriodCode) {
-    if (!displayInstrument || !activeKey || !code || nextPeriod === kline.requestedPeriod) {
+    if (!activeInstrument || !activeKey || !code || nextPeriod === kline.requestedPeriod) {
       return;
     }
     cancelSignalNavigation();
     const prevWasMinute = isMinutePeriod(kline.requestedPeriod);
-    const nextAdjust: Adjust = instrumentHidesAdjust(displayInstrument, nextPeriod)
+    const nextAdjust: Adjust = instrumentHidesAdjust(activeInstrument, nextPeriod)
       ? "none"
       : prevWasMinute
-        ? instrumentDefaultAdjust(displayInstrument)
+        ? instrumentDefaultAdjust(activeInstrument)
         : kline.requestedAdjust;
     void loadInitialKline(
       activeKey,
@@ -1507,7 +1499,7 @@ function App() {
   }
 
   function handleSwitchToTimeshare() {
-    if (!displayInstrument || !activeKey) return;
+    if (!activeInstrument || !activeKey) return;
     cancelSignalNavigation();
     // Preserve loaded K-line state untouched when switching to `分时`.
     setChartView("timeshare");
@@ -1524,7 +1516,7 @@ function App() {
   }
 
   function handleSwitchToAuction() {
-    if (!displayInstrument || !activeKey) return;
+    if (!activeInstrument || !activeKey) return;
     cancelSignalNavigation();
     setAuctionOpened(true);
     setChartView("auction");
@@ -1554,7 +1546,7 @@ function App() {
   }, [chartMonitorInterval, mode, chartView, activeSession?.isTrading, activeKey, signalFocus, scanFocus]);
 
   function handleSelectKlinePeriodFromTimeshare(nextPeriod: PeriodCode) {
-    if (!displayInstrument || !activeKey || !code) return;
+    if (!activeInstrument || !activeKey || !code) return;
     cancelSignalNavigation();
     setChartView("kline");
     const curKline = klineStateRef.current;
@@ -1567,10 +1559,10 @@ function App() {
       return;
     }
     const prevWasMinute = isMinutePeriod(curKline.requestedPeriod);
-    const nextAdjust: Adjust = instrumentHidesAdjust(displayInstrument, nextPeriod)
+    const nextAdjust: Adjust = instrumentHidesAdjust(activeInstrument, nextPeriod)
       ? "none"
       : prevWasMinute || !curKline.loaded
-        ? instrumentDefaultAdjust(displayInstrument)
+        ? instrumentDefaultAdjust(activeInstrument)
         : curKline.requestedAdjust;
     void loadInitialKline(
       activeKey,
@@ -1652,63 +1644,6 @@ function App() {
     quotePreviousClose,
     loadTimeshareAndTicks,
   ]);
-
-  function handleToggleQuickIndex(targetIndex: Instrument) {
-    const targetKey = instrumentKey(targetIndex);
-    const currentPeriod = klineStateRef.current.requestedPeriod;
-    if (quickIndexKey === targetKey && activeInstrument) {
-      const returnKey = instrumentKey(activeInstrument);
-      const returnCode = instrumentDisplayCode(activeInstrument);
-      const returnAdjust = instrumentHidesAdjust(activeInstrument, currentPeriod)
-        ? "none"
-        : instrumentDefaultAdjust(activeInstrument);
-      const selectionId = ++selectionSeqRef.current;
-      setQuickIndexOverride(null);
-      setOrderbookOpen(false);
-      setQuoteError("");
-      setTimeshare((prev) => resetTimeshareForStockSwitch(prev));
-      void loadQuote(returnKey, selectionId);
-      if (chartViewRef.current === "timeshare") {
-        setKline(() => createEmptyKlineState(returnAdjust, currentPeriod));
-        void loadTimeshareAndTicks(returnKey, "today", "", selectionId);
-      } else {
-        setKline((prev) =>
-          beginStockSwitchKlineRequest(prev, returnAdjust, currentPeriod),
-        );
-        void loadInitialKline(
-          returnKey,
-          returnCode,
-          currentPeriod,
-          returnAdjust,
-          selectionId,
-        );
-      }
-      return;
-    }
-
-    const targetCode = instrumentDisplayCode(targetIndex);
-    const selectionId = ++selectionSeqRef.current;
-    setQuickIndexOverride(targetIndex);
-    setOrderbookOpen(false);
-    setQuoteError("");
-    setTimeshare((prev) => resetTimeshareForStockSwitch(prev));
-    void loadQuote(targetKey, selectionId);
-    if (chartViewRef.current === "timeshare") {
-      setKline(() => createEmptyKlineState("none", currentPeriod));
-      void loadTimeshareAndTicks(targetKey, "today", "", selectionId);
-    } else {
-      setKline((prev) =>
-        beginStockSwitchKlineRequest(prev, "none", currentPeriod),
-      );
-      void loadInitialKline(
-        targetKey,
-        targetCode,
-        currentPeriod,
-        "none",
-        selectionId,
-      );
-    }
-  }
 
   async function handleCreateAlert(payload: CreateAlertPayload) {
     setAlertBusy(true);
@@ -2087,14 +2022,6 @@ function App() {
               ? `⚡ 价位预警 ${unackEventsByKey.size}`
               : `🔔 价位预警 ${enabledAlertCount}`}
           </button>
-          <button
-            type="button"
-            className="header-tray-btn"
-            onClick={() => void handleHideToTray()}
-            title="隐藏主窗口至系统托盘，后台继续运行"
-          >
-            ▾ 托盘
-          </button>
           {mode === "stock" ? <span className="header-tag mono">{headerStatusText}</span> : null}
         </div>
       </header>
@@ -2377,7 +2304,7 @@ function App() {
               <button type="button" onClick={() => setMode("board")}>← 返回 市场看板 · {boardContext}</button>
             </div>
           ) : null}
-          {displayInstrument ? (
+          {activeInstrument ? (
             <div className="detail-content">
               {/* Top Quote Region */}
               <div
@@ -2389,7 +2316,7 @@ function App() {
                   <div className="quote-identity-price">
                     <div className="stock-id-block">
                       <h1 id="stock-title" className="stock-name">
-                        {quote?.name ?? displayInstrument.name}
+                        {quote?.name ?? activeInstrument.name}
                       </h1>
                       <span className="stock-code">{code}</span>
                       {activeBadge ? (
@@ -2399,14 +2326,14 @@ function App() {
                           {activeBadge.full}
                         </span>
                       ) : null}
-                      {displayInstrument.industry ? (
+                      {activeInstrument.industry ? (
                         <span className="stock-market-pill">
-                          {displayInstrument.industry}
+                          {activeInstrument.industry}
                         </span>
                       ) : null}
                       <span className="stock-market-pill mono">
                         {formatTimezoneLabel(
-                          quote?.timezone ?? displayInstrument.timezone,
+                          quote?.timezone ?? activeInstrument.timezone,
                           activeSession,
                         )}
                       </span>
@@ -2554,12 +2481,12 @@ function App() {
 
                 <div className="phase4e-quote-tools">
                   <div>{followed ? <><WatchBadges asset={activeHolding} labels={watchLabels} />
-                    <button type="button" className="phase4e-chip group" onClick={() => setWatchDialog({ type: "membership", stock: displayInstrument, kind: "group" })}>+ 分组</button>
-                    <button type="button" className="phase4e-chip concept" onClick={() => setWatchDialog({ type: "membership", stock: displayInstrument, kind: "concept" })}>+ 概念</button></> : null}</div>
-                  <div>{followed ? <button type="button" className="btn-secondary" onClick={() => setWatchDialog({ type: "holding", stock: displayInstrument })}>成本/持仓</button> : null}
+                    <button type="button" className="phase4e-chip group" onClick={() => setWatchDialog({ type: "membership", stock: activeInstrument, kind: "group" })}>+ 分组</button>
+                    <button type="button" className="phase4e-chip concept" onClick={() => setWatchDialog({ type: "membership", stock: activeInstrument, kind: "concept" })}>+ 概念</button></> : null}</div>
+                  <div>{followed ? <button type="button" className="btn-secondary" onClick={() => setWatchDialog({ type: "holding", stock: activeInstrument })}>成本/持仓</button> : null}
                     <button type="button" className="btn-secondary" disabled={!workspaceReady} onClick={() => setTradingEditor({ type: "trade",
-                      seed: { instrument: displayInstrument, price: effectivePrice(quote ?? undefined) ?? undefined, stopLoss: activeHolding?.stopLoss, takeProfit: activeHolding?.takeProfit } })}>记一笔</button>
-                    <button type="button" className="btn-secondary" disabled={!workspaceReady} onClick={() => setTradingEditor({ type: "plan", instrument: displayInstrument })}>计划</button></div>
+                      seed: { instrument: activeInstrument, price: effectivePrice(quote ?? undefined) ?? undefined, stopLoss: activeHolding?.stopLoss, takeProfit: activeHolding?.takeProfit } })}>记一笔</button>
+                    <button type="button" className="btn-secondary" disabled={!workspaceReady} onClick={() => setTradingEditor({ type: "plan", instrument: activeInstrument })}>计划</button></div>
                 </div>
                 <HoldingStrip holding={activeHolding} quote={quote} />
 
@@ -2652,30 +2579,6 @@ function App() {
                     </span>
                   </div>
 
-                  <div className="quick-index-strip" role="group" aria-label="快捷指数">
-                    <span className="quick-index-label">快捷指数</span>
-                    {QUICK_INDEXES.map((idxItem) => {
-                      const idxKey = instrumentKey(idxItem);
-                      const isActiveQuick = activeKey === idxKey;
-                      return (
-                        <button
-                          key={idxKey}
-                          type="button"
-                          className={`quick-index-pill ${isActiveQuick ? "active" : ""}`}
-                          aria-pressed={isActiveQuick}
-                          title={
-                            quickIndexKey === idxKey
-                              ? `再次点击退出 ${idxItem.name}，返回原标的`
-                              : `快速查看 ${idxItem.name}（${instrumentDisplayCode(idxItem)}）`
-                          }
-                          onClick={() => handleToggleQuickIndex(idxItem)}
-                        >
-                          {idxItem.shortLabel}
-                        </button>
-                      );
-                    })}
-                  </div>
-
                   {activeHasOrderbook ? (
                     <button
                       type="button"
@@ -2714,11 +2617,6 @@ function App() {
                   code={code}
                   currency={activeCurrency}
                   priceDecimals={activeDecimals}
-                  quickIndexReturnLabel={
-                    quickIndexOverride && activeInstrument
-                      ? activeInstrument.name
-                      : null
-                  }
                   state={timeshare}
                   activeAlertCount={activeEnabledAlertsCount}
                   hasTriggeredAlert={unackEventsByKey.has(activeKey)}
@@ -2757,33 +2655,22 @@ function App() {
                     setAlertNotice("");
                     setAlertModalOpen(true);
                   }}
-                  onExitQuickIndex={
-                    quickIndexOverride
-                      ? () => handleToggleQuickIndex(quickIndexOverride)
-                      : undefined
-                  }
                 />
               ) : null}
-              {auctionOpened && displayInstrument ? <div className="kline-preserved" hidden={chartView !== "auction"}>
-                <AuctionPanel key={activeKey} instrumentKey={activeKey} market={displayInstrument.market}
+              {auctionOpened && activeInstrument ? <div className="kline-preserved" hidden={chartView !== "auction"}>
+                <AuctionPanel key={activeKey} instrumentKey={activeKey} market={activeInstrument.market}
                   active={chartView === "auction"} decimals={activeDecimals} previousClose={quote?.previousClose ?? null} quoteDate={quote?.tradingDate}
                   onTimeshare={handleSwitchToTimeshare} onPeriod={handleSelectKlinePeriodFromTimeshare}
-                  onReturnIndex={quickIndexOverride ? () => handleToggleQuickIndex(quickIndexOverride) : undefined}
                 />
               </div> : null}
               <div className="kline-preserved" hidden={chartView !== "kline"}>
                 <DailyKlineChart
                   code={code}
                   activeKey={activeKey}
-                  stockName={quote?.name ?? displayInstrument?.name}
+                  stockName={quote?.name ?? activeInstrument?.name}
                   currency={activeCurrency}
                   priceDecimals={activeDecimals}
                   hideAdjust={hideAdjust}
-                  quickIndexReturnLabel={
-                    quickIndexOverride && activeInstrument
-                      ? activeInstrument.name
-                      : null
-                  }
                   bars={kline.bars}
                   loaded={kline.loaded}
                   updateMeta={kline.updateMeta}
@@ -2810,11 +2697,6 @@ function App() {
                   signalFocus={signalFocus}
                   scanFocus={scanFocus}
                   recentSignals={signals.recent}
-                  onExitQuickIndex={
-                    quickIndexOverride
-                      ? () => handleToggleQuickIndex(quickIndexOverride)
-                      : undefined
-                  }
                   onReload={() => {
                     const pin = kline.loaded?.pinnedSource ?? undefined;
                     const period = kline.requestedPeriod;
@@ -2983,10 +2865,10 @@ function App() {
         <header><strong>本地信号通知测试</strong><button type="button" onClick={() => signals.setTestBanner(false)} aria-label="关闭本地测试提示">×</button></header>
       </aside> : null}
 
-      {displayInstrument ? (
+      {activeInstrument ? (
         <AlertModal
           open={alertModalOpen}
-          instrument={displayInstrument}
+          instrument={activeInstrument}
           quote={quote}
           alerts={alerts}
           allowAfterHoursAlerts={allowAfterHoursAlerts}

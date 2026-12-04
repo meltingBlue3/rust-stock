@@ -65,7 +65,6 @@ export type DailyKlineChartProps = {
   currency?: string;
   priceDecimals?: number;
   hideAdjust?: boolean;
-  quickIndexReturnLabel?: string | null;
   bars: DailyBar[];
   loaded: LoadedSeriesMeta | null;
   updateMeta: KlineUpdateMeta;
@@ -90,7 +89,6 @@ export type DailyKlineChartProps = {
   onOpenAlerts: () => void;
   onSwitchToTimeshare?: () => void;
   onSwitchToAuction?: () => void;
-  onExitQuickIndex?: () => void;
   active?: boolean;
   signalSettings?: SignalSettings;
   onSignalSettings?: (settings: SignalSettings) => void;
@@ -118,7 +116,6 @@ export function DailyKlineChart({
   currency = "CNY",
   priceDecimals = 2,
   hideAdjust = false,
-  quickIndexReturnLabel = null,
   bars,
   loaded,
   updateMeta,
@@ -143,7 +140,6 @@ export function DailyKlineChart({
   onOpenAlerts,
   onSwitchToTimeshare,
   onSwitchToAuction,
-  onExitQuickIndex,
   active = true,
   signalSettings,
   onSignalSettings,
@@ -835,17 +831,6 @@ export function DailyKlineChart({
               ))}
             </div>
           ) : null}
-
-          {quickIndexReturnLabel && onExitQuickIndex ? (
-            <button
-              type="button"
-              className="quick-return-btn"
-              onClick={onExitQuickIndex}
-              title={`退出快捷指数预览，返回 ${quickIndexReturnLabel}`}
-            >
-              ← 返回 {quickIndexReturnLabel}
-            </button>
-          ) : null}
         </div>
 
         <div className="chart-tb-right">
@@ -1239,11 +1224,6 @@ export function DailyKlineChart({
               </span>
             </>
           ) : null}
-        </div>
-        <div className="chart-footer-right">
-          <span className="chart-footer-hint">
-            拖动平移 · 滚轮缩放 · 左拖至边界或点「加载更早」翻页
-          </span>
         </div>
       </div>
     </div>
